@@ -1,0 +1,10 @@
+# Tells Grafana to load every dashboard JSON file in this folder at startup.
+apiVersion: 1
+
+providers:
+  - name: SynAgents
+    folder: SynAgents
+    type: file
+    allowUiUpdates: false     # the JSON file is the single source of truth
+    options:
+      path: $DASHBOARDS_PATH  # set in docker-compose.yml

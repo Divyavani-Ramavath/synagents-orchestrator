@@ -1,0 +1,274 @@
+/* Colours are defined once here, for light mode and then for dark mode. */
+:root {
+  color-scheme: light dark;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --meter-track: #cce3fd;
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0b0b0b;
+    --surface: #191919;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --meter-track: #0e3d7e;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  line-height: 1.45;
+}
+
+main {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 24px 16px 48px;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+h1 {
+  font-size: 1.5rem;
+}
+
+h2 {
+  font-size: 1.125rem;
+  margin: 28px 0 12px;
+}
+
+h3 {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.subtitle,
+.card-detail {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+}
+
+/* Status banner */
+.banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border: 1px solid var(--level);
+  border-radius: 8px;
+}
+
+.banner-good {
+  --level: var(--good);
+}
+.banner-warning {
+  --level: var(--warning);
+}
+.banner-critical {
+  --level: var(--critical);
+}
+.banner-neutral {
+  --level: var(--axis);
+}
+
+.banner-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--level);
+  color: #0b0b0b;
+  font-weight: 700;
+}
+
+.banner-text {
+  flex: 1 1 280px;
+}
+
+.banner-text p {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+}
+
+.services {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.875rem;
+}
+
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--axis);
+}
+
+.dot-up {
+  background: var(--good);
+}
+.dot-down {
+  background: var(--critical);
+}
+
+/* Cards and charts */
+.grid {
+  display: grid;
+  gap: 16px;
+}
+
+.cards {
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+}
+
+.charts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+}
+
+.charts.loading {
+  opacity: 0.5;
+}
+
+.card {
+  min-width: 0; /* lets charts shrink on narrow screens */
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--grid);
+  border-radius: 8px;
+}
+
+.card-value {
+  margin: 4px 0;
+  font-size: 1.75rem;
+  font-weight: 600;
+}
+
+.card-alert {
+  margin-top: 4px;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.meter {
+  height: 6px;
+  margin: 8px 0;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--meter-track);
+}
+
+.meter-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--series-1);
+}
+
+.meter-fill.over {
+  background: var(--critical);
+}
+
+.empty {
+  display: grid;
+  place-items: center;
+  height: 220px;
+  color: var(--text-secondary);
+}
+
+.legend-text {
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+}
+
+.note {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--axis);
+  border-radius: 8px;
+  font-size: 0.875rem;
+}
+
+.note-error {
+  border-color: var(--critical);
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 24px;
+  margin-bottom: 12px;
+  font-size: 0.875rem;
+}
+
+select {
+  padding: 4px 8px;
+  font: inherit;
+}
+
+/* Table view */
+.table-scroll {
+  height: 220px;
+  margin-top: 8px;
+  overflow: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+th,
+td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--grid);
+  text-align: right;
+}
+
+th:first-child,
+td:first-child {
+  text-align: left;
+}
+
+thead th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+}
