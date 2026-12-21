@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # SynAgents Orchestrator - Phase 1: Monitoring Foundation
 
 A monitoring stack that collects **real** system metrics (CPU, memory, disk,
@@ -302,3 +303,7 @@ replace `network_mode: host` with `networks: [monitoring]` under
 `node-exporter`, delete the `extra_hosts` lines under `prometheus`, and run
 `docker compose up -d`. CPU, memory, disk and uptime stay correct, but the
 network card then shows only the traffic of the Node Exporter container.
+=======
+# synagents-orchestrator
+Intelligent multi-agent system for dynamic IT operations monitoring, predictive failure detection, remediation, deployment, and reporting.
+>>>>>>> 3c1c7b8de74f85f3492d6c31d43a6abb88d4ce35
