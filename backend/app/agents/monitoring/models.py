@@ -44,6 +44,7 @@ class CurrentMetrics(BaseModel):
     network_receive_bytes_per_second: float | None
     network_transmit_bytes_per_second: float | None
     uptime_seconds: float | None
+    load_1m: float | None
     missing: list[str]  # names of the metrics that had no reading
 
 

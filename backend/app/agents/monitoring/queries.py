@@ -65,4 +65,6 @@ def current_queries() -> dict[str, str]:
         ),
         "disk_total_bytes": f"max({_LARGEST_DISK})",
         "uptime_seconds": f"time() - max(node_boot_time_seconds{{{JOB}}})",
+        # 1-minute load average: how many tasks wanted a CPU core, on average.
+        "load_1m": f"max(node_load1{{{JOB}}})",
     }

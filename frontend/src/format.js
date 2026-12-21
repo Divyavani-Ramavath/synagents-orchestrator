@@ -32,3 +32,6 @@ export function formatUptime(seconds) {
 
 export const formatTime = (date) =>
   date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+
+// Date and time for tables. Missing (null) becomes a dash.
+export const formatDateTime = (iso) => (iso == null ? NONE : new Date(iso).toLocaleString())

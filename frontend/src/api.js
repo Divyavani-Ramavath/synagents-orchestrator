@@ -9,10 +9,11 @@ export class ApiError extends Error {
   }
 }
 
-async function getJson(path, signal) {
+async function getJson(path, signal, method = 'GET') {
   let response, body
   try {
     response = await fetch(path, {
+      method,
       // Stop when the component goes away, or after 10 seconds.
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     })
@@ -38,3 +39,13 @@ export const getHealth = (signal) => getJson('/api/health', signal)
 export const getCurrent = (signal) => getJson('/api/metrics/current', signal)
 export const getHistory = (range, signal) =>
   getJson(`/api/metrics/history?range=${encodeURIComponent(range)}`, signal)
+
+// --- Phase 2: orchestrator and stored data ---------------------------------
+
+export const getOrchestratorStatus = (signal) => getJson('/api/orchestrator/status', signal)
+export const getOrchestratorGraph = (signal) => getJson('/api/orchestrator/graph', signal)
+export const getIncidents = (signal) => getJson('/api/incidents?limit=50', signal)
+export const getAgentActions = (signal) => getJson('/api/agent-actions?limit=50', signal)
+
+// Starts one orchestrator run and waits for it to finish.
+export const runOrchestrator = (signal) => getJson('/api/orchestrator/run', signal, 'POST')
