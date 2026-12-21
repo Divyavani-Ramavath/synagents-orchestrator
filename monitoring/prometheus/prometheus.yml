@@ -1,0 +1,20 @@
+# Prometheus configuration: what to collect, how often, and which alerts to check.
+
+global:
+  scrape_interval: 5s       # collect new values every 5 seconds
+  scrape_timeout: 4s
+  evaluation_interval: 15s  # check the alert rules every 15 seconds
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  # System metrics. The backend, Grafana and the alerts all select job="node".
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  # Prometheus also monitors itself.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

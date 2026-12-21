@@ -1,0 +1,86 @@
+# SynAgents Orchestrator - Phase 1: Monitoring Foundation
+#
+#   node-exporter  reads CPU/memory/disk/network counters from the Linux kernel
+#   prometheus     collects ("scrapes") those numbers every 5s and stores them
+#   grafana        draws dashboards from Prometheus
+#
+# The FastAPI backend and React dashboard run outside Docker (see README).
+# Published ports are bound to 127.0.0.1, so only this computer can open them.
+
+name: synagents
+
+services:
+  node-exporter:
+    image: prom/node-exporter:v1.13.1
+    restart: unless-stopped
+    # Share the Docker host's network and process namespaces. Without this, the
+    # network metrics would describe only this container, not the machine.
+    network_mode: host
+    pid: host
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/rootfs
+    # Read-only views of the host's kernel files and disks.
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+
+  prometheus:
+    image: prom/prometheus:v3.17.0-busybox
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - monitoring
+    # node-exporter is on the host network, so it has no container DNS name.
+    # This line makes the name "node-exporter" point at the host side of our
+    # network, which is the gateway address fixed at the bottom of this file.
+    extra_hosts:
+      - "node-exporter:172.28.0.1"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      # Used by the provisioning files. Inside Docker, "prometheus" is a hostname.
+      PROMETHEUS_URL: http://prometheus:9090
+      DASHBOARDS_PATH: /var/lib/grafana/dashboards
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - monitoring
+    depends_on:
+      prometheus:
+        condition: service_healthy
+
+networks:
+  monitoring:
+    ipam:
+      config:
+        # Fixed so that prometheus can reach node-exporter at the gateway.
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1
+
+volumes:
+  prometheus-data:
+  grafana-data:

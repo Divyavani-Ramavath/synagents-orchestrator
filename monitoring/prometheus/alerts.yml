@@ -1,0 +1,54 @@
+# Threshold alerts. See their state at http://localhost:9090/alerts
+#
+#   inactive -> condition is false
+#   pending  -> condition is true, but not yet for the whole "for" period
+#   firing   -> condition stayed true for the whole "for" period
+#
+# Phase 1 only shows alerts in Prometheus. Nothing is emailed or messaged.
+
+groups:
+  - name: system-thresholds
+    rules:
+      - alert: HighCpuUsage
+        # CPU usage = 100% minus the share of time all cores spent idle.
+        expr: 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{job="node", mode="idle"}[1m]))) > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}"
+          description: "CPU has been above 85% for 2 minutes (now {{ $value | printf \"%.1f\" }}%)."
+
+      - alert: HighMemoryUsage
+        expr: 100 * (1 - node_memory_MemAvailable_bytes{job="node"} / node_memory_MemTotal_bytes{job="node"}) > 90
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory usage on {{ $labels.instance }}"
+          description: "Memory has been above 90% for 2 minutes (now {{ $value | printf \"%.1f\" }}%)."
+
+      - alert: HighDiskUsage
+        # Checked per disk (not only the largest one the dashboard shows).
+        # "max by (device)" avoids duplicates when a disk is mounted twice.
+        expr: >
+          max by (instance, device) (
+            100 * (1 - node_filesystem_avail_bytes{job="node", fstype=~"ext[234]|xfs|btrfs|zfs|ntfs.*"}
+                     / node_filesystem_size_bytes{job="node", fstype=~"ext[234]|xfs|btrfs|zfs|ntfs.*"})
+          ) > 90
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk {{ $labels.device }} almost full on {{ $labels.instance }}"
+          description: "Disk usage has been above 90% for 5 minutes (now {{ $value | printf \"%.1f\" }}%)."
+
+      - alert: NodeExporterDown
+        # With no exporter there is no data, so the alerts above could never fire.
+        expr: up{job="node"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node Exporter is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }}, so system metrics are missing."

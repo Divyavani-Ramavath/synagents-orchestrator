@@ -1,0 +1,12 @@
+# Grafana reads this at startup and creates the data source by itself.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus           # the dashboard JSON refers to this uid
+    type: prometheus
+    access: proxy
+    url: $PROMETHEUS_URL      # set in docker-compose.yml
+    isDefault: true
+    jsonData:
+      timeInterval: 5s        # must match scrape_interval in prometheus.yml

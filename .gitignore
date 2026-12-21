@@ -1,3 +1,16 @@
+<<<<<<< HEAD
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# Local settings / secrets
+.env
+=======
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -221,3 +234,4 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+>>>>>>> 3c1c7b8de74f85f3492d6c31d43a6abb88d4ce35
