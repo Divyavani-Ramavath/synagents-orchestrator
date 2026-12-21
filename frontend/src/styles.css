@@ -272,3 +272,145 @@ thead th {
   top: 0;
   background: var(--surface);
 }
+
+/* ---- Phase 2: tabs, orchestrator page ---- */
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin: 12px 0 8px;
+  border-bottom: 1px solid var(--grid);
+}
+.tab {
+  padding: 8px 14px;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+.tab-active {
+  color: var(--text-primary);
+  border-bottom-color: var(--series-1);
+  font-weight: 600;
+}
+.page-title {
+  font-size: 1.2rem;
+  margin-top: 8px;
+}
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+button.primary {
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--series-1);
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.primary:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+.empty-text {
+  color: var(--text-secondary);
+}
+.graph {
+  margin: 0;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--grid);
+  border-radius: 8px;
+}
+.graph svg {
+  width: 100%;
+  height: auto;
+}
+.graph figcaption {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+.edge {
+  fill: none;
+  stroke: var(--axis);
+  stroke-width: 1.5;
+}
+.edge-conditional {
+  stroke-dasharray: 5 4;
+}
+.edge-walked {
+  stroke: var(--series-1);
+  stroke-width: 3.5;
+  stroke-dasharray: none;
+}
+.arrowhead {
+  fill: var(--axis);
+}
+.node rect,
+.node circle {
+  fill: var(--surface);
+  stroke: var(--axis);
+  stroke-width: 1.5;
+}
+.node-stub rect {
+  stroke-dasharray: 5 3;
+}
+.node-visited rect,
+.node-visited circle {
+  fill: var(--meter-track);
+  stroke: var(--series-1);
+  stroke-width: 3;
+}
+.node-label {
+  fill: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.node-sub {
+  fill: var(--text-secondary);
+  font-size: 9px;
+}
+.last-run dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 0;
+}
+.last-run dt {
+  color: var(--text-secondary);
+}
+.last-run dd {
+  margin: 0;
+}
+.badge {
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--axis);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.badge-critical,
+.badge-open,
+.badge-failed {
+  border-color: var(--critical);
+  color: var(--critical);
+}
+.badge-warning {
+  border-color: var(--warning);
+}
+.badge-resolved,
+.badge-completed {
+  border-color: var(--good);
+}
+.badge-not_implemented {
+  border-style: dashed;
+  color: var(--text-secondary);
+}

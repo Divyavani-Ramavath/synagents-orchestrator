@@ -1,11 +1,13 @@
-# SynAgents Orchestrator - Phase 1: Monitoring Foundation
+# SynAgents Orchestrator - Phase 1 (monitoring) + Phase 2 (database)
 #
 #   node-exporter  reads CPU/memory/disk/network counters from the Linux kernel
 #   prometheus     collects ("scrapes") those numbers every 5s and stores them
 #   grafana        draws dashboards from Prometheus
+#   postgres       stores snapshots, incidents, agent actions and events
 #
 # The FastAPI backend and React dashboard run outside Docker (see README).
 # Published ports are bound to 127.0.0.1, so only this computer can open them.
+# Ports and passwords come from .env (see .env.example); defaults apply without it.
 
 name: synagents
 
@@ -38,7 +40,7 @@ services:
       - ./monitoring/prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     networks:
       - monitoring
     # node-exporter is on the host network, so it has no container DNS name.
@@ -66,12 +68,33 @@ services:
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     networks:
       - monitoring
     depends_on:
       prometheus:
         condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-synagents}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-synagents_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-synagents}
+    volumes:
+      # Named volume: the data survives a normal "docker compose down". The
+      # tables inside are created by the backend, not by this file.
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      # Left side = port on your computer (change it in .env if 5432 is taken).
+      # Right side = port inside the container (never changes).
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
 networks:
   monitoring:
@@ -84,3 +107,4 @@ networks:
 volumes:
   prometheus-data:
   grafana-data:
+  postgres-data:
