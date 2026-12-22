@@ -14,7 +14,10 @@
  remediate        deploy    report     remediate is real (Phase 4): it PROPOSES fixes;
    |                                    approval and execution run in a separate
    |                                    workflow (app/remediation/workflow.py).
-   |                                    deploy/report: stubs, Phase 5/6
+   |                                    deploy is real (Phase 5): it pre-checks a
+   |                                    deployment request and starts ITS approval
+   |                                    workflow (app/deployment/workflow.py).
+   |                                    report: stub, Phase 6
    +------+--------+----------+
           |
          log          saves everything to PostgreSQL
@@ -28,12 +31,15 @@ made every time, not just when something is already wrong.
 Phase 4 replaced the remediate stub with the Remediation Agent. It does not
 wait for a human inside this graph: it records a proposal and returns, so this
 graph still finishes every run in moments while approvals are pending.
+
+Phase 5 replaced the deploy stub with the Deployment Agent, in the same way.
 """
 
 from typing import Any, Awaitable, Callable
 
 from langgraph.graph import END, START, StateGraph
 
+from ..agents.deployment_agent import DeploymentAgent
 from ..agents.monitoring import MonitoringAgent
 from ..agents.predictive_agent import PredictiveAgent
 from ..agents.remediation_agent import RemediationAgent
@@ -62,8 +68,9 @@ NODE_INFO: dict[str, dict[str, Any]] = {
     "remediate": {"label": "Remediation", "implemented": True, "phase": 4,
                   "description": ("Proposes a playbook fix; a human approves it; it runs and "
                                   "is verified against Prometheus.")},
-    "deploy": {"label": "Deployment", "implemented": False, "phase": 5,
-               "description": "Not implemented - Phase 5"},
+    "deploy": {"label": "Deployment", "implemented": True, "phase": 5,
+               "description": ("Pre-checks a requested version; a human approves it; it is "
+                               "started, health-checked and rolled back if it fails.")},
     "report": {"label": "Reporting", "implemented": False, "phase": 6,
                "description": "Not implemented - Phase 6"},
     "log": {"label": "Log", "implemented": True, "phase": 2,
@@ -75,6 +82,7 @@ def build_graph(
     monitoring: MonitoringAgent,
     predictive: PredictiveAgent,
     remediation: RemediationAgent,
+    deployment: DeploymentAgent,
     load_open_incidents: LoadOpenIncidents,
     load_open_predicted: LoadOpenIncidents,
     load_recent_risks: LoadRecentRisks,
@@ -195,8 +203,8 @@ def build_graph(
     graph.add_node("predict", predict)
     graph.add_node("route", route)
     graph.add_node("remediate", remediation.run)
-    for name in ("deploy", "report"):
-        graph.add_node(name, STUBS[name].run)
+    graph.add_node("deploy", deployment.run)
+    graph.add_node("report", STUBS["report"].run)
     graph.add_node("log", log)
 
     graph.add_edge(START, "monitor")

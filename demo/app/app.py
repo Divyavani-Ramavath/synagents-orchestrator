@@ -1,10 +1,25 @@
-"""demo-app: a small, harmless container for showing the Remediation Agent.
+"""demo-app: a small, harmless container for showing the Remediation Agent
+(Phase 4) and the Deployment Agent (Phase 5).
 
   http://localhost:8088/          a page with a "SIMULATED FAULT" button
   POST /fault/start               start REAL CPU load (a busy loop) inside THIS
                                   container only
   POST /fault/stop                stop it
   GET  /metrics                   this container's own CPU use, for Prometheus
+  GET  /health                    (Phase 5) {"status": "ok", "version": "v2"}:
+                                  what the Deployment Agent checks
+  GET  /version                   (Phase 5, v2 and later) the new endpoint that
+                                  "v2" adds, so the update is visible
+
+Phase 5: one image per version, all built from THIS file (docker-compose.yml
+passes different build arguments):
+  v1          the stable version
+  v2          a healthy update: a new look and the /version endpoint
+  v3-broken   SIMULATED FAULT, built broken ON PURPOSE (SIMULATED_FAULT=
+              broken-health). The app starts and serves its page, but its
+              /health really answers 503, so a deployment of it really fails
+              its health checks and is rolled back. Nothing about the check is
+              faked: only the bug is deliberate.
 
 The load is real, but it cannot hurt the computer:
   * docker-compose.yml limits this container to half a CPU core (cpus: 0.5),
@@ -31,6 +46,12 @@ from pathlib import Path
 
 PORT = 8080
 FAULT_MAX_SECONDS = int(os.getenv("FAULT_MAX_SECONDS", "600"))
+# Baked into the image at build time (see the Dockerfile).
+APP_VERSION = os.getenv("APP_VERSION", "dev")
+BROKEN_HEALTH = os.getenv("SIMULATED_FAULT", "") == "broken-health"
+STARTED = time.time()
+# The colour of the version banner, so a deployment is visible at a glance.
+COLOURS = {"v1": "#dbeafe", "v2": "#dcfce7", "v3-broken": "#fee2e2"}
 CGROUP = Path("/sys/fs/cgroup")
 
 _fault: dict = {"process": None, "started": None}
@@ -122,6 +143,9 @@ def metrics_text() -> str:
         "# HELP synagents_container_cpu_limit_cores CPU cores this container may use.",
         "# TYPE synagents_container_cpu_limit_cores gauge",
         f"synagents_container_cpu_limit_cores {cpu_limit_cores():.4f}",
+        "# HELP synagents_demo_app_info The version of the demo-app serving these metrics.",
+        "# TYPE synagents_demo_app_info gauge",
+        f'synagents_demo_app_info{{version="{APP_VERSION}"}} 1',
         "# HELP synagents_demo_fault_active 1 while the SIMULATED FAULT is running.",
         "# TYPE synagents_demo_fault_active gauge",
         f"synagents_demo_fault_active {1 if fault_active() else 0}",
@@ -139,8 +163,10 @@ PAGE = """<!doctype html>
  button{font-size:1rem;padding:.6rem 1.2rem;margin:.5rem .5rem 0 0;border-radius:.4rem;border:0;cursor:pointer}
  .fault{background:#b91c1c;color:#fff}.stop{background:#e5e7eb}
  code{background:#f3f4f6;padding:0 .3rem}
+ .version{padding:.75rem 1rem;border-radius:.5rem;margin-bottom:1rem}
 </style></head><body>
 <h1>demo-app</h1>
+<p class="version" style="background:__COLOUR__">Version <strong>__VERSION__</strong>__NOTE__</p>
 <p class="banner"><strong>SIMULATED FAULT demo.</strong> The button makes REAL CPU load
 inside this container only. Docker limits it to half a core, and it stops by itself
 after __MAX__ seconds.</p>
@@ -167,8 +193,26 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _health(self) -> None:
+        """Phase 5: what the Deployment Agent's health checks read."""
+        if BROKEN_HEALTH:
+            # SIMULATED FAULT: v3-broken was built with this bug on purpose.
+            self._send(503, json.dumps({
+                "status": "failing", "version": APP_VERSION,
+                "error": "SIMULATED FAULT: v3-broken was built broken on purpose "
+                         "(SIMULATED_FAULT=broken-health) to show automatic rollback."}),
+                "application/json")
+            return
+        self._send(200, json.dumps({"status": "ok", "version": APP_VERSION,
+                                    "uptime_seconds": round(time.time() - STARTED)}),
+                   "application/json")
+
     def do_GET(self) -> None:
-        if self.path == "/metrics":
+        if self.path == "/health":
+            self._health()
+        elif self.path == "/version" and APP_VERSION != "v1":
+            self._send(200, json.dumps({"version": APP_VERSION}), "application/json")
+        elif self.path == "/metrics":
             self._send(200, metrics_text(), "text/plain; version=0.0.4")
         elif self.path == "/status":
             started = _fault.get("started")
@@ -179,7 +223,13 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/healthz":
             self._send(200, "ok\n", "text/plain")
         elif self.path == "/":
-            self._send(200, PAGE.replace("__MAX__", str(FAULT_MAX_SECONDS)), "text/html")
+            note = (" &middot; SIMULATED FAULT: its /health answers 503 on purpose"
+                    if BROKEN_HEALTH else (" &middot; new in v2: <code>/version</code>"
+                                           if APP_VERSION != "v1" else ""))
+            page = (PAGE.replace("__MAX__", str(FAULT_MAX_SECONDS))
+                    .replace("__VERSION__", APP_VERSION).replace("__NOTE__", note)
+                    .replace("__COLOUR__", COLOURS.get(APP_VERSION, "#f3f4f6")))
+            self._send(200, page, "text/html")
         else:
             self._send(404, "not found\n", "text/plain")
 
@@ -192,11 +242,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "not found\n", "text/plain")
 
     def log_message(self, fmt: str, *args) -> None:
-        if not self.path.startswith(("/metrics", "/status", "/healthz")):
+        if not self.path.startswith(("/metrics", "/status", "/healthz", "/health")):
             super().log_message(fmt, *args)  # keep the logs readable
 
 
 if __name__ == "__main__":
-    print(f"demo-app listening on :{PORT} (container CPU limit {cpu_limit_cores():.2f} cores)",
-          flush=True)
+    print(f"demo-app {APP_VERSION} listening on :{PORT} "
+          f"(container CPU limit {cpu_limit_cores():.2f} cores)"
+          + (" - SIMULATED FAULT: /health will answer 503" if BROKEN_HEALTH else ""), flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

@@ -112,3 +112,22 @@ ACTION_TIMEOUT_SECONDS = _int("ACTION_TIMEOUT_SECONDS", 60)
 REMEDIATION_COOLDOWN_SECONDS = _int("REMEDIATION_COOLDOWN_SECONDS", 120)
 # After this many failed attempts on one incident, stop and escalate to a human.
 REMEDIATION_MAX_ATTEMPTS = _int("REMEDIATION_MAX_ATTEMPTS", 2)
+
+# --- Deployment Agent (Phase 5) ----------------------------------------------
+# Approvals reuse APPROVER_TOKEN and APPROVAL_TIMEOUT_MINUTES from Phase 4.
+#
+# Each demo-app version has its own container, created (stopped) by Docker
+# Compose, and its own port on 127.0.0.1. v1 keeps the Phase 4 port.
+DEMO_APP_PORT = _int("DEMO_APP_PORT", 8088)  # v1
+DEMO_V2_PORT = _int("DEMO_V2_PORT", 8089)
+DEMO_V3_PORT = _int("DEMO_V3_PORT", 8090)
+
+# A deployment is refused while the Predictive Agent's overall risk score
+# (0-100) is at or above this number.
+DEPLOY_MAX_RISK = float(os.getenv("DEPLOY_MAX_RISK", "60"))
+# How many /health checks IN A ROW the new version must pass, and how far apart.
+DEPLOY_HEALTH_CHECKS = _int("DEPLOY_HEALTH_CHECKS", 5)
+DEPLOY_HEALTH_INTERVAL_SECONDS = float(os.getenv("DEPLOY_HEALTH_INTERVAL_SECONDS", "3"))
+# The whole verification (start-up, health checks, Prometheus) must finish in
+# this time, or it counts as a failure and the deployment is rolled back.
+DEPLOY_VERIFY_TIMEOUT_SECONDS = _int("DEPLOY_VERIFY_TIMEOUT_SECONDS", 120)

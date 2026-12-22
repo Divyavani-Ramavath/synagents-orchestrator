@@ -10,7 +10,9 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from .models import (
+    DEPLOYMENT_ACTIVE_STATUSES,
     AgentAction,
+    Deployment,
     Event,
     Incident,
     MetricsSnapshot,
@@ -140,8 +142,13 @@ def all_snapshots(session: Session, limit: int = 50_000) -> list[dict]:
 
 
 def all_incidents_for_training(session: Session) -> list[dict]:
-    """Every incident, as the labels for evaluating the model."""
-    rows = session.scalars(select(Incident).order_by(Incident.opened_at))
+    """Every incident, as the labels for evaluating the model.
+
+    A failed deployment (metric "deployment", Phase 5) is left out: it is a
+    bad release, not something the machine's metrics could have predicted.
+    """
+    rows = session.scalars(
+        select(Incident).where(Incident.metric != "deployment").order_by(Incident.opened_at))
     return [incident_to_dict(r) for r in rows]
 
 
@@ -442,3 +449,218 @@ def resolve_incident(session: Session, incident_id: int, value: float, note: str
         message=note, details={"incident_id": incident_id, "value": value},
     ))
     return True
+
+
+# --- Phase 5: deployments --------------------------------------------------------
+#
+# Same compare-and-set idea as the remediation actions above: every status
+# change is an UPDATE ... WHERE status IN (expected), so only one caller can
+# make each move, and every move writes one audit line to the events table.
+
+
+def deployment_to_dict(row: Deployment) -> dict:
+    return {
+        "id": row.id,
+        "app": row.app,
+        "kind": row.kind,
+        "from_version": row.from_version,
+        "to_version": row.to_version,
+        "status": row.status,
+        "requested_by": row.requested_by,
+        "reason": row.reason,
+        "approver": row.approver,
+        "decision_note": row.decision_note,
+        "prechecks": row.prechecks,
+        "health_results": row.health_results or [],
+        "metrics": row.metrics,
+        "rollback_reason": row.rollback_reason,
+        "error": row.error,
+        "incident_id": row.incident_id,
+        "requested_at": _iso(row.requested_at),
+        "expires_at": _iso(row.expires_at),
+        "decided_at": _iso(row.decided_at),
+        "deploy_started_at": _iso(row.deploy_started_at),
+        "verify_started_at": _iso(row.verify_started_at),
+        "rollback_started_at": _iso(row.rollback_started_at),
+        "finished_at": _iso(row.finished_at),
+    }
+
+
+def deploy_audit(session: Session, deployment_id: int | None, level: str, message: str,
+                 details: dict) -> None:
+    """One line in the events table (source "deploy") for every change."""
+    session.add(Event(
+        created_at=datetime.now(timezone.utc), run_id=None, level=level, source="deploy",
+        message=message, details={"deployment_id": deployment_id, **details},
+    ))
+
+
+def create_deployment(session: Session, fields: dict) -> dict:
+    """Insert a request. The partial unique index refuses a second active one
+    for the same app (raised as DatabaseError code "conflict")."""
+    row = Deployment(status="requested", **fields)
+    session.add(row)
+    session.flush()  # assigns row.id, and runs the unique check now
+    what = "Rollback" if row.kind == "rollback" else "Deployment"
+    deploy_audit(session, row.id, "warning",
+                 f"{what} #{row.id} requested by {row.requested_by}: "
+                 f"{row.from_version or 'nothing'} -> {row.to_version}. Awaiting approval.",
+                 {"to": "requested", "reason": row.reason})
+    return deployment_to_dict(row)
+
+
+def get_deployment(session: Session, deployment_id: int) -> dict | None:
+    row = session.get(Deployment, deployment_id)
+    return None if row is None else deployment_to_dict(row)
+
+
+def list_deployments(session: Session, limit: int) -> list[dict]:
+    rows = session.scalars(select(Deployment).order_by(Deployment.id.desc()).limit(limit))
+    return [deployment_to_dict(r) for r in rows]
+
+
+def active_deployment(session: Session, app: str) -> dict | None:
+    """The one deployment of `app` that is still in progress, if any."""
+    row = session.scalars(
+        select(Deployment)
+        .where(Deployment.app == app, Deployment.status.in_(DEPLOYMENT_ACTIVE_STATUSES))
+        .order_by(Deployment.id.desc()).limit(1)
+    ).first()
+    return None if row is None else deployment_to_dict(row)
+
+
+def last_finished_deployment(session: Session, app: str) -> dict | None:
+    """The newest deployment that ended (any outcome): what happened last."""
+    row = session.scalars(
+        select(Deployment)
+        .where(Deployment.app == app, Deployment.status.in_(("succeeded", "rolled_back", "failed")))
+        .order_by(Deployment.id.desc()).limit(1)
+    ).first()
+    return None if row is None else deployment_to_dict(row)
+
+
+def last_success_to(session: Session, app: str, version: str) -> dict | None:
+    """The newest SUCCESSFUL deployment that made `version` live.
+
+    Its from_version is what was live before, i.e. what a rollback goes back to.
+    """
+    row = session.scalars(
+        select(Deployment)
+        .where(Deployment.app == app, Deployment.status == "succeeded",
+               Deployment.to_version == version)
+        .order_by(Deployment.id.desc()).limit(1)
+    ).first()
+    return None if row is None else deployment_to_dict(row)
+
+
+def deployment_transition(
+    session: Session,
+    deployment_id: int,
+    expected: tuple[str, ...],
+    new_status: str,
+    *,
+    not_expired_at: datetime | None = None,
+    audit_message: str | None = None,
+    audit_level: str = "info",
+    **fields,
+) -> dict | None:
+    """Move a deployment to `new_status`, but ONLY if it is in `expected` now.
+
+    Returns the updated row, or None if someone else got there first.
+    """
+    query = (
+        update(Deployment)
+        .where(Deployment.id == deployment_id, Deployment.status.in_(expected))
+        .values(status=new_status, **fields)
+    )
+    if not_expired_at is not None:
+        query = query.where(Deployment.expires_at > not_expired_at)
+    if session.execute(query).rowcount != 1:
+        return None
+    row = session.get(Deployment, deployment_id)
+    session.refresh(row)
+    deploy_audit(session, deployment_id, audit_level,
+                 audit_message or f"Deployment #{deployment_id} is now {new_status}.",
+                 {"to": new_status, "from": list(expected),
+                  **{k: v for k, v in fields.items()
+                     if k in ("approver", "decision_note", "error", "rollback_reason")}})
+    return deployment_to_dict(row)
+
+
+def update_deployment_fields(session: Session, deployment_id: int, **fields) -> None:
+    """Save details (metrics, errors) without changing the status."""
+    session.execute(update(Deployment).where(Deployment.id == deployment_id).values(**fields))
+
+
+def append_health_result(session: Session, deployment_id: int, result: dict) -> None:
+    """Add one health check to the row as soon as it happens, so the dashboard
+    timeline shows each check live rather than all at the end."""
+    row = session.get(Deployment, deployment_id)
+    if row is not None:
+        # A new list (not .append) so SQLAlchemy notices the JSON changed.
+        row.health_results = [*(row.health_results or []), result]
+
+
+def overdue_deployments(session: Session, now: datetime) -> list[int]:
+    rows = session.scalars(
+        select(Deployment.id).where(Deployment.status == "requested", Deployment.expires_at <= now)
+    )
+    return list(rows)
+
+
+def unfinished_deployments(session: Session) -> list[int]:
+    """Approved or mid-way: work that must be carried on (e.g. after a restart)."""
+    rows = session.scalars(
+        select(Deployment.id)
+        .where(Deployment.status.in_(("approved", "deploying", "verifying", "rolling_back")))
+        .order_by(Deployment.id)
+    )
+    return list(rows)
+
+
+def active_remediation_on(session: Session, targets: frozenset[str] | set[str]) -> list[dict]:
+    """Remediation actions that are proposed, approved or running on these containers."""
+    rows = session.scalars(
+        select(RemediationAction).where(
+            RemediationAction.status.in_(("proposed", "approved", "running")),
+            RemediationAction.target.in_(list(targets)),
+        )
+    )
+    return [remediation_action_to_dict(r) for r in rows]
+
+
+def open_deployment_incident(session: Session, target: str, passed_percent: float,
+                             note: str) -> int:
+    """A CRITICAL incident for a rollback that failed: the app may be down.
+
+    value = percent of the rollback's health checks that passed; threshold =
+    100, since every one must pass. It is never closed by the metric rules;
+    a later deployment that passes its checks closes it.
+    """
+    now = datetime.now(timezone.utc)
+    row = Incident(severity="critical", metric="deployment", target=target,
+                   value=passed_percent, threshold=100.0, status="open", opened_at=now)
+    session.add(row)
+    session.flush()
+    session.add(Event(created_at=now, run_id=None, level="error", source="deploy",
+                      message=f"Critical incident #{row.id} opened: {note}",
+                      details={"incident_id": row.id, "target": target}))
+    return row.id
+
+
+def resolve_open_incidents(session: Session, note: str, *, target: str | None = None,
+                           metric: str | None = None) -> list[int]:
+    """Close open incidents for a container (and/or of one metric), with a reason."""
+    query = select(Incident).where(Incident.status == "open")
+    if target is not None:
+        query = query.where(Incident.target == target)
+    if metric is not None:
+        query = query.where(Incident.metric == metric)
+    now, closed = datetime.now(timezone.utc), []
+    for row in session.scalars(query):
+        row.status, row.resolved_at = "resolved", now
+        closed.append(row.id)
+        session.add(Event(created_at=now, run_id=None, level="info", source="deploy",
+                          message=f"Incident #{row.id} ({row.metric} on {row.target}) resolved: "
+                                  f"{note}", details={"incident_id": row.id}))
+    return closed

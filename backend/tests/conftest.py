@@ -9,11 +9,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app import config
 from app.main import app, get_agent, get_approver_token, get_db, get_orchestrator
+from app.deployment.service import DeploymentService, DeploySettings
 from app.ml.model_store import ModelStore
 from app.orchestrator import OrchestratorService
 from app.remediation.service import RemediationService, Settings
 
-from .fakes import FakeDocker, FakePrometheus, sqlite_db
+from .fakes import FakeDemoApps, FakeDocker, FakePrometheus, sqlite_db
 
 APPROVER_TOKEN = "test-approver-token"
 
@@ -71,7 +72,30 @@ def remediation(db, prometheus, docker, checkpointer, tmp_path):
 
 
 @pytest.fixture
-def orchestrator(prometheus, db, store, remediation):
+def demo(docker):
+    """SIMULATED demo-app versions answering /health (Phase 5)."""
+    return FakeDemoApps(docker)
+
+
+def make_deployment(db, prometheus, docker, demo, checkpointer, **settings):
+    """A DeploymentService over the fakes. No waiting between checks in tests."""
+    return DeploymentService(
+        db, prometheus.agent().prometheus, docker.client(), demo.probe(),
+        settings=DeploySettings(**{"health_interval_seconds": 0, "startup_attempts": 3,
+                                   "metrics_attempts": 3, "verify_timeout_seconds": 5,
+                                   **settings}),
+        checkpointer=checkpointer,
+        sleep=_no_wait,
+    )
+
+
+@pytest.fixture
+def deployment(db, prometheus, docker, demo, checkpointer):
+    return make_deployment(db, prometheus, docker, demo, checkpointer)
+
+
+@pytest.fixture
+def orchestrator(prometheus, db, store, remediation, deployment):
     return OrchestratorService(
         prometheus.agent(),
         db,
@@ -81,6 +105,7 @@ def orchestrator(prometheus, db, store, remediation):
         # runs it wants, so nothing happens behind its back.
         retrain_enabled=False,
         remediation=remediation,
+        deployment=deployment,
     )
 
 

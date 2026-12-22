@@ -5,6 +5,9 @@ the dashboard retrain on demand, and reports what the current model is.
 
 Since Phase 4 it also starts the Remediation service's background ticker,
 which expires old proposals and carries on approved work after a restart.
+
+Since Phase 5 it does the same for the Deployment service, and turns a
+deployment request from the API into an orchestrator run (request_deployment).
 """
 
 import asyncio
@@ -16,6 +19,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from ..agents.deployment_agent import DeploymentAgent
 from ..agents.monitoring import MonitoringAgent
 from ..agents.predictive_agent import PredictiveAgent
 from ..agents.remediation_agent import RemediationAgent
@@ -31,6 +35,8 @@ from ..db import (
 )
 from ..db import repository
 from ..ml import risk, trainer
+from ..deployment.service import DeploymentBlocked, DeploymentService
+from ..deployment.service import build_from_config as build_deployment
 from ..ml.model_store import ModelStore
 from ..remediation.service import RemediationService, build_from_config
 from .graph import NODE_INFO, build_graph
@@ -77,6 +83,7 @@ class OrchestratorService:
         min_training_minutes: int = 60,
         min_training_rows: int = 50,
         remediation: RemediationService | None = None,
+        deployment: DeploymentService | None = None,
     ):
         self._db = db
         self.interval_seconds = interval_seconds
@@ -95,6 +102,9 @@ class OrchestratorService:
         # node in this graph that proposes them.
         self.remediation = remediation or build_from_config(db, monitoring.prometheus)
         self.remediation_agent = RemediationAgent(self.remediation)
+        # Phase 5. Same split: the service runs the workflows, the agent is the node.
+        self.deployment = deployment or build_deployment(db, monitoring.prometheus)
+        self.deployment_agent = DeploymentAgent(self.deployment)
 
         self._lock = asyncio.Lock()
         self._training_lock = asyncio.Lock()
@@ -107,6 +117,7 @@ class OrchestratorService:
             monitoring,
             self._predictive,
             self.remediation_agent,
+            self.deployment_agent,
             self._load_open_incidents,
             self._load_open_predicted,
             self._load_recent_risks,
@@ -115,15 +126,22 @@ class OrchestratorService:
 
     # ---------------------------------------------------------------- running
 
-    async def run_once(self, trigger: str, intent: str | None = None) -> dict[str, Any]:
-        """Run the whole graph once and return a summary of what happened."""
-        if self._lock.locked():
+    async def run_once(self, trigger: str, intent: str | None = None,
+                       deploy_request: dict | None = None, wait: bool = False) -> dict[str, Any]:
+        """Run the whole graph once and return a summary of what happened.
+
+        `wait=True` waits for a run in progress to finish instead of refusing
+        (used by deployment requests, which must not fail just because a
+        scheduled run happened to be going at that moment).
+        """
+        if self._lock.locked() and not wait:
             raise RunInProgress("An orchestrator run is already in progress.")
         async with self._lock:
             initial: OrchestratorState = {
                 "run_id": str(uuid.uuid4()),
                 "trigger": trigger,
                 "intent": intent,
+                "deploy_request": deploy_request,
                 "started_at": _now().isoformat(),
                 "path": [],
                 "agent_calls": [],
@@ -148,6 +166,37 @@ class OrchestratorService:
             self._last_run = record
             return record
 
+    async def request_deployment(self, version: str, requested_by: str,
+                                 reason: str) -> dict[str, Any]:
+        """POST /api/deployments: one orchestrator run that carries the request.
+
+        Returns the Deployment Agent's answer when it accepted the request.
+        Raises DeploymentBlocked, with every reason, when it did not - including
+        when the router sent the run elsewhere because something is wrong.
+        """
+        request = {"version": version, "requested_by": requested_by, "reason": reason}
+        record = await self.run_once("manual", "deploy", deploy_request=request, wait=True)
+        if record["status"] == "failed":
+            raise DeploymentBlocked(
+                f"The orchestrator run failed, so nothing was requested: "
+                f"{record['error']['message']}", record["error"].get("hint", ""))
+        if record["route"] != "deploy":
+            check = {"check": "orchestrator routed to the Deployment Agent", "passed": False,
+                     "detail": (f"The orchestrator sent this run to the '{record['route']}' "
+                                f"agent instead: {record['route_reason']} A deployment only "
+                                "starts when nothing more urgent is open.")}
+            await self._db.run(lambda s: repository.deploy_audit(
+                s, None, "warning", f"Deployment of {version} BLOCKED (asked by "
+                                    f"{requested_by}): {check['detail']}", {"checks": [check]}))
+            raise DeploymentBlocked(f"Deployment of {version} refused.", check["detail"],
+                                    checks=[check])
+        result = record["deployment"]
+        if not result.get("accepted"):
+            raise DeploymentBlocked(f"Deployment of {version} refused by the pre-checks.",
+                                    "Each failed check below says what to fix.",
+                                    checks=result.get("checks", []))
+        return {"run_id": record["run_id"], "path": record["path"], **result}
+
     @staticmethod
     def _make_record(state: dict[str, Any], error: dict | None, seconds: float) -> dict[str, Any]:
         monitoring = state.get("monitoring") or {}
@@ -166,6 +215,7 @@ class OrchestratorService:
             "monitoring_ok": monitoring.get("ok"),
             "monitoring_error": monitoring.get("error"),
             "saved": state.get("saved"),
+            "deployment": state.get("deployment"),
             # The shared state, as the dashboard shows it.
             "state": {
                 "latest_metrics": monitoring.get("metrics"),
@@ -187,6 +237,7 @@ class OrchestratorService:
         # Always on: expiring proposals and recovering after a restart must
         # happen even when the automatic orchestrator runs are switched off.
         self.remediation.start()
+        self.deployment.start()
         if self.retrain_enabled and self._retrain_task is None:
             self._retrain_task = asyncio.create_task(
                 self._retrain_loop(), name="model-retrainer"
@@ -200,6 +251,7 @@ class OrchestratorService:
                 await asyncio.gather(task, return_exceptions=True)
                 setattr(self, attribute, None)
         await self.remediation.stop()
+        await self.deployment.stop()
 
     async def _loop(self) -> None:
         while True:
@@ -525,6 +577,7 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
             "prediction": prediction,
             "pending_actions": state.get("pending_actions", []),
             "remediation": state.get("remediation"),
+            "deployment": state.get("deployment"),
         },
     ))
     saved["events"] += 1

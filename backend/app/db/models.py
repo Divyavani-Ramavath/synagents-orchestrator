@@ -221,3 +221,81 @@ class RemediationAction(Base):
             sqlite_where=text("status IN ('proposed', 'approved', 'running')"),
         ),
     )
+
+
+# Statuses in which a deployment is still "in progress". At most ONE
+# deployment per app may be in one of these at a time (partial unique index
+# below), so two clicks, two browser tabs or two backends can never deploy at
+# the same time: the database itself refuses the second one.
+DEPLOYMENT_ACTIVE_STATUSES = ("requested", "approved", "deploying", "verifying", "rolling_back")
+
+
+class Deployment(Base):
+    """One request to deploy (or roll back) the demo app (Phase 5).
+
+    Status flow (the only allowed moves, enforced in repository.py):
+
+        requested -> approved -> deploying -> verifying -> succeeded
+                  -> rejected                    |  any check fails or times out
+                  -> expired                     v
+                                            rolling_back -> rolled_back  (previous version verified)
+                                                         -> failed       (rollback did not work:
+                                                                          a critical incident is opened)
+
+    `rolling_back` is a short in-between step. It is stored so that, if the
+    backend stops in the middle of a rollback, it knows to finish it.
+
+    kind = "deploy" (a human picked a version) or "rollback" (the manual
+    Rollback button: a deployment of the PREVIOUS version, with the same
+    approval, checks and automatic rollback).
+
+    Rows are never deleted: this table is the deployment audit trail. Each
+    status change also writes an Event row (source "deploy").
+    """
+
+    __tablename__ = "deployments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    app: Mapped[str] = mapped_column(String(32), default="demo-app")
+    kind: Mapped[str] = mapped_column(String(16), default="deploy")  # deploy | rollback
+    # NULL = nothing was running before (the very first deployment).
+    from_version: Mapped[str | None] = mapped_column(String(32))
+    to_version: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), default="requested", index=True)
+
+    requested_by: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text, default="")  # why it was requested
+    approver: Mapped[str | None] = mapped_column(String(64))  # who approved / rejected
+    decision_note: Mapped[str | None] = mapped_column(Text)
+
+    # The pre-deployment checks, each {"check", "passed", "detail"}.
+    prechecks: Mapped[list | None] = mapped_column(JSON)
+    # Every /health check of the new version, and of the old one after a
+    # rollback, as it happened: {"phase", "at", "passed", "detail", ...}.
+    health_results: Mapped[list | None] = mapped_column(JSON)
+    # What Prometheus said about the new container (scraped? CPU?).
+    metrics: Mapped[dict | None] = mapped_column(JSON)
+    rollback_reason: Mapped[str | None] = mapped_column(Text)  # why it was rolled back
+    error: Mapped[str | None] = mapped_column(Text)
+    # The critical incident opened when a rollback failed.
+    incident_id: Mapped[int | None] = mapped_column(Integer)
+
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deploy_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verify_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rollback_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index(
+            "uq_deployment_one_active_per_app",
+            "app",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('requested', 'approved', 'deploying', 'verifying', 'rolling_back')"),
+            sqlite_where=text(
+                "status IN ('requested', 'approved', 'deploying', 'verifying', 'rolling_back')"),
+        ),
+    )

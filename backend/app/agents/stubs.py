@@ -3,14 +3,15 @@
 NOT IMPLEMENTED. These do no real work. When the orchestrator routes to one,
 it only records that it was called. The record is saved to the agent_actions
 table with status "not_implemented", so the dashboard cannot mistake it for a
-real action (for example, the deployment stub does NOT deploy anything).
+real action (for example, the reporting stub does NOT write any report).
 
 To build a phase later: replace the matching instance below with a real agent
 that has the same `run(state)` method. The graph does not change.
 
 Phase 3 did exactly that: the "predict" stub that used to be in this file was
 replaced by the real agent in predictive_agent.py. Phase 4 did it again: the
-"remediate" stub became the real agent in remediation_agent.py.
+"remediate" stub became the real agent in remediation_agent.py, and Phase 5
+turned the "deploy" stub into the real agent in deployment_agent.py.
 """
 
 from typing import Any
@@ -54,9 +55,9 @@ class StubAgent:
         }
 
 
-# "predict" (Phase 3) and "remediate" (Phase 4) are no longer here: they are
-# real agents now, in predictive_agent.py and remediation_agent.py.
-deployment = StubAgent("deploy", 5, "Roll out and roll back changes.")
+# "predict" (Phase 3), "remediate" (Phase 4) and "deploy" (Phase 5) are no
+# longer here: they are real agents now, in predictive_agent.py,
+# remediation_agent.py and deployment_agent.py.
 reporting = StubAgent("report", 6, "Summarise activity into reports.")
 
-STUBS = {agent.name: agent for agent in (deployment, reporting)}
+STUBS = {agent.name: agent for agent in (reporting,)}

@@ -3,6 +3,7 @@ import MonitorPage from './pages/MonitorPage.jsx'
 import OrchestratorPage from './pages/OrchestratorPage.jsx'
 import PredictionsPage from './pages/PredictionsPage.jsx'
 import RemediationPage from './pages/RemediationPage.jsx'
+import DeploymentsPage from './pages/DeploymentsPage.jsx'
 
 // No router library is needed for a few pages: a tab simply picks which to show.
 const PAGES = [
@@ -10,6 +11,7 @@ const PAGES = [
   ['orchestrator', 'Orchestrator', OrchestratorPage],
   ['predictions', 'Predictions', PredictionsPage],
   ['remediation', 'Remediation', RemediationPage],
+  ['deployments', 'Deployments', DeploymentsPage],
 ]
 
 export default function App() {

@@ -8,12 +8,16 @@ itself refuses every API call except the few we enabled:
     ALLOW_LOGS=1      read container logs      GET  /containers/{name}/logs
     ALLOW_RESTARTS=1  restart                  POST /containers/{name}/restart
     ALLOW_STOP=1      stop                     POST /containers/{name}/stop
+    ALLOW_START=1     start (Phase 5)          POST /containers/{name}/start
+    IMAGES=1          read image details       GET  /images/{tag}/json
+                      (Phase 5; read-only, because POST stays 0)
     POST=0            everything else that changes something: create, exec,
                       delete, pull, build ... all refused with HTTP 403
 
 So even a bug in this backend cannot start a shell in a container or create a
-new one: the proxy would refuse. The backend's own allowlist (actions.py) is a
-second, independent wall in front of this one.
+new one: the proxy would refuse. The backend's own allowlists (actions.py for
+remediation, deployment/versions.py for deployments) are a second,
+independent wall in front of this one.
 
 Docker API reference: https://docs.docker.com/reference/api/engine/
 """
@@ -25,6 +29,8 @@ import httpx
 # A container name as Docker allows it. Checking it stops a "name" such as
 # "../../images/create" from turning into a different API path.
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+# An image reference with an explicit tag, e.g. "synagents-demo-app:v2".
+IMAGE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}:[A-Za-z0-9_.-]{1,64}$")
 
 
 class DockerError(Exception):
@@ -61,9 +67,11 @@ class DockerClient:
     def address(self) -> str:
         return str(self._http.base_url)
 
-    async def _call(self, method: str, path: str, name: str, **params) -> httpx.Response:
-        if not NAME_PATTERN.match(name):
-            raise TargetNotFound(f"'{name}' is not a valid container name.")
+    async def _call(self, method: str, path: str, name: str, *, kind: str = "container",
+                    **params) -> httpx.Response:
+        pattern = IMAGE_PATTERN if kind == "image" else NAME_PATTERN
+        if not pattern.match(name):
+            raise TargetNotFound(f"'{name}' is not a valid {kind} name.")
         try:
             response = await self._http.request(method, path.format(name=name), params=params)
         except httpx.TimeoutException as exc:
@@ -77,6 +85,9 @@ class DockerClient:
                 "Start Docker Desktop, then: docker compose up -d socket-proxy",
             ) from exc
         if response.status_code == 404:
+            if kind == "image":
+                raise TargetNotFound(f"There is no local image called '{name}'.",
+                                     "Build the demo images with: docker compose --profile demo build")
             raise TargetNotFound(f"There is no container called '{name}'.",
                                  "List containers with: docker ps -a")
         if response.status_code == 403:
@@ -99,7 +110,16 @@ class DockerClient:
         await self._call("POST", "/containers/{name}/restart", name, t=grace_seconds)
 
     async def stop(self, name: str, grace_seconds: int = 10) -> None:
+        # Docker answers 304 when it is already stopped; that is not an error.
         await self._call("POST", "/containers/{name}/stop", name, t=grace_seconds)
+
+    async def start(self, name: str) -> None:
+        """Start an existing (created or stopped) container. 304 = already running."""
+        await self._call("POST", "/containers/{name}/start", name)
+
+    async def image(self, tag: str) -> dict:
+        """Details of one LOCAL image (its Id). Read-only: nothing is pulled."""
+        return (await self._call("GET", "/images/{name}/json", tag, kind="image")).json()
 
     async def logs(self, name: str, tail: int = 30) -> str:
         response = await self._call(

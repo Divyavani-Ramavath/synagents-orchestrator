@@ -82,3 +82,10 @@ def container_cpu(container: str | None = None) -> str:
         f"100 * rate(synagents_container_cpu_usage_seconds_total{where}[15s])"
         f" / synagents_container_cpu_limit_cores{where}"
     )
+
+
+# --- Phase 5: is a deployed version really being scraped? ------------------------
+# 1 = Prometheus's last scrape of that container's /metrics worked, 0 = it
+# failed, no result = Prometheus does not know the target (see prometheus.yml).
+def container_up(container: str) -> str:
+    return f'up{{job="containers", container="{container}"}}'

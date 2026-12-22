@@ -9,12 +9,19 @@ A multi-agent system for IT operations.
 - **Phase 3** adds the **Predictive Failure Agent**: a real
   machine-learning agent that scores the risk of a failure *before* it happens,
   trained with scikit-learn on the history stored in PostgreSQL.
-- **Phase 4** (this version) adds the **Remediation Agent with human approval**:
+- **Phase 4** adds the **Remediation Agent with human approval**:
   it proposes a fix from a rule-based playbook, waits for a person to approve
   it, runs it through a locked-down Docker proxy, then re-reads the real metric
   in Prometheus to check that the fix worked. Jump to
   [Remediation](#remediation-agent-phase-4) or the
-  [Phase 4 demo](#phase-4-demo-incident--approval--restart--recovery).
+  [Phase 4 demo](#phase-4-demo-incident---approval---restart---recovery).
+- **Phase 5** (this version) adds the **Deployment Agent**: it deploys a new
+  version of the demo app after a human approves it, starts it *next to* the
+  old one, checks its `/health` five times in a row and its real metrics in
+  Prometheus, and **rolls back by itself** if anything fails. Jump to
+  [Deployment](#deployment-agent-phase-5), the
+  [Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback) or the
+  [review questions](#phase-5-review-questions).
 
 Phase 3 reports its own accuracy honestly, including when that accuracy is
 poor, and refuses to train at all when there is too little data. See
@@ -34,7 +41,9 @@ model measured on a real machine, and why.
 | Remediation agent: playbook, approval, execution, verification | **Real** (Phase 4). Acts only on containers labelled `synagents.remediable=true` |
 | Before/after metrics of an action | **Real**, re-read from Prometheus. "Succeeded" is only ever shown after that check |
 | Dry-run mode (`REMEDIATION_DRY_RUN=true`) | Every check is real, nothing is changed. Rows are labelled **DRY RUN** and end as `dry_run`, never `succeeded` |
-| Deployment agent | **Stub. Not implemented - Phase 5** |
+| Deployment agent: pre-checks, approval, deploy, verification, rollback | **Real** (Phase 5). Deploys only the allowlisted demo-app versions |
+| Health checks and metrics of a deployment | **Real**: HTTP calls to the new version's `/health`, and Prometheus. "Succeeded" is only ever shown after them |
+| `v3-broken` demo version | **SIMULATED FAULT**: built broken on purpose. Its `/health` really answers 503, so the failure and the rollback are real |
 | Reporting agent | **Stub. Not implemented - Phase 6** |
 
 A stub only records "I was called". It does **not** deploy or
@@ -48,7 +57,8 @@ three places, all labelled:
   Docker, the database) so the tests run without Docker.
 - [demo/app/](demo/app/app.py) - the demo-app's **SIMULATED FAULT** button. The
   fault is artificial; the CPU load it causes, the metrics, the restart and the
-  recovery are all real.
+  recovery are all real. Also the **`v3-broken`** version (Phase 5), built with
+  a deliberate bug so that a deployment has something real to roll back.
 - [scripts/demo-load.ps1](scripts/demo-load.ps1) - **SIMULATED LOAD**. It makes
   the machine genuinely busy so a prediction has something to predict. The
   *work* is artificial; every measurement taken of it is real.
@@ -79,16 +89,20 @@ three places, all labelled:
                             |   +-> Remediation   (REAL) --+------->|  agent_actions     |
                             |   |   proposes; approval     |        |  events            |
                             |   |   workflows paused here -+------->|  remediation_actions
-                            |   +-> Deployment    (stub)   |        |  checkpoints (LangGraph)
-                            |   +-> Reporting     (stub)   |        +--------------------+
-                            +----+----------+--------------+
-                                 | HTTP     |
-                                 v          |   +-------------------------+
-                       +--------------------+   | demo-app   :8088        |
-                       | socket-proxy :2375 |-->| label remediable=true   |
-                       | allows ONLY: read, |   | SIMULATED FAULT button  |
-                       | logs, restart, stop|   | /metrics = its own CPU  |---> scraped by
-                       +--------------------+   +-------------------------+     Prometheus
+                            |   +-> Deployment    (REAL) --+------->|  deployments       |
+                            |   |   pre-checks; deployment |        |  checkpoints (LangGraph)
+                            |   |   workflows paused here  |        +--------------------+
+                            |   +-> Reporting     (stub)   |
+                            +----+----------+---------+----+
+                                 | HTTP     |         | GET /health (Phase 5)
+                                 v          |         v
+                       +--------------------+   +-------------------------------+
+                       | socket-proxy :2375 |-->| demo-v1 :8088  demo-v2 :8089  |
+                       | allows ONLY: read  |   | demo-v3-broken :8090          |
+                       | containers+images, |   | one container per version,    |
+                       | logs, start,       |   | SIMULATED FAULT button,       |---> scraped by
+                       | restart, stop      |   | /metrics = its own CPU        |     Prometheus
+                       +--------------------+   +-------------------------------+
                          | /var/run/docker.sock (only this container sees it)
                          v
                        Docker Engine
@@ -103,7 +117,8 @@ three places, all labelled:
                             | React      :5173 |
                             +------------------+
 
-  In Docker:      Node Exporter, Prometheus, Grafana, PostgreSQL, socket-proxy, demo-app
+  In Docker:      Node Exporter, Prometheus, Grafana, PostgreSQL, socket-proxy,
+                  and (profile "demo") demo-v1, demo-v2, demo-v3-broken
   Outside Docker: FastAPI (with the orchestrator inside it), React
   Arrows between services point from the one that asks to the one that answers.
   The orchestrator is not a separate service: it is a background task inside
@@ -130,7 +145,8 @@ route        Chooses the next agent and writes down the reason.
   |
   +--- critical incident open ----> remediate  (REAL, Phase 4: proposes a fix)
   +--- predicted failure open ----> remediate  (REAL, Phase 4)
-  +--- manual request         ----> deploy / report (stubs, Phases 5/6)
+  +--- manual request         ----> deploy (REAL, Phase 5: pre-checks a deployment)
+  |                                   or report (stub, Phase 6)
   +--- warning, all normal, or monitoring failed ---> report (stub, Phase 6)
   |
 log          Saves the snapshot, incident changes, risk scores, predicted
@@ -150,7 +166,9 @@ first match wins):
 2. Any active incident is **critical**: route to `remediate`.
 3. Any **predicted failure** is open: route to `remediate`, to act before it
    happens.
-4. A manual run asked for `deploy` or `report`: go there.
+4. A manual run asked for `deploy` or `report`: go there. (Since Phase 5,
+   every deployment request is such a run: see
+   [The flow](#the-flow-1) of the Deployment Agent.)
 5. Any active incident is a **warning**: route to `report`.
 6. Otherwise everything is normal: route to `report`.
 
@@ -186,7 +204,9 @@ missing reading never resolves an incident.
 | The machine learning behind it | [app/ml/](backend/app/ml/) |
 | The real Remediation Agent (Phase 4) | [agents/remediation_agent.py](backend/app/agents/remediation_agent.py) |
 | The approval workflow: `interrupt()` and the PostgreSQL checkpointer | [remediation/workflow.py](backend/app/remediation/workflow.py), [remediation/checkpointer.py](backend/app/remediation/checkpointer.py) |
-| Remaining stub agents (Phases 5 and 6) | [agents/stubs.py](backend/app/agents/stubs.py) |
+| The real Deployment Agent (Phase 5) | [agents/deployment_agent.py](backend/app/agents/deployment_agent.py) |
+| Its workflow: approval, deploy, verify, rollback | [deployment/workflow.py](backend/app/deployment/workflow.py), [deployment/service.py](backend/app/deployment/service.py) |
+| The remaining stub agent (Phase 6) | [agents/stubs.py](backend/app/agents/stubs.py) |
 
 The Phase 1 Monitoring Agent is used as it was: `MonitoringAgent.run(state)`
 already returned a state update, so `monitor` only wraps it.
@@ -268,15 +288,16 @@ writes a line to `events`, so the full history of an action can be read back.
    "run this command" action anywhere. A playbook naming anything else is
    refused as a whole, and the name is checked again just before execution.
 2. **Only labelled containers.** A container must carry
-   `synagents.remediable=true`. In this project only the demo-app does. The
-   label is read from Docker every time, just before acting.
+   `synagents.remediable=true`. In this project only the demo-app versions
+   do. The label is read from Docker every time, just before acting.
 3. **Protected parts are never touched**, labelled or not: anything whose
    name, Compose service or image contains `postgres`, `prometheus`, `backend`,
    `socket-proxy`, `orchestrator`, `grafana` or `node-exporter`.
 4. **No Docker socket in the backend.** The backend talks to a
    [socket proxy](https://github.com/linuxserver/docker-socket-proxy) on
    `127.0.0.1:2375`. The proxy is the only container that sees the socket, and
-   it forwards only: read container details, read logs, restart, stop.
+   it forwards only: read container details, read logs, restart, stop (and,
+   since Phase 5, start, and read image details).
    Create, exec, delete, pull and the rest are refused with HTTP 403 by the
    proxy itself. It sits on its own Docker network, so no container (not even
    the demo-app) can reach it.
@@ -346,6 +367,155 @@ The checkpointer is LangGraph's `PostgresSaver` run in a worker thread
 async version needs psycopg's async mode, which does not work with the event
 loop uvicorn uses on Windows.
 
+## Deployment Agent (Phase 5)
+
+The Deployment Agent deploys a new version of the **demo app**, and nothing
+else. It never touches PostgreSQL, Prometheus, Grafana, the socket proxy, the
+backend or itself: the only things it can start or stop are the three
+containers in the allowlist in
+[deployment/versions.py](backend/app/deployment/versions.py).
+
+| Version | Image | Container | Port | What it is |
+|---|---|---|---|---|
+| `v1` | `synagents-demo-app:v1` | `synagents-demo-v1` | 8088 | The stable version (the same app as Phase 4) |
+| `v2` | `synagents-demo-app:v2` | `synagents-demo-v2` | 8089 | A healthy update: a version banner and a `/version` endpoint |
+| `v3-broken` | `synagents-demo-app:v3-broken` | `synagents-demo-v3-broken` | 8090 | **SIMULATED FAULT**: built broken on purpose. Its `/health` really answers 503, so the agent's failure detection and rollback are tested for real |
+
+All three are built from the same [demo/app/](demo/app/Dockerfile) with a
+different `APP_VERSION` (and, for v3, `SIMULATED_FAULT=broken-health`) build
+argument. Anything not in the table is refused with "not on the allowlist".
+
+### The flow
+
+```text
+ Deployments tab: pick a version, "Request deployment"   (needs the approver token)
+        |
+        v
+ orchestrator run (intent = deploy):  monitor -> analyze -> predict -> route
+        |                                                               |
+        |   route picks REMEDIATE instead (critical incident / predicted failure)
+        |   -> BLOCKED: "the orchestrator routed to the Deployment Agent" fails
+        v
+ Deployment Agent: 11 PRE-CHECKS (image exists, no critical incident, risk < limit, ...)
+        |                                        |
+        | all pass                               | any fails
+        v                                        v
+ status REQUESTED  -- deployment workflow      BLOCKED: 409 with every failed
+ pauses in interrupt() (15-minute expiry)      check in plain English, nothing runs
+        |
+        +-- Reject ----------------> REJECTED   (nothing deployed)
+        +-- 15 minutes pass -------> EXPIRED    (nothing deployed)
+        +-- Approve (once only) ---> APPROVED
+                                        |
+                                        v
+                                    DEPLOYING:  start the new container NEXT TO the old one
+                                        |       (old version keeps serving)
+                                        v
+                                    VERIFYING:  1. wait until /health answers at all
+                                        |       2. /health passes 5 times in a row
+                                        |       3. Docker says the container is running
+                                        |       4. Prometheus: up == 1, CPU below 70 %
+                       all passed  /         \  any check fails, or 120 s timeout
+                                  v           v
+                    SUCCEEDED              ROLLING_BACK:  start the previous version,
+               (old version is stopped,         |         stop the new one, then
+                kept for a rollback;            |         VERIFY the previous version too
+                matching incidents closed)      |
+                                      passed /     \ failed
+                                            v       v
+                                    ROLLED_BACK    FAILED + a CRITICAL incident
+                                                   "deployment" is opened for a human
+```
+
+**"Succeeded" is only ever written after all four verification steps pass.**
+Docker's "started" means nothing to the agent on its own.
+
+### The status of a deployment
+
+| Status | Meaning |
+|---|---|
+| `requested` | Passed the pre-checks, waiting for a human. Expires after `APPROVAL_TIMEOUT_MINUTES` (15) |
+| `approved` / `rejected` / `expired` | The human's decision, or no decision in time. Rejected and expired deploy nothing |
+| `deploying` | Starting the new version's container |
+| `verifying` | Health checks and metrics on the new version |
+| `succeeded` | Every check passed; the old version was stopped (not deleted) |
+| `rolling_back` | A check failed: going back to the previous version (one extra status, so the dashboard and a restarted backend can see that a rollback is under way) |
+| `rolled_back` | The previous version is back and passed its own health checks |
+| `failed` | Even the rollback did not pass. A **critical incident** is opened |
+
+The manual **Rollback** button creates a deployment of `kind = rollback` (from
+the live version to the previous one). It goes through the same approval,
+deploy and verification, and if *it* fails, it is rolled back in turn.
+
+### Pre-checks
+
+Every request is checked before anyone is asked to approve it, and the reply
+says in plain English why it was refused
+([deployment/checks.py](backend/app/deployment/checks.py), a pure function).
+
+| Check | Blocks when |
+|---|---|
+| version is allowed | The version is not `v1`, `v2` or `v3-broken` |
+| Docker is reachable | The socket proxy does not answer |
+| image exists | The image was never built (`docker compose --profile demo build`) |
+| container is ready | The container is missing, not labelled `synagents.deployable=true` + its version, or made from an older build |
+| at most one version running | Two versions run at once, so "live" is unclear |
+| not already live | That version is already the live one |
+| Phase 4 demo container is gone | The old `synagents-demo-app` still holds port 8088 |
+| no other deployment in progress | Another deployment is requested, approved, deploying, verifying or rolling back |
+| no remediation on the demo app | A remediation is proposed, approved or running on a demo container |
+| no open critical incident | A critical incident is open (except a failed-deployment incident, which a good deployment fixes) |
+| predicted risk below the limit | This run's overall risk score is at or above `DEPLOY_MAX_RISK` (60), **or there is no score at all**: an unknown risk is not a low risk |
+
+A manual rollback skips the last two: rolling back is how an incident caused
+by a release is fixed. The approval itself re-checks that the container is
+still labelled just before it is started.
+
+### Safety rules
+
+1. **Least privilege.** The socket proxy still has `POST=0`, so the backend
+   **cannot create containers** or pull images. Each version's container is
+   created once, stopped, by you (`docker compose --profile demo up --no-start`).
+   Deploying is only *start* the new one and *stop* the old one. Phase 5 added
+   two permissions to the proxy: `ALLOW_START` and `IMAGES` (read-only, because
+   `POST=0`).
+2. **Allowlist + labels.** Only the three containers above, and only if Docker
+   says they carry `synagents.deployable=true` and the matching
+   `synagents.version`.
+3. **Keep the previous version until the new one passes.** Old and new run
+   side by side during verification (different ports). The old one is stopped
+   only after the new one passed, and is never deleted, so a rollback is just
+   "start it again".
+4. **One deployment at a time**, enforced twice: the pre-check, and a partial
+   unique index in the database (`uq_deployment_one_active_per_app`), so two
+   simultaneous requests can never both be accepted.
+5. **Approve once.** As in Phase 4: `UPDATE ... WHERE status = 'requested'`.
+   Only the first click changes the row; the second answers 409 and deploys
+   nothing.
+6. **Remediation and deployment do not fight.** While a deployment is active,
+   the Remediation Agent proposes nothing disruptive on the demo containers
+   ("waits until it has finished"); while a remediation is active, deployments
+   are blocked.
+7. **Every status change is in the audit trail** (`events`, `source = deploy`),
+   including blocked requests and who asked for them.
+
+### How it stays safe after a backend restart
+
+The paused approval is a LangGraph checkpoint in PostgreSQL, so a pending
+request survives a restart and can still be approved. Every step first checks
+the status in the database with a compare-and-set, and a ticker (every 10 s)
+finds unfinished deployments:
+
+| The backend stopped while the deployment was | After the restart |
+|---|---|
+| `requested` | Still pending, same countdown |
+| `approved` (not started yet) | Carried on: deployed and verified normally |
+| `deploying` or `verifying` | **Rolled back**: "The backend stopped while this deployment was in progress, so the new version was never fully verified. Rolling back to be safe." |
+| `rolling_back` | The rollback is finished and verified |
+
+A half-done deployment is never reported as succeeded and never silently
+repeated.
+
 ## Database tables
 
 Created automatically by the backend the first time it connects (SQLAlchemy
@@ -362,9 +532,10 @@ table (`incidents.target`); `Database.ensure_schema` adds it with one
 | `predictions` | id, created_at, run_id, metric, risk (0-100), predicted_time_to_failure (seconds), model_version, driver, reason. **One row per metric per run** |
 | `predicted_incidents` | id, metric, severity, risk, reason, predicted_time_to_failure, model_version, status (`open`/`resolved`), opened_at, resolved_at |
 | `agent_actions` | id, agent_name, action, details (JSON), status (`not_implemented` for stubs), created_at |
-| `events` | id, created_at, run_id, level, source, message, details (JSON). Since Phase 4 also one row per remediation status change (`source = remediate`) |
+| `events` | id, created_at, run_id, level, source, message, details (JSON). Since Phase 4 also one row per remediation status change (`source = remediate`), and since Phase 5 per deployment status change or blocked request (`source = deploy`) |
+| `deployments` (Phase 5) | id, app, kind (`deploy`/`rollback`), from_version, to_version, status, requested_by, reason, approver, decision_note, prechecks (JSON), health_results (JSON, one entry per health check), metrics (JSON), rollback_reason, error, incident_id, requested_at, expires_at, decided_at, deploy_started_at, verify_started_at, rollback_started_at, finished_at. A partial unique index allows **one active deployment per app**. Rows are never deleted |
 | `remediation_actions` (Phase 4) | id, source (`incident`/`predicted`), incident_id, metric, playbook_id, action, target, read_only, reason, risk, expected_effect, attempt, recover_below, dry_run, status, approver, decision_note, proposed_at, expires_at, decided_at, started_at, executed_at, finished_at, metrics_before, metrics_after (JSON), result (JSON), verification (JSON), error. **Rows are never deleted: this is the audit trail** |
-| `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow |
+| `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow (remediation and deployment) |
 
 A missing reading is stored as `NULL`, never as 0. No snapshot is written when
 monitoring failed, and no prediction row either.
@@ -404,15 +575,23 @@ Every setting has a default, so this step is only needed to change a port,
 a password or the poll interval, **and to set `APPROVER_TOKEN`**, without which
 remediation proposals can be seen but not approved. See [Configuration](#configuration).
 
-**1. Docker services (Prometheus, Grafana, Node Exporter, PostgreSQL, socket proxy, demo-app)**
+**1. Docker services (Prometheus, Grafana, Node Exporter, PostgreSQL, socket proxy) and the demo-app versions**
 
 ```powershell
-docker compose up -d --build
+docker compose up -d --build --remove-orphans
+docker compose --profile demo build
+docker compose --profile demo up --no-start
 docker compose ps
 ```
 
-All six should be running, and `postgres` and `demo-app` should say `healthy`.
-Open <http://localhost:9090/targets>: all three targets should be **UP**.
+The first line starts the five services (`postgres` should say `healthy`);
+`--remove-orphans` removes Phase 4's `synagents-demo-app` container if you have
+one. The next two build the three demo-app versions and create their
+containers **stopped**: the Deployment Agent starts them (see
+[Deployment](#deployment-agent-phase-5)). **No demo-app runs until you deploy
+v1** from the Deployments tab (step 2 of the
+[Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback)), so the
+Prometheus target `containers` shows the stopped versions as DOWN until then.
 
 **2. Backend**
 
@@ -440,8 +619,9 @@ npm.cmd run dev
 
 | Page | Address |
 |---|---|
-| Dashboard (tabs: System monitor, Orchestrator, Predictions, Remediation) | <http://localhost:5173> |
-| demo-app (SIMULATED FAULT button) | <http://localhost:8088> |
+| Dashboard (tabs: System monitor, Orchestrator, Predictions, Remediation, Deployments) | <http://localhost:5173> |
+| demo-app v1 (SIMULATED FAULT button), once deployed | <http://localhost:8088> |
+| demo-app v2 / v3-broken, while running | <http://localhost:8089> / <http://localhost:8090> |
 | API documentation | <http://localhost:8000/docs> |
 | Prometheus | <http://localhost:9090> |
 | Grafana | <http://localhost:3000>, login `admin` / `admin`, folder **SynAgents** |
@@ -480,16 +660,13 @@ Allow about 5 minutes.
 # paste the output after APPROVER_TOKEN= in .env
 ```
 
-**2. Start everything**, including the socket proxy and the demo-app:
-
-```powershell
-docker compose up -d --build
-docker compose ps        # six services; postgres healthy, demo-app healthy
-```
-
-Open <http://localhost:9090/targets>: `node`, `prometheus` and `containers`
-should all be **UP**. Then start the backend and the dashboard as in
-[Setup](#setup) (restart the backend if it was running, so it reads the token).
+**2. Start everything**, as in [Setup](#setup) step 1, then the backend and
+the dashboard (restart the backend if it was running, so it reads the token).
+Since Phase 5 the demo-app is deployed, not just started: on the
+**Deployments** tab deploy **v1** and approve it (step 2 of the
+[Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback)). Open
+<http://localhost:9090/targets>: `node`, `prometheus` and the
+`synagents-demo-v1` entry of `containers` should be **UP**.
 
 **3. Cause the SIMULATED FAULT.** Open <http://localhost:8088> and press
 **SIMULATED FAULT: start CPU load**. (Or: `Invoke-RestMethod -Method Post http://localhost:8088/fault/start`.)
@@ -499,8 +676,8 @@ The load is real but fenced in: the container may use half a CPU core.
 
 | After | What you see |
 |---|---|
-| ~15-30 s | Orchestrator tab: an incident `container_cpu (synagents-demo-app)`, critical |
-| one run later | Remediation tab: **Pending approvals** shows `restart_container on synagents-demo-app`, the reason, risk *medium*, the expected effect and a 15-minute countdown. The agent graph shows "1 awaiting approval" under Remediation |
+| ~15-30 s | Orchestrator tab: an incident `container_cpu (synagents-demo-v1)`, critical |
+| one run later | Remediation tab: **Pending approvals** shows `restart_container on synagents-demo-v1`, the reason, risk *medium*, the expected effect and a 15-minute countdown. The agent graph shows "1 awaiting approval" under Remediation |
 | | Nothing has been restarted. Monitoring runs carry on every 15 s |
 
 **5. Approve.** Press **Approve**, enter your name and the token, confirm.
@@ -530,6 +707,73 @@ with "normal"), and about 30 s later the row becomes **succeeded** with
   answers **403**: the proxy refuses anything that is not on its list.
 
 The fault also stops by itself after 10 minutes.
+
+## Phase 5 demo: deploy -> verify -> automatic rollback
+
+For Windows 10/11 with Docker Desktop, in PowerShell from the project folder.
+Allow about 10 minutes. Needs `APPROVER_TOKEN` in `.env` (step 1 of the
+[Phase 4 demo](#phase-4-demo-incident---approval---restart---recovery)).
+
+**1. Build the three versions and create their containers, stopped** (once,
+and again after you change [demo/app/](demo/app/app.py)):
+
+```powershell
+docker compose up -d --build --remove-orphans     # the stack; also removes Phase 4's synagents-demo-app
+docker compose --profile demo build               # images synagents-demo-app:v1, :v2, :v3-broken
+docker compose --profile demo up --no-start       # containers synagents-demo-v1/-v2/-v3-broken, STOPPED
+docker compose --profile demo ps -a               # three demo containers, "Created"
+docker images synagents-demo-app                  # three tags
+```
+
+Start (or restart) the backend and the dashboard as in [Setup](#setup), and
+open the **Deployments** tab. Enter your name and the token once; the tab
+remembers them until it is closed.
+
+**2. First deployment: v1.** Nothing is live yet. Pick **v1**, press
+**Request deployment**. The pre-checks pass, the timeline shows *Requested*
+and a countdown. Press **Approve**. Within about 30 s the timeline goes
+*Deploying -> Verifying* (five health checks appear as PASS) -> **Succeeded**.
+<http://localhost:8088> shows the demo app, version v1.
+
+**3. A healthy update: v2.** Pick **v2**, request, approve. While it verifies,
+both <http://localhost:8088> (v1) and <http://localhost:8089> (v2) answer:
+the old version keeps running until the new one passes. Then v1 is stopped,
+"Current version" says **v2**, and "Previous version" says v1.
+
+**4. A broken update: v3-broken (SIMULATED FAULT).** Pick **v3-broken**
+(badge "SIMULATED FAULT"), request, approve. The timeline shows *Verifying*,
+the first health check **FAIL** (`HTTP 503 ... SIMULATED FAULT`), then
+*Rolling back*, v2's own health checks **PASS**, and the end status
+**rolled_back**. v2 never stopped serving. History shows
+"v3-broken: failed check 1 · v2 after rollback: 5/5 passed".
+
+**5. Manual rollback.** Press **Roll back to v1** under "Current version",
+then approve it. It is verified like any deployment.
+
+**Variations worth showing:**
+
+- **Blocked pre-checks**: request the live version again ("already the live
+  version"), or run [scripts/demo-load.ps1](scripts/demo-load.ps1) first so the
+  risk score rises above 60 or a critical incident opens: the request is refused
+  and every reason is listed. Nothing is saved as a request.
+- **Reject** and **expiry**: reject a request, or leave one for 15 minutes:
+  `rejected` / `expired`, nothing started.
+- **Double click**: approve the same request twice (e.g. from two browser
+  tabs): the second answers `not_pending`, it deploys once.
+- **Backend restart during verification**: approve v2, and while the timeline
+  says *Verifying*, stop the backend (Ctrl+C) and start it again. Within 10 s
+  it rolls back, with the reason "The backend stopped while this deployment
+  was in progress ...".
+- **Failed rollback** is hard to cause by hand on purpose (the previous
+  version would have to break during the few seconds of the rollback), so it
+  is shown by the test `test_failed_rollback_opens_a_critical_incident`: the
+  deployment ends as `failed` and a critical incident `deployment` opens.
+- **Docker unavailable**: `docker compose stop socket-proxy`, then request a
+  deployment: refused with "Cannot reach Docker through the socket proxy". `docker compose start socket-proxy` to fix.
+- **Check it for yourself**:
+  `docker ps --filter label=synagents.deployable=true` shows exactly one
+  version running, and
+  `curl.exe http://localhost:8090/health` (while v3 runs) answers 503.
 
 ## How the prediction works, in simple words
 
@@ -800,7 +1044,7 @@ with `docker stop <id>`.
 - **Agent graph**: the real graph, read from LangGraph. The boxes and arrows
   of the **last run** are highlighted (thick blue, with a tick on visited
   nodes) and the path is also written as text underneath. Dashed boxes are
-  stubs. Dashed arrows are the conditional choices made by `route`.
+  stubs. The Deploy box pulses while a deployment is running. Dashed arrows are the conditional choices made by `route`.
 - **Run orchestrator now**: runs the graph once and refreshes the tables.
 - **Last run**: the route chosen and why, the metrics seen, and the number of
   active incidents and pending actions. After a backend restart this is
@@ -839,6 +1083,13 @@ seconds a **critical** incident opens and the path becomes
 | `GET /api/remediation/pending` | Proposals waiting for a human with `seconds_left`, incidents "left for a human", and the settings (dry run, approvals enabled) |
 | `POST /api/remediation/{id}/approve` | Header `X-Approver-Token`, body `{"approver": "name", "note": "optional"}`. Runs the action after replying, then verifies it |
 | `POST /api/remediation/{id}/reject` | Same header and body. The action will never run |
+| `GET /api/deployments/versions` | The allowlisted versions (image built? container exists? running? live?), the live and previous version, the active deployment with `seconds_left`, the last one, and the settings (Phase 5) |
+| `GET /api/deployments?limit=50` | Deployment history, newest first, with pre-checks and every health result |
+| `GET /api/deployments/{id}` | One deployment |
+| `POST /api/deployments` | Header `X-Approver-Token`, body `{"version": "v2", "requested_by": "name", "reason": "optional"}`. Runs the orchestrator with this request; 200 = awaits approval, **409 `deployment_blocked`** lists each failed pre-check |
+| `POST /api/deployments/rollback` | Same header, body `{"requested_by": "name", "reason": "optional"}`. Creates a rollback request to the previous version, which also needs approval |
+| `POST /api/deployments/{id}/approve` | Same header, body `{"approver": "name", "note": "optional"}`. Deploys and verifies after replying |
+| `POST /api/deployments/{id}/reject` | Same header and body. Nothing is deployed |
 
 A missing reading is `null`, never `0`. Every error has the same format:
 
@@ -869,6 +1120,8 @@ A missing reading is `null`, never `0`. Every error has the same format:
 | `invalid_approver_token` | 403 | The token does not match `APPROVER_TOKEN` |
 | `approvals_disabled` | 503 | `APPROVER_TOKEN` is empty in `.env` |
 | `action_not_found` | 404 | No remediation action with that id |
+| `deployment_not_found` | 404 | No deployment with that id |
+| `deployment_blocked` | 409 | A deployment pre-check failed. `reasons` says why in plain English, `checks` lists every check |
 | `not_pending` | 409 | Already approved, rejected, running or finished: e.g. the second click on Approve. Nothing runs |
 | `approval_expired` | 410 | The 15 minutes are over. It did not run |
 | `conflict` | 503 | The database refused a duplicate row (a second active action for one incident) |
@@ -905,8 +1158,13 @@ read it. Real environment variables win over the file.
 | `APPROVER_TOKEN` | *(empty = approvals off)* | Required in the `X-Approver-Token` header to approve or reject (Phase 4) |
 | `REMEDIATION_DRY_RUN` | false | `true` = check everything, change nothing; rows labelled DRY RUN |
 | `DOCKER_PROXY_PORT` | 2375 | The socket proxy on this computer (Docker, and the backend) |
-| `DEMO_APP_PORT` | 8088 | The demo-app's page |
-| `APPROVAL_TIMEOUT_MINUTES` | 15 | A proposal expires after this |
+| `DEMO_APP_PORT` | 8088 | demo-app v1's page |
+| `DEMO_V2_PORT` / `DEMO_V3_PORT` | 8089 / 8090 | demo-app v2 and v3-broken (Phase 5) |
+| `DEPLOY_MAX_RISK` | 60 | A deployment is blocked when the predicted risk is at or above this (0-100) |
+| `DEPLOY_HEALTH_CHECKS` | 5 | Health checks in a row a new version must pass |
+| `DEPLOY_HEALTH_INTERVAL_SECONDS` | 3 | Gap between two health checks |
+| `DEPLOY_VERIFY_TIMEOUT_SECONDS` | 120 | Verification (or a rollback) taking longer counts as failed |
+| `APPROVAL_TIMEOUT_MINUTES` | 15 | A proposal or deployment request expires after this |
 | `VERIFY_WAIT_SECONDS` | 30 | Wait before re-reading the metric |
 | `ACTION_TIMEOUT_SECONDS` | 60 | An action running longer is failed |
 | `REMEDIATION_COOLDOWN_SECONDS` | 120 | Gap between two actions on one container |
@@ -1007,6 +1265,9 @@ real connection to a closed port to prove the "database down" messages.
 | `test_predictive_api.py` | The prediction endpoints, training, the 422 refusal with its counts, and training while the database is down |
 | `test_api.py` | The Phase 1 endpoints |
 | `test_remediation_rules.py` | Playbook selection, a playbook with a non-allowlisted action refused, risk floors, allowlist and label blocking, protected containers, path-like names, the temp-folder rules, dry run, every `decide()` rule (duplicates, rejected, 2 attempts, cooldown), the Phase 3 database upgrade, and the PostgreSQL checkpointer wrapper |
+| `test_deployment_checks.py` | Every pre-check on its own (allowlist, image, labels, older build, two running, already live, Phase 4 container, other deployment, remediation, critical incident, risk limit and unknown risk), and the health probe (wrong version, bad JSON, 503) |
+| `test_deployment_flow.py` | End to end with a fake Docker and fake demo apps: success, first deployment, failed health check with rollback, failed rollback with incident, timeout, Prometheus not scraping, manual rollback, rejection, expiry, double approval, every blocked pre-check, simultaneous deployments, remediation waiting, Docker unavailable before and during, and restarts at each stage |
+| `test_deployment_api.py` | The deployment endpoints, the token on all four POSTs, 409 with reasons, and the graph's real deploy node |
 | `test_remediation_flow.py` | End to end with a fake Docker: proposal pauses the workflow, monitoring not blocked, approve -> verified success -> incident resolved, double approval runs once, reject, expiry, resuming after a restart (pending and approved), an action interrupted mid-run is not repeated, failed verification and escalation, Docker unavailable (proposing and executing), Prometheus down while verifying, timeout, dry run, read-only auto-run, and every API error code |
 
 The accuracy figures in the tests are **never asserted to be good**. The tests
@@ -1017,7 +1278,8 @@ number turns out to be is a property of the data, not of the code.
 
 ```text
 .env.example                      The one settings file (copy to .env)
-docker-compose.yml                Prometheus, Node Exporter, Grafana, PostgreSQL, socket-proxy, demo-app
+docker-compose.yml                Prometheus, Node Exporter, Grafana, PostgreSQL, socket-proxy,
+                                  and demo-v1 / demo-v2 / demo-v3-broken (profile "demo")
 backend/
   app/
     __main__.py                   `python -m app`: starts the API on BACKEND_PORT
@@ -1028,7 +1290,14 @@ backend/
       monitoring/                 Phase 1 Monitoring Agent (real)
       predictive_agent.py         Phase 3 Predictive Failure Agent (real)
       remediation_agent.py        Phase 4 Remediation Agent (real): decides and proposes
-      stubs.py                    Deployment, Reporting (stubs, Phases 5 and 6)
+      deployment_agent.py         Phase 5 Deployment Agent (real): the graph's deploy node
+      stubs.py                    Reporting (stub, Phase 6)
+    deployment/                   Phase 5 machinery
+      versions.py                 The ALLOWLIST of versions, images, containers, ports
+      checks.py                   The pre-checks (pure function, plain-English reasons)
+      health.py                   One /health check of a version
+      workflow.py                 The deployment LangGraph (interrupt, deploy, verify, rollback)
+      service.py                  Request, approve, reject, expire, deploy, verify, roll back, recover
     remediation/                  Phase 4 machinery
       actions.py                  The ALLOWLIST and the target safety checks
       docker_client.py            Tiny Docker API client (socket proxy only)
@@ -1049,7 +1318,7 @@ backend/
       graph.py                    The LangGraph: nodes and edges
       service.py                  Scheduler, retraining, saving to the database
     db/
-      models.py                   The seven tables
+      models.py                   The eight tables
       database.py                 Connection, automatic table creation, errors
       repository.py               All SQL queries
   models/                         The trained model (not in git; made by training)
@@ -1057,11 +1326,13 @@ backend/
   tests/
 frontend/src/
   App.jsx                         Tabs
-  pages/                          MonitorPage, OrchestratorPage, PredictionsPage, RemediationPage
-  components/                     AgentGraph, PendingApprovals, ActionHistory, RiskGauge, ...
+  pages/                          MonitorPage, OrchestratorPage, PredictionsPage, RemediationPage, DeploymentsPage
+  components/                     AgentGraph, PendingApprovals, ActionHistory, RiskGauge,
+                                  DeploymentTimeline, DeploymentHistory, ApproverForm, ...
 monitoring/                       Prometheus and Grafana configuration
 demo/
-  app/                            The demo-app container (SIMULATED FAULT button, /metrics)
+  app/                            The demo-app (SIMULATED FAULT button, /metrics, /health);
+                                  built as v1, v2 and v3-broken (SIMULATED FAULT)
   scratch/                        The one folder clean_temp_files may empty
 scripts/
   demo-load.ps1                   SIMULATED LOAD, for a live demonstration
@@ -1094,8 +1365,16 @@ scripts/
 | Remediation tab: "Approvals are switched off" | Set `APPROVER_TOKEN` in `.env` and restart the backend |
 | Approve answers `invalid_approver_token` | The token typed in the dashboard differs from `.env`. It is remembered per browser tab; close the tab to type it again |
 | "Docker is unavailable ... socket proxy at http://127.0.0.1:2375" | `docker compose up -d socket-proxy`, then `docker compose logs socket-proxy`. If port 2375 is taken (Docker Desktop's "Expose daemon on tcp://localhost:2375" setting), set `DOCKER_PROXY_PORT=2376` in `.env` and restart Docker services and the backend |
-| Target `containers` is DOWN in Prometheus | `docker compose up -d --build demo-app`, then `docker compose logs demo-app` |
-| The fault does not open an incident | Check <http://localhost:8088/metrics> shows `synagents_container_cpu_usage_seconds_total`. If it is missing, the container cannot read its cgroup (unusual on Docker Desktop); `docker compose logs demo-app` says why |
+| Target `containers` is DOWN in Prometheus | Normal for versions that are not deployed (they are stopped). For the live one: `docker compose logs demo-v1` (or `demo-v2`) |
+| The fault does not open an incident | Check <http://localhost:8088/metrics> shows `synagents_container_cpu_usage_seconds_total`. If it is missing, the container cannot read its cgroup (unusual on Docker Desktop); `docker compose logs demo-v1` says why |
+| Deployment blocked: "There is no local image called ..." | `docker compose --profile demo build` |
+| Deployment blocked: "container ... does not exist" | `docker compose --profile demo up --no-start` |
+| Deployment blocked: "made from an OLDER build" | You rebuilt the image: `docker compose --profile demo up --no-start --force-recreate` (then deploy again; the recreated containers are stopped) |
+| Deployment blocked: "synagents-demo-app is still running" | Phase 4's container: `docker compose up -d --remove-orphans` |
+| Deployment blocked: "There is no current risk score" | Wait for the next orchestrator run (15 s), or check Prometheus is up |
+| Deployment blocked: "2 versions are running" | Someone started one by hand: `docker stop synagents-demo-v3-broken` (the one that should not run) |
+| Deployment fails: "Ports are not available" for 8089/8090 | Pick free ports in `.env` (`DEMO_V2_PORT`, `DEMO_V3_PORT`), run `docker compose --profile demo up --no-start --force-recreate`, restart the backend |
+| Docker answers 403 on start | The socket proxy is from before Phase 5: `docker compose up -d socket-proxy` (it needs `ALLOW_START=1`) |
 | A proposal is "Blocked by a safety rule" | The target lacks `synagents.remediable=true` or is a protected part of the system. This is by design |
 | The demo script says it cannot pull `stress-ng` | It falls back to busybox CPU loops by itself. For memory load too, pre-pull it once with `docker pull colinianking/stress-ng:latest` |
 
@@ -1125,6 +1404,21 @@ network card then shows only the traffic of the Node Exporter container.
   caught by the normal monitoring, which opens a new incident.
 - **A new incident is handled one run (15 s) after it opens**, because it gets
   its database id only when the run is saved, and the audit trail needs it.
+
+## Phase 5 limitations
+
+- **The containers must be created by hand** (one command), because the proxy
+  does not allow the backend to create them. This is deliberate (see the
+  review questions).
+- **A tiny race between the two agents**: a remediation proposed in the same
+  instant as a deployment request could pass each other's check. The
+  remediation then still needs a human's approval, who can see the deployment.
+- **The proxy's `ALLOW_START` allows starting any existing container.** The
+  backend only ever starts the three allowlisted, labelled ones; the proxy
+  alone would not stop it.
+- **Verification is five health checks and two Prometheus readings**, not real
+  user traffic. A fault that only shows up later is caught by normal monitoring.
+- **One backend process**, as in Phase 4.
 
 ## Likely review questions
 
@@ -1192,6 +1486,85 @@ A fake Docker (`FakeDocker` in `tests/fakes.py`) answers the same API paths as
 the proxy and records every call, so a test can prove that a blocked or
 rejected action never reached Docker. The real `DockerClient` code is used.
 
+## Phase 5 review questions
+
+**Why must a human approve a deployment?**
+A deployment changes what users get. The agent checks everything it can
+measure first; the decision to ship stays with a person. The approval reuses
+Phase 4's machinery: LangGraph `interrupt()`, a 15-minute expiry, and the
+approver token.
+
+**How do you know a deployment worked?**
+Not from Docker's "started". The new version must answer `/health` with
+`status: ok` **and its own version number** five times in a row, Docker must
+show it running, and Prometheus must really scrape it (`up == 1`) with CPU
+below the 70 % warning limit. Only then is the row `succeeded`. Test:
+`test_success_starts_new_verifies_then_stops_old`.
+
+**Why check the version number in `/health`?**
+So that an old container still answering on that port cannot pass as the new
+version.
+
+**What happens when the new version is broken?**
+Verification fails (or does not finish within 120 s), the agent starts the
+previous version again, stops the broken one, and checks the previous version's
+health too. Only then: `rolled_back`. Test:
+`test_failed_health_check_rolls_back_automatically`; in the demo, `v3-broken`.
+
+**Is v3-broken a fake failure?**
+The *bug* is deliberate (a build flag makes `/health` answer 503), which is
+why it is labelled SIMULATED FAULT. The HTTP call, the 503, the detection and
+the rollback are all real.
+
+**And if the rollback fails too?**
+The deployment ends as `failed`, the error says what failed, and a
+**critical incident** (`metric = deployment`) is opened so a human sees it.
+The next verified deployment or rollback closes it. Test:
+`test_failed_rollback_opens_a_critical_incident`.
+
+**Why are the containers created by hand instead of by the agent?**
+Least privilege. Creating containers through the Docker API is as powerful as
+root on the host (a container can mount the whole disk). With `POST=0` on the
+proxy, the backend can only start and stop the three containers you created,
+so even a bug cannot run a new image. The cost is one extra command at setup.
+
+**Why keep the old version running during verification?**
+So users are never left with nothing: if the new one fails, the old one is
+still serving, and a rollback is instant. It is stopped only after the new
+one passed, and never deleted.
+
+**What stops two deployments at the same time?**
+The pre-check, and underneath it a partial unique index: the database itself
+refuses a second active deployment for the app. Test:
+`test_simultaneous_requests_only_one_wins`,
+`test_the_database_refuses_a_second_active_deployment`.
+
+**Why block when there is no risk score?**
+Unknown is not the same as low. If monitoring or prediction failed, the agent
+does not know whether the system is healthy, so it does not deploy.
+
+**What if the backend restarts during a deployment?**
+A pending request is still there (checkpoint in PostgreSQL). An approved one is
+carried on. One cut off while deploying or verifying is **rolled back**, because
+it was never fully verified; a cut-off rollback is finished. Tests:
+`test_a_deployment_cut_off_by_a_restart_is_rolled_back`,
+`test_a_rollback_cut_off_by_a_restart_is_finished`.
+
+**Why does a deployment go through the orchestrator graph?**
+So the router can say no: if a critical incident or predicted failure sends
+the run to Remediation, the deploy request is blocked with that reason. The
+deploy node in the graph is then a real agent, visible on the dashboard.
+
+**What if the Remediation Agent wants to restart the container mid-deploy?**
+It waits: no disruptive proposal on a demo container while a deployment is
+active, and no deployment while a remediation is active. Test:
+`test_remediation_waits_while_a_deployment_is_active`.
+
+**How is this tested without Docker?**
+`FakeDocker` answers the proxy's API (including start and image inspect) and
+`FakeDemoApps` answers `/health` like the real v1/v2/v3-broken, so tests run in
+seconds and still use the real client, checks and workflow code.
+
 ## Roadmap
 
 | Phase | Agent | Status |
@@ -1199,13 +1572,13 @@ rejected action never reached Docker. The real `DockerClient` code is used.
 | 1 | Monitoring | Done |
 | 2 | Orchestrator core, PostgreSQL | Done |
 | 3 | Predictive | Done |
-| 4 | Remediation, with human approval | Done (this version) |
-| 5 | Deployment | Not implemented |
+| 4 | Remediation, with human approval | Done |
+| 5 | Deployment, with approval, verification and rollback | Done (this version) |
 | 6 | Reporting | Not implemented |
 
 To build a phase, replace its stub in [agents/stubs.py](backend/app/agents/stubs.py)
 with a real agent that has the same `run(state)` method - which is exactly what
-Phase 3 did to the predictive stub and Phase 4 did to the remediation stub. The
+Phase 3, 4 and 5 did to the predictive, remediation and deployment stubs. The
 graph, the routing and the database already support it.
 
 ## Screenshots
@@ -1224,4 +1597,8 @@ delete this sentence and remove the comment markers around the images below.
 ![Dashboard with the database stopped](docs/screenshots/database-down.png)
 ![Pending approval with countdown](docs/screenshots/pending-approval.png)
 ![Action history with before/after metrics](docs/screenshots/action-history.png)
+![Deployments tab: version picker and current version](docs/screenshots/deployments.png)
+![Deployment timeline during verification](docs/screenshots/deploy-timeline.png)
+![v3-broken rolled back automatically](docs/screenshots/rollback.png)
+![Deployment blocked by the pre-checks](docs/screenshots/deploy-blocked.png)
 -->

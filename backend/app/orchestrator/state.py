@@ -15,6 +15,9 @@ class OrchestratorState(TypedDict, total=False):
     run_id: str
     trigger: str  # "schedule" or "manual"
     intent: str | None  # what a manual run asked for: deploy / report
+    # Phase 5: {"version", "requested_by", "reason"} when POST /api/deployments
+    # started this run. Only the "deploy" node acts on it.
+    deploy_request: dict[str, Any] | None
     started_at: str  # ISO time the run began
 
     # --- filled in by the nodes ---
@@ -31,6 +34,9 @@ class OrchestratorState(TypedDict, total=False):
     # Phase 4: what the Remediation Agent decided (proposed ids, waiting,
     # left for a human). Only set when the route was "remediate".
     remediation: dict[str, Any]
+    # Phase 5: what the Deployment Agent decided: accepted (with the new
+    # deployment) or refused (with the pre-check reasons).
+    deployment: dict[str, Any]
 
     # --- lists that grow (see the module comment) ---
     path: Annotated[list[str], operator.add]  # nodes visited, in order

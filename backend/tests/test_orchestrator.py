@@ -62,7 +62,9 @@ def test_manual_intent_routes_to_deploy(orchestrator, db):
     record = run(orchestrator, intent="deploy")
     assert record["path"][4] == "deploy"
     actions = {a.agent_name: a.status for a in rows(db, AgentAction)}
-    assert actions == {"predict": "completed", "deploy": "not_implemented"}
+    # Phase 5: deploy is a real agent. With no version requested it only says so.
+    assert actions == {"predict": "completed", "deploy": "completed"}
+    assert record["deployment"]["requested"] is False
 
 
 def test_repeated_critical_runs_keep_one_incident_then_resolve_it(orchestrator, prometheus, db):
@@ -118,11 +120,13 @@ def test_graph_description_comes_from_langgraph(orchestrator):
     assert {"monitor", "analyze", "route", "predict", "remediate", "deploy", "report", "log"} <= ids
     conditional = {e["target"] for e in graph["edges"] if e["conditional"]}
     assert conditional == {"remediate", "deploy", "report"}
-    # Phase 4 turned the remediate stub into a real agent; deploy is still a stub.
+    # Phase 4 turned the remediate stub into a real agent, Phase 5 the deploy stub.
     remediate = next(n for n in graph["nodes"] if n["id"] == "remediate")
     assert remediate["implemented"] is True and remediate["phase"] == 4
     deploy = next(n for n in graph["nodes"] if n["id"] == "deploy")
-    assert deploy["implemented"] is False and "Phase 5" in deploy["description"]
+    assert deploy["implemented"] is True and deploy["phase"] == 5
+    report = next(n for n in graph["nodes"] if n["id"] == "report")
+    assert report["implemented"] is False and "Phase 6" in report["description"]
     # Phase 3 turned the predict stub into a real agent.
     predict = next(n for n in graph["nodes"] if n["id"] == "predict")
     assert predict["implemented"] is True and predict["phase"] == 3

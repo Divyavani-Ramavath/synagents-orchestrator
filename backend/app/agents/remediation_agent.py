@@ -29,6 +29,7 @@ from typing import Any
 
 from ..db import DatabaseError, repository
 from ..db.models import ACTIVE_STATUSES
+from ..deployment import versions
 from ..remediation.actions import ActionBlocked
 from ..remediation.docker_client import DockerError
 from ..remediation.playbook import Playbook, PlaybookError, Rule
@@ -283,6 +284,16 @@ class RemediationAgent:
     async def _propose(self, decision: Decision) -> Decision:
         """Check the target, save the proposal, start its workflow."""
         p = decision.proposal
+        if not p["read_only"] and p["target"] in versions.DEMO_CONTAINERS:
+            # Phase 5: never restart or stop a demo-app version while the
+            # Deployment Agent is starting, checking or rolling it back. (The
+            # deployment pre-checks do the same the other way round.)
+            active = await self.service.db.run(
+                lambda s: repository.active_deployment(s, versions.APP))
+            if active:
+                return Decision("wait", f"Deployment #{active['id']} of the demo app is "
+                                        f"{active['status']}; {p['action']} on {p['target']} "
+                                        "waits until it has finished.")
         try:
             await self.service.check_target(p["action"], p["target"])
         except ActionBlocked as exc:

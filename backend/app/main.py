@@ -14,6 +14,13 @@ from pydantic import BaseModel, Field
 from . import config
 from .db import Database, DatabaseError
 from .db import repository
+from .deployment.service import (
+    DeploymentBlocked,
+    DeploymentError,
+    DeploymentNotFound,
+    DeploymentService,
+)
+from .deployment.service import build_from_config as build_deployment
 from .agents.monitoring import MonitoringAgent, MonitoringError, PrometheusClient
 from .agents.monitoring.agent import HistoryRange
 from .agents.monitoring.models import (
@@ -47,6 +54,11 @@ async def lifespan(app: FastAPI):
             app.state.db, app.state.agent.prometheus,
             checkpointer=make_checkpointer(config.DATABASE_URL),
         )
+        # Phase 5: paused deployment approvals are stored the same way.
+        app.state.deployment = build_deployment(
+            app.state.db, app.state.agent.prometheus,
+            checkpointer=make_checkpointer(config.DATABASE_URL),
+        )
         app.state.orchestrator = OrchestratorService(
             app.state.agent,
             app.state.db,
@@ -57,6 +69,7 @@ async def lifespan(app: FastAPI):
             min_training_minutes=config.MIN_TRAINING_MINUTES,
             min_training_rows=config.MIN_TRAINING_ROWS,
             remediation=app.state.remediation,
+            deployment=app.state.deployment,
         )
         # The backend starts even if PostgreSQL is down. The orchestrator then
         # reports the failure on every run, and recovers once the database is up.
@@ -66,7 +79,7 @@ async def lifespan(app: FastAPI):
         app.state.db.close()
 
 
-app = FastAPI(title="SynAgents Orchestrator API", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="SynAgents Orchestrator API", version="0.5.0", lifespan=lifespan)
 
 
 def get_agent(request: Request) -> MonitoringAgent:
@@ -96,6 +109,13 @@ def get_remediation(orchestrator: Orchestrator) -> RemediationService:
 
 
 Remediation = Annotated[RemediationService, Depends(get_remediation)]
+
+
+def get_deployment(orchestrator: Orchestrator) -> DeploymentService:
+    return orchestrator.deployment
+
+
+Deployments = Annotated[DeploymentService, Depends(get_deployment)]
 
 # HTTP status for each error code. Anything not listed is 503 (unavailable).
 ERROR_STATUS = {"prometheus_bad_response": 502, "prometheus_timeout": 504}
@@ -140,6 +160,11 @@ async def not_enough_data(_: Request, err: NotEnoughData) -> JSONResponse:
 
 @app.exception_handler(RemediationError)
 async def remediation_error(_: Request, err: RemediationError) -> JSONResponse:
+    return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
+
+
+@app.exception_handler(DeploymentError)
+async def deployment_error(_: Request, err: DeploymentError) -> JSONResponse:
     return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
 
 
@@ -389,3 +414,93 @@ async def reject_action(action_id: int, body: Decision, remediation: Remediation
     row = await remediation.reject(action_id, body.approver, body.note)
     background.add_task(remediation.drive, action_id)  # lets the paused workflow end cleanly
     return {"action": row, "message": f"Rejected. #{action_id} will not run."}
+
+
+# --- Deployment Agent (Phase 5) -------------------------------------------------
+#
+# Every endpoint that CHANGES something needs the approver token, like Phase 4.
+# The flow: POST /api/deployments (pre-checks, request saved) -> a human
+# approves -> the new version is started, verified, and rolled back if it fails.
+
+
+@app.get("/api/deployments/versions")
+async def deployment_versions(deployments: Deployments, approver_token: Annotated[
+        str, Depends(get_approver_token)]) -> dict:
+    """The allowlisted versions, which one is live, and the deployment in progress."""
+    return {**await deployments.overview(), "approvals_enabled": bool(approver_token)}
+
+
+@app.get("/api/deployments")
+async def list_deployments(db: Db, limit: Annotated[int, Query(ge=1, le=500)] = 50) -> dict:
+    """Every deployment and rollback, newest first. The deployment audit trail."""
+    return {"deployments": await db.run(lambda s: repository.list_deployments(s, limit))}
+
+
+@app.get("/api/deployments/{deployment_id}")
+async def get_deployment_row(deployment_id: int, deployments: Deployments) -> dict:
+    row = await deployments.load(deployment_id)
+    if row is None:
+        raise DeploymentNotFound(f"There is no deployment #{deployment_id}.",
+                                 "See GET /api/deployments for the list.")
+    return {"deployment": row}
+
+
+class DeployRequest(BaseModel):
+    """Body of POST /api/deployments. Only the version is chosen by the caller;
+    the image and container come from the allowlist."""
+
+    version: str = Field(min_length=1, max_length=32)
+    requested_by: str = Field(min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=500)
+
+
+class RollbackRequest(BaseModel):
+    requested_by: str = Field(min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=500)
+
+
+@app.post("/api/deployments", dependencies=[Depends(require_approver)])
+async def request_deployment(body: DeployRequest, orchestrator: Orchestrator) -> dict:
+    """Run the orchestrator with this request. 409 `deployment_blocked` lists every
+    failed pre-check in plain English; otherwise the request awaits approval."""
+    result = await orchestrator.request_deployment(body.version, body.requested_by, body.reason)
+    row = result["deployment"]
+    return {**result, "message": f"Deployment #{row['id']} ({row['from_version'] or 'nothing'} "
+                                 f"-> {row['to_version']}) passed the pre-checks and awaits "
+                                 "approval."}
+
+
+@app.post("/api/deployments/rollback", dependencies=[Depends(require_approver)])
+async def request_rollback(body: RollbackRequest, deployments: Deployments) -> dict:
+    """The manual Rollback button. It creates a rollback REQUEST, which needs approval
+    like any deployment, then is verified (and itself rolled back if it fails)."""
+    result = await deployments.request_rollback(body.requested_by, body.reason)
+    if not result["accepted"]:
+        raise DeploymentBlocked("Rollback refused by the pre-checks.",
+                                "Each failed check below says what to fix.",
+                                checks=result["checks"])
+    row = result["deployment"]
+    return {**result, "message": f"Rollback #{row['id']} ({row['from_version']} -> "
+                                 f"{row['to_version']}) awaits approval."}
+
+
+@app.post("/api/deployments/{deployment_id}/approve", dependencies=[Depends(require_approver)])
+async def approve_deployment(deployment_id: int, body: Decision, deployments: Deployments,
+                             background: BackgroundTasks) -> dict:
+    """Approve once. A second click answers 409 and deploys nothing.
+
+    The deployment runs AFTER this reply (start-up, 5 health checks and
+    Prometheus take about 30 seconds); watch it in GET /api/deployments/versions.
+    """
+    row = await deployments.approve(deployment_id, body.approver, body.note)
+    background.add_task(deployments.drive, deployment_id)
+    return {"deployment": row,
+            "message": f"Approved. #{deployment_id} is being deployed and verified now."}
+
+
+@app.post("/api/deployments/{deployment_id}/reject", dependencies=[Depends(require_approver)])
+async def reject_deployment(deployment_id: int, body: Decision, deployments: Deployments,
+                            background: BackgroundTasks) -> dict:
+    row = await deployments.reject(deployment_id, body.approver, body.note)
+    background.add_task(deployments.drive, deployment_id)  # lets the paused workflow end
+    return {"deployment": row, "message": f"Rejected. #{deployment_id} will not be deployed."}

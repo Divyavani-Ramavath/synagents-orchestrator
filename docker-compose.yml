@@ -1,4 +1,4 @@
-# SynAgents Orchestrator - Phases 1-4
+# SynAgents Orchestrator - Phases 1-5
 #
 #   node-exporter  reads CPU/memory/disk/network counters from the Linux kernel
 #   prometheus     collects ("scrapes") those numbers every 5s and stores them
@@ -6,15 +6,49 @@
 #   postgres       stores snapshots, incidents, agent actions and events, and
 #                  (Phase 4) the paused approval workflows
 #   socket-proxy   (Phase 4) the ONLY way the backend can reach Docker, and it
-#                  allows just: read container details/logs, restart, stop
-#   demo-app       (Phase 4) a small container with a SIMULATED FAULT button;
-#                  the only container labelled synagents.remediable=true
+#                  allows just: read container/image details and logs, start,
+#                  restart, stop. It can NOT create, delete or exec anything.
+#   demo-v1/v2/v3-broken
+#                  (Phase 5) the demo app, one container per version, in the
+#                  "demo" profile. They are CREATED STOPPED:
+#                      docker compose --profile demo build
+#                      docker compose --profile demo up --no-start
+#                  and only the Deployment Agent starts/stops them, after a
+#                  human approves. (Phase 4's single "demo-app" became these.)
 #
 # The FastAPI backend and React dashboard run outside Docker (see README).
 # Published ports are bound to 127.0.0.1, so only this computer can open them.
 # Ports and passwords come from .env (see .env.example); defaults apply without it.
 
 name: synagents
+
+# Settings every demo-app version shares (a YAML anchor, merged in below with "<<:").
+x-demo-version: &demo-version
+  # Not started by "docker compose up -d": only created, then started by the
+  # Deployment Agent. See the comment at the top of this file.
+  profiles: ["demo"]
+  # A version the agent started comes back after a Docker restart; one it
+  # stopped stays stopped.
+  restart: unless-stopped
+  # The SIMULATED FAULT button makes real CPU load, so it is fenced in: half a
+  # core, 128 MB of memory, at most 64 processes.
+  cpus: 0.5
+  mem_limit: 128m
+  pids_limit: 64
+  environment:
+    FAULT_MAX_SECONDS: 600
+  volumes:
+    # The one folder clean_temp_files may empty (DEMO_TEMP_DIR in .env).
+    - ./demo/scratch:/scratch
+  networks:
+    - monitoring  # so Prometheus can scrape demo-vN:8080/metrics
+  # Docker's own view of /health (shown on the Deployments page). The agent
+  # does its own, stricter checks; it does not rely on this one.
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
 
 services:
   node-exporter:
@@ -114,9 +148,11 @@ services:
       ALLOW_LOGS: 1      # GET /containers/{id}/logs, for collect_diagnostics
       ALLOW_RESTARTS: 1  # POST /containers/{id}/restart (this also allows stop and kill)
       ALLOW_STOP: 1      # POST /containers/{id}/stop
+      ALLOW_START: 1     # Phase 5: POST /containers/{id}/start (deploy a version)
       POST: 0            # every other change (create, exec, delete, pull...) is refused
       EXEC: 0
-      IMAGES: 0
+      IMAGES: 1          # Phase 5: GET /images/{tag}/json ("is v2 built?"). Read-only,
+                         # because POST: 0 still refuses pull, build and delete.
       VOLUMES: 0
       NETWORKS: 0
       EVENTS: 0
@@ -136,35 +172,52 @@ services:
     networks:
       - docker-proxy
 
-  demo-app:
-    build: ./demo/app
-    image: synagents-demo-app:latest
-    # A fixed name, so incidents, the playbook and the audit trail all say
-    # "synagents-demo-app" rather than a generated name.
-    container_name: synagents-demo-app
-    restart: unless-stopped
+  # --- Phase 5: one container per demo-app version --------------------------------
+  # The settings they share are in x-demo-version at the top of this file.
+
+  demo-v1:
+    <<: *demo-version
+    build:
+      context: ./demo/app
+      args: {APP_VERSION: v1}
+    image: synagents-demo-app:v1
+    container_name: synagents-demo-v1
     labels:
-      # The ONLY container the Remediation Agent may act on.
-      synagents.remediable: "true"
-    # The SIMULATED FAULT is real CPU load, so it is fenced in: half a core,
-    # 128 MB of memory, at most 64 processes.
-    cpus: 0.5
-    mem_limit: 128m
-    pids_limit: 64
-    environment:
-      FAULT_MAX_SECONDS: 600
-    volumes:
-      # The one folder clean_temp_files may empty (DEMO_TEMP_DIR in .env).
-      - ./demo/scratch:/scratch
+      synagents.remediable: "true"   # Phase 4: the Remediation Agent may restart it
+      synagents.deployable: "true"   # Phase 5: the Deployment Agent may start/stop it
+      synagents.version: v1          # must match app/deployment/versions.py
     ports:
       - "127.0.0.1:${DEMO_APP_PORT:-8088}:8080"
-    networks:
-      - monitoring  # so Prometheus can scrape demo-app:8080/metrics
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
+
+  demo-v2:
+    <<: *demo-version
+    build:
+      context: ./demo/app
+      args: {APP_VERSION: v2}
+    image: synagents-demo-app:v2
+    container_name: synagents-demo-v2
+    labels:
+      synagents.remediable: "true"
+      synagents.deployable: "true"
+      synagents.version: v2
+    ports:
+      - "127.0.0.1:${DEMO_V2_PORT:-8089}:8080"
+
+  demo-v3-broken:
+    <<: *demo-version
+    build:
+      context: ./demo/app
+      # SIMULATED FAULT: this image is built broken ON PURPOSE. Its /health
+      # answers 503, so deploying it really fails and is rolled back.
+      args: {APP_VERSION: v3-broken, SIMULATED_FAULT: broken-health}
+    image: synagents-demo-app:v3-broken
+    container_name: synagents-demo-v3-broken
+    labels:
+      synagents.remediable: "true"
+      synagents.deployable: "true"
+      synagents.version: v3-broken
+    ports:
+      - "127.0.0.1:${DEMO_V3_PORT:-8090}:8080"
 
 networks:
   docker-proxy: {}

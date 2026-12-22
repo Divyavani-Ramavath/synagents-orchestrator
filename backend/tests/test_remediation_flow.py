@@ -404,4 +404,5 @@ def test_api_clear_errors_for_unknown_expired_and_bad_input(orchestrator):
 def test_the_graph_shows_remediate_as_implemented():
     nodes = {n["id"]: n for n in client.get("/api/orchestrator/graph").json()["nodes"]}
     assert nodes["remediate"]["implemented"] is True and nodes["remediate"]["phase"] == 4
-    assert nodes["deploy"]["implemented"] is False and nodes["report"]["implemented"] is False
+    # Phase 5 made deploy real too; report is still the Phase 6 stub.
+    assert nodes["deploy"]["implemented"] is True and nodes["report"]["implemented"] is False

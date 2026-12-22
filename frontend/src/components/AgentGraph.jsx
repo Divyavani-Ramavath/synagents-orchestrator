@@ -39,7 +39,10 @@ function Edge({ from, to, walked, conditional }) {
   return <path d={d} className={cls.filter(Boolean).join(' ')} markerEnd="url(#arrow)" />
 }
 
-function Node({ node, visited, waiting }) {
+// `note` is a line of live status under a node (e.g. "2 awaiting approval");
+// `active` marks a node whose work is still going on after the run ended
+// (Phase 5: the deploy node while a deployment is being deployed or verified).
+function Node({ node, visited, note, active }) {
   const [x, y] = POSITIONS[node.id]
   if (ENDPOINTS.includes(node.id)) {
     return (
@@ -52,10 +55,11 @@ function Node({ node, visited, waiting }) {
     )
   }
   const stub = node.implemented === false
-  const cls = ['node', visited && 'node-visited', stub && 'node-stub'].filter(Boolean).join(' ')
+  const cls = ['node', visited && 'node-visited', stub && 'node-stub', active && 'node-active']
+    .filter(Boolean).join(' ')
   return (
     <g className={cls}>
-      <title>{`${node.label}: ${node.description}${visited ? ' (on the last path)' : ''}`}</title>
+      <title>{`${node.label}: ${node.description}${visited ? ' (on the last path)' : ''}${note ? ` (${note})` : ''}`}</title>
       <rect x={x - WIDTH / 2} y={y - HEIGHT / 2} width={WIDTH} height={HEIGHT} rx="8" />
       <text x={x} y={stub ? y - 3 : y + 4} textAnchor="middle" className="node-label">
         {visited ? '\u2713 ' : ''}
@@ -66,9 +70,9 @@ function Node({ node, visited, waiting }) {
           Not implemented · Phase {node.phase}
         </text>
       )}
-      {waiting > 0 && (
+      {note && (
         <text x={x} y={y + HEIGHT / 2 + 14} textAnchor="middle" className="node-waiting">
-          {waiting} awaiting approval
+          {note}
         </text>
       )}
     </g>
@@ -76,7 +80,14 @@ function Node({ node, visited, waiting }) {
 }
 
 // `waiting` = number of remediation proposals waiting for a human (Phase 4).
-export default function AgentGraph({ graph, path = [], waiting = 0 }) {
+// `deployStatus` = status of the deployment in progress, if any (Phase 5).
+export default function AgentGraph({ graph, path = [], waiting = 0, deployStatus = null }) {
+  const notes = {
+    remediate: waiting > 0 ? `${waiting} awaiting approval` : null,
+    deploy: deployStatus === 'requested' ? 'awaiting approval'
+      : deployStatus ? `deployment ${deployStatus.replace('_', ' ')}\u2026` : null,
+  }
+  const activeDeploy = ['approved', 'deploying', 'verifying', 'rolling_back'].includes(deployStatus)
   const nodes = Object.fromEntries(graph.nodes.map((n) => [n.id, n]))
   const walked = walkedEdges(path)
   const visited = new Set(path)
@@ -97,14 +108,15 @@ export default function AgentGraph({ graph, path = [], waiting = 0 }) {
             walked={walked.has(`${e.source}>${e.target}`)} conditional={e.conditional} />
         ))}
         {graph.nodes.map((n) => (
-          <Node key={n.id} node={n} visited={visited.has(n.id)}
-            waiting={n.id === 'remediate' ? waiting : 0} />
+          <Node key={n.id} node={n} visited={visited.has(n.id)} note={notes[n.id]}
+            active={n.id === 'deploy' && activeDeploy} />
         ))}
       </svg>
       <figcaption>
         {path.length
           ? `Last path: ${path.join(' \u2192 ')}`
           : 'No run yet, so no path is highlighted.'}
+        {deployStatus && ` \u00b7 Deployment ${deployStatus.replace('_', ' ')}.`}
         {' \u00b7 '}Dashed boxes are stubs: they only record that they were called.
       </figcaption>
     </figure>

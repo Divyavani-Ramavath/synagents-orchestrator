@@ -22,8 +22,19 @@ scrape_configs:
   # Phase 4: the demo-app reports its OWN container CPU (read from its cgroup).
   # The label below is how the backend knows which container a reading is
   # about. It must equal the container_name in docker-compose.yml.
+  #
+  # Phase 5: one target per version. Only the running version(s) answer; a
+  # stopped one shows as "down" at http://localhost:9090/targets, which is
+  # expected. The Deployment Agent checks up{job="containers", container=...} = 1
+  # before it calls a new version healthy.
   - job_name: containers
     static_configs:
-      - targets: ["demo-app:8080"]
+      - targets: ["demo-v1:8080"]
         labels:
-          container: synagents-demo-app
+          container: synagents-demo-v1
+      - targets: ["demo-v2:8080"]
+        labels:
+          container: synagents-demo-v2
+      - targets: ["demo-v3-broken:8080"]
+        labels:
+          container: synagents-demo-v3-broken

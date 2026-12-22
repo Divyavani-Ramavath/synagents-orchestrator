@@ -98,3 +98,49 @@ async function decide(id, verb, { approver, note, token }) {
 
 export const approveAction = (id, decision) => decide(id, 'approve', decision)
 export const rejectAction = (id, decision) => decide(id, 'reject', decision)
+
+// --- Phase 5: deployments -----------------------------------------------------
+
+export const getDeploymentVersions = (signal) => getJson('/api/deployments/versions', signal)
+export const getDeployments = (signal) => getJson('/api/deployments?limit=50', signal)
+
+// Every deployment change needs the approver token, sent in a header. A
+// refused request (409 deployment_blocked) comes back as an ApiError whose
+// `reasons` and `checks` say exactly which pre-check failed.
+async function postWithToken(path, body, token) {
+  let response, reply
+  try {
+    response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Approver-Token': token },
+      body: JSON.stringify(body),
+      // A request runs one orchestrator cycle first, so allow a little longer.
+      signal: AbortSignal.timeout(30_000),
+    })
+    reply = await response.json()
+  } catch {
+    throw new ApiError({
+      code: 'backend_unreachable',
+      message: 'Cannot reach the backend API.',
+      hint: 'Nothing was changed. Check the backend is running, then try again.',
+    })
+  }
+  if (!response.ok) {
+    const error = new ApiError(
+      reply.error ?? { code: 'unknown', message: `Request failed (HTTP ${response.status}).` },
+    )
+    error.reasons = reply.error?.reasons
+    error.checks = reply.error?.checks
+    throw error
+  }
+  return reply
+}
+
+export const requestDeployment = ({ version, requestedBy, reason, token }) =>
+  postWithToken('/api/deployments', { version, requested_by: requestedBy, reason }, token)
+export const requestRollback = ({ requestedBy, reason, token }) =>
+  postWithToken('/api/deployments/rollback', { requested_by: requestedBy, reason }, token)
+export const approveDeployment = (id, { approver, note, token }) =>
+  postWithToken(`/api/deployments/${id}/approve`, { approver, note: note || null }, token)
+export const rejectDeployment = (id, { approver, note, token }) =>
+  postWithToken(`/api/deployments/${id}/reject`, { approver, note: note || null }, token)

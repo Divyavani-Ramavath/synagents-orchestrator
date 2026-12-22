@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import {
   getAgentActions,
+  getDeploymentVersions,
   getIncidents,
   getOrchestratorGraph,
   getOrchestratorStatus,
@@ -33,6 +34,7 @@ export default function OrchestratorPage() {
   const incidents = usePolling(loadIncidents, REFRESH_MS)
   const actions = usePolling(loadActions, REFRESH_MS)
   const pending = usePolling(getPendingRemediation, REFRESH_MS)
+  const deployments = usePolling(getDeploymentVersions, REFRESH_MS)
 
   async function runNow() {
     setRunning(true)
@@ -75,7 +77,8 @@ export default function OrchestratorPage() {
         <h2 id="graph-heading">Agent graph</h2>
         {graph.error && <ErrorNote error={graph.error} />}
         {graph.data && <AgentGraph graph={graph.data} path={lastRun?.path}
-          waiting={pending.data?.pending.length ?? 0} />}
+          waiting={pending.data?.pending.length ?? 0}
+          deployStatus={deployments.data?.active?.status} />}
       </section>
 
       <section aria-labelledby="state-heading">
@@ -147,7 +150,9 @@ function LastRun({ run, source, loading }) {
           {run.state.pending_actions.length > 0 &&
             (run.route === 'remediate'
               ? ' (handed to the Remediation Agent; see the Remediation page for proposals)'
-              : ' (recorded for a stub agent; nothing was executed)')}
+              : run.route === 'deploy'
+                ? ' (seen by the Deployment Agent; see the Deployments page)'
+                : ' (recorded for a stub agent; nothing was executed)')}
         </dd>
       </dl>
     </div>

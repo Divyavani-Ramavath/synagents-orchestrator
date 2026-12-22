@@ -655,3 +655,211 @@ button.primary:disabled {
 .badge-risk-low { border-color: var(--good); }
 .badge-risk-medium { border-color: var(--warning); }
 .badge-risk-high { border-color: var(--critical); color: var(--critical); }
+
+/* ---- Phase 5: deployments page ---- */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.table-tall {
+  height: 340px;
+}
+.live-card {
+  display: grid;
+  gap: 10px;
+}
+.live-version {
+  font-size: 1.25rem;
+}
+.reasons {
+  margin: 6px 0 0;
+  padding-left: 1.2rem;
+}
+.reasons li {
+  margin-bottom: 2px;
+}
+.reasons-passed {
+  color: var(--text-secondary);
+}
+
+/* The version picker: one row per allowlisted version. */
+.versions {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+.version {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  align-items: baseline;
+  gap: 2px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--grid);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.version:has(input:disabled) {
+  cursor: default;
+}
+.version-chosen {
+  border-color: var(--series-1);
+  box-shadow: inset 3px 0 0 var(--series-1);
+}
+.version-name {
+  font-weight: 600;
+}
+.version-desc,
+.version-facts {
+  grid-column: 2 / -1;
+}
+.version-facts {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+.version .badge {
+  justify-self: start;
+}
+.badge-live { border-color: var(--good); color: var(--good); }
+.badge-simulated { border-style: dashed; border-color: var(--critical); color: var(--critical); }
+.badge-kind { margin-left: 6px; border-style: dashed; }
+
+/* Deployment statuses. Green only for a VERIFIED success. */
+.badge-requested { border-color: var(--warning); }
+.badge-deploying,
+.badge-verifying,
+.badge-rolling_back { border-color: var(--series-1); color: var(--series-1); }
+.badge-rolled_back { border-color: var(--warning); color: var(--text-primary); }
+
+.deployment {
+  display: grid;
+  gap: 12px;
+  border-left: 4px solid var(--series-1);
+}
+.deployment-succeeded { border-left-color: var(--good); }
+.deployment-requested,
+.deployment-rolled_back { border-left-color: var(--warning); }
+.deployment-failed { border-left-color: var(--critical); }
+.deployment-rejected,
+.deployment-expired { border-left-color: var(--axis); }
+.decision {
+  display: grid;
+  gap: 8px;
+}
+
+/* The live progress timeline. */
+.timeline {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  column-gap: 10px;
+  padding: 0 0 14px;
+}
+/* The line joining one dot to the next. */
+.step:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 6px;
+  top: 16px;
+  bottom: 0;
+  width: 2px;
+  background: var(--grid);
+}
+.step-dot {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border-radius: 50%;
+  border: 2px solid var(--axis);
+  background: var(--surface);
+}
+.step-label {
+  font-weight: 600;
+}
+.step-time {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.step-detail {
+  grid-column: 2 / -1;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+.step-pending .step-label { color: var(--text-secondary); font-weight: normal; }
+.step-done .step-dot { background: var(--series-1); border-color: var(--series-1); }
+.step-good .step-dot { background: var(--good); border-color: var(--good); }
+.step-failed .step-dot { background: var(--critical); border-color: var(--critical); }
+.step-current .step-dot {
+  border-color: var(--series-1);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+@keyframes pulse {
+  50% { box-shadow: 0 0 0 5px var(--meter-track); }
+}
+
+/* Each health check, as it happened. */
+.checks h4 {
+  margin: 0 0 6px;
+  font-size: 0.9rem;
+}
+.checks ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.85rem;
+}
+.checks li {
+  display: grid;
+  grid-template-columns: 3rem 6.5rem 1fr;
+  gap: 8px;
+}
+.check-mark {
+  font-weight: 700;
+  font-size: 0.75rem;
+}
+.check-pass .check-mark { color: var(--good); }
+.check-fail .check-mark { color: var(--critical); }
+.check-step { color: var(--text-secondary); }
+
+/* The deploy node while a deployment is still running after the graph run ended. */
+.node-active rect {
+  stroke: var(--series-1);
+  stroke-width: 3;
+  stroke-dasharray: 6 4;
+  animation: march 1s linear infinite;
+}
+@keyframes march {
+  to { stroke-dashoffset: -20; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .step-current .step-dot,
+  .node-active rect {
+    animation: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .checks li {
+    grid-template-columns: 3rem 1fr;
+  }
+  .check-detail {
+    grid-column: 1 / -1;
+  }
+}
