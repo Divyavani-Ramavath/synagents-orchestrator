@@ -21,8 +21,10 @@ from .agents.monitoring.models import (
     MetricsHistory,
     ServiceStatus,
 )
+from .ml.model_store import ModelStore
+from .ml.trainer import NotEnoughData
 from .orchestrator import OrchestratorService
-from .orchestrator.service import RunInProgress
+from .orchestrator.service import RunInProgress, TrainingInProgress
 
 
 @asynccontextmanager
@@ -36,8 +38,16 @@ async def lifespan(app: FastAPI):
     ) as http:
         app.state.agent = MonitoringAgent(PrometheusClient(http))
         app.state.db = Database(config.DATABASE_URL)
+        app.state.store = ModelStore(config.MODEL_PATH)
         app.state.orchestrator = OrchestratorService(
-            app.state.agent, app.state.db, config.POLL_INTERVAL_SECONDS
+            app.state.agent,
+            app.state.db,
+            config.POLL_INTERVAL_SECONDS,
+            store=app.state.store,
+            retrain_interval_hours=config.RETRAIN_INTERVAL_HOURS,
+            retrain_enabled=config.RETRAIN_ENABLED,
+            min_training_minutes=config.MIN_TRAINING_MINUTES,
+            min_training_rows=config.MIN_TRAINING_ROWS,
         )
         # The backend starts even if PostgreSQL is down. The orchestrator then
         # reports the failure on every run, and recovers once the database is up.
@@ -47,7 +57,7 @@ async def lifespan(app: FastAPI):
         app.state.db.close()
 
 
-app = FastAPI(title="SynAgents Orchestrator API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="SynAgents Orchestrator API", version="0.3.0", lifespan=lifespan)
 
 
 def get_agent(request: Request) -> MonitoringAgent:
@@ -90,6 +100,21 @@ async def run_in_progress(_: Request, err: RunInProgress) -> JSONResponse:
         content={"error": {"code": "run_in_progress", "message": str(err),
                            "hint": "Wait a few seconds and try again."}},
     )
+
+
+@app.exception_handler(TrainingInProgress)
+async def training_in_progress(_: Request, err: TrainingInProgress) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"error": {"code": "training_in_progress", "message": str(err),
+                           "hint": "Wait for it to finish, then try again."}},
+    )
+
+
+@app.exception_handler(NotEnoughData)
+async def not_enough_data(_: Request, err: NotEnoughData) -> JSONResponse:
+    """Refusing to train is a normal answer, not a crash. It returns the facts."""
+    return JSONResponse(status_code=422, content={"error": err.to_dict()})
 
 
 @app.exception_handler(RequestValidationError)
@@ -177,8 +202,10 @@ async def events(db: Db, limit: Annotated[int, Query(ge=1, le=500)] = 100) -> di
 class RunRequest(BaseModel):
     """Optional body for a manual run."""
 
-    # Ask the router for a specific agent. Critical incidents still go to remediation.
-    intent: Literal["predict", "deploy", "report"] | None = None
+    # Ask the router for a specific agent. A critical incident or a predicted
+    # failure still wins, so this cannot be used to ignore a real problem.
+    # "predict" is not offered: since Phase 3 it runs on every cycle anyway.
+    intent: Literal["deploy", "report"] | None = None
 
 
 @app.post("/api/orchestrator/run")
@@ -195,3 +222,54 @@ async def orchestrator_status(orchestrator: Orchestrator) -> dict:
 @app.get("/api/orchestrator/graph")
 async def orchestrator_graph(orchestrator: Orchestrator) -> dict:
     return orchestrator.describe_graph()
+
+
+# --- Predictive Failure Agent (Phase 3) ---------------------------------------
+
+
+@app.get("/api/predictions/current")
+async def current_predictions(orchestrator: Orchestrator) -> dict:
+    """Risk scores from the newest run. `prediction` is null if there is none."""
+    return await orchestrator.current_predictions()
+
+
+@app.get("/api/predictions/history")
+async def predictions_history(
+    db: Db,
+    range: Literal["15m", "1h", "6h", "24h", "7d"] = "1h",
+    metric: Literal["cpu", "memory", "disk", "network", "load"] | None = None,
+) -> dict:
+    """Stored risk scores, oldest first. Leave out `metric` to get them all."""
+    rows = await db.run(lambda s: repository.list_predictions(s, STORED_RANGES[range], metric))
+    return {"range": range, "metric": metric, "count": len(rows), "predictions": rows}
+
+
+@app.get("/api/predicted-incidents")
+async def predicted_incidents(
+    db: Db,
+    status: Literal["open", "resolved"] | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict:
+    """Forecast failures. These are PREDICTIONS, not incidents that happened."""
+    rows = await db.run(lambda s: repository.list_predicted_incidents(s, status, limit))
+    return {"predicted_incidents": rows}
+
+
+@app.get("/api/model/info")
+async def model_info(orchestrator: Orchestrator) -> dict:
+    """Version, training time, sample count and the measured scores.
+
+    Returns `{"trained": false, ...}` when nothing has been trained yet, rather
+    than inventing a version or an accuracy.
+    """
+    return orchestrator.model_info()
+
+
+@app.post("/api/predict/train")
+async def train_model(orchestrator: Orchestrator) -> dict:
+    """Train on the stored history now and return the real evaluation.
+
+    Answers 422 with `not_enough_training_data`, including how much data there
+    is and how much is needed, when there is too little to learn from.
+    """
+    return await orchestrator.train("manual")

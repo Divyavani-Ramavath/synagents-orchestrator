@@ -414,3 +414,122 @@ button.primary:disabled {
   border-style: dashed;
   color: var(--text-secondary);
 }
+
+/* ---- Phase 3: predictions page ---- */
+
+/* Risk levels reuse the status colours from Phase 1. They are always shown
+   with a word as well, never colour alone. */
+.gauge-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.gauge-of {
+  color: var(--text-secondary);
+  font-size: 1rem;
+  font-weight: 400;
+}
+.gauge-reason {
+  margin-top: 6px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+.gauge-warning {
+  border-color: var(--warning);
+}
+.gauge-critical {
+  border-color: var(--critical);
+}
+.meter-fill.risk-normal {
+  background: var(--good);
+}
+.meter-fill.risk-warning {
+  background: var(--warning);
+}
+.meter-fill.risk-critical {
+  background: var(--critical);
+}
+.meter-fill.risk-unscored {
+  background: var(--axis);
+}
+.badge-unscored {
+  border-style: dashed;
+  color: var(--text-secondary);
+}
+
+/* The headline risk number. */
+.overall {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  margin-bottom: 16px;
+}
+.overall-score {
+  display: flex;
+  align-items: baseline;
+  flex: 0 0 auto;
+}
+.overall-value {
+  font-size: 2.6rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.overall-warning {
+  border-color: var(--warning);
+}
+.overall-critical {
+  border-color: var(--critical);
+}
+
+/* Model card. */
+.model-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 8px 0 12px;
+}
+.model-facts dt {
+  color: var(--text-secondary);
+}
+.model-facts dd {
+  margin: 0;
+}
+.model-scores {
+  padding: 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--grid);
+  border-radius: 6px;
+}
+.model-scores h4 {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+}
+.model-scores-none {
+  border-style: dashed;
+}
+.score-row {
+  display: flex;
+  gap: 24px;
+  margin-bottom: 8px;
+}
+.score {
+  display: flex;
+  flex-direction: column;
+}
+.score-value {
+  font-size: 1.4rem;
+  font-weight: 600;
+}
+.score-label {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+.model-card button.primary {
+  align-self: flex-start;
+  margin-top: 4px;
+}
+.table-toggle {
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+}

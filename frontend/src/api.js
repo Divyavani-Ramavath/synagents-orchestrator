@@ -49,3 +49,16 @@ export const getAgentActions = (signal) => getJson('/api/agent-actions?limit=50'
 
 // Starts one orchestrator run and waits for it to finish.
 export const runOrchestrator = (signal) => getJson('/api/orchestrator/run', signal, 'POST')
+
+// --- Phase 3: predictions and the model ------------------------------------
+
+export const getCurrentPredictions = (signal) => getJson('/api/predictions/current', signal)
+export const getPredictedIncidents = (signal) =>
+  getJson('/api/predicted-incidents?limit=50', signal)
+export const getModelInfo = (signal) => getJson('/api/model/info', signal)
+export const getStoredMetrics = (range, signal) =>
+  getJson(`/api/metrics/stored?range=${encodeURIComponent(range)}`, signal)
+
+// Trains on the stored history. Fails with `not_enough_training_data` when
+// there is too little, which the page shows as a normal answer, not a crash.
+export const trainModel = (signal) => getJson('/api/predict/train', signal, 'POST')

@@ -61,3 +61,19 @@ DATABASE_URL: URL | str = os.getenv("DATABASE_URL") or URL.create(
 POLL_INTERVAL_SECONDS = _int("POLL_INTERVAL_SECONDS", 15)
 # Set to false to run only when someone presses "Run orchestrator now".
 SCHEDULER_ENABLED = _bool("ORCHESTRATOR_SCHEDULER_ENABLED", True)
+
+# --- Predictive agent and its model (Phase 3) --------------------------------
+# Where the trained model is saved. Relative paths are read from the backend
+# folder, so the default is backend/models/predictive.joblib.
+MODEL_PATH = Path(os.getenv("MODEL_PATH", "models/predictive.joblib"))
+if not MODEL_PATH.is_absolute():
+    MODEL_PATH = Path(__file__).resolve().parents[1] / MODEL_PATH
+
+# The model is retrained on this schedule, and once shortly after startup.
+RETRAIN_INTERVAL_HOURS = _int("RETRAIN_INTERVAL_HOURS", 6)
+RETRAIN_ENABLED = _bool("RETRAIN_ENABLED", True)
+
+# Training is refused below BOTH of these. They stop the agent from learning
+# "normal" from a few minutes of data and then reporting confident nonsense.
+MIN_TRAINING_MINUTES = _int("MIN_TRAINING_MINUTES", 60)
+MIN_TRAINING_ROWS = _int("MIN_TRAINING_ROWS", 50)
