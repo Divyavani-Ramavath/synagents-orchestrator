@@ -2,18 +2,19 @@
 // (GET /api/orchestrator/graph), so this is the real graph, not a hand-drawn
 // copy. Only the POSITIONS are decided here.
 
-// Centre of each node, in SVG units. Left to right = order of execution.
+// Centre of each node, in SVG units. Left to right = order of execution:
+// monitor -> analyze -> predict -> route -> one of three branches -> log.
 const POSITIONS = {
-  __start__: [40, 152],
-  monitor: [140, 152],
-  analyze: [270, 152],
-  route: [400, 152],
-  predict: [570, 40],
-  remediate: [570, 115],
-  deploy: [570, 190],
-  report: [570, 265],
-  log: [740, 152],
-  __end__: [850, 152],
+  __start__: [30, 152],
+  monitor: [115, 152],
+  analyze: [235, 152],
+  predict: [355, 152],
+  route: [475, 152],
+  remediate: [630, 60],
+  deploy: [630, 152],
+  report: [630, 245],
+  log: [785, 152],
+  __end__: [875, 152],
 }
 const WIDTH = 110
 const HEIGHT = 46
@@ -38,7 +39,7 @@ function Edge({ from, to, walked, conditional }) {
   return <path d={d} className={cls.filter(Boolean).join(' ')} markerEnd="url(#arrow)" />
 }
 
-function Node({ node, visited }) {
+function Node({ node, visited, waiting }) {
   const [x, y] = POSITIONS[node.id]
   if (ENDPOINTS.includes(node.id)) {
     return (
@@ -65,11 +66,17 @@ function Node({ node, visited }) {
           Not implemented · Phase {node.phase}
         </text>
       )}
+      {waiting > 0 && (
+        <text x={x} y={y + HEIGHT / 2 + 14} textAnchor="middle" className="node-waiting">
+          {waiting} awaiting approval
+        </text>
+      )}
     </g>
   )
 }
 
-export default function AgentGraph({ graph, path = [] }) {
+// `waiting` = number of remediation proposals waiting for a human (Phase 4).
+export default function AgentGraph({ graph, path = [], waiting = 0 }) {
   const nodes = Object.fromEntries(graph.nodes.map((n) => [n.id, n]))
   const walked = walkedEdges(path)
   const visited = new Set(path)
@@ -90,7 +97,8 @@ export default function AgentGraph({ graph, path = [] }) {
             walked={walked.has(`${e.source}>${e.target}`)} conditional={e.conditional} />
         ))}
         {graph.nodes.map((n) => (
-          <Node key={n.id} node={n} visited={visited.has(n.id)} />
+          <Node key={n.id} node={n} visited={visited.has(n.id)}
+            waiting={n.id === 'remediate' ? waiting : 0} />
         ))}
       </svg>
       <figcaption>

@@ -1,0 +1,83 @@
+import { useCallback, useState } from 'react'
+import { getPendingRemediation, getRemediationActions } from '../api.js'
+import ActionHistory from '../components/ActionHistory.jsx'
+import ErrorNote from '../components/ErrorNote.jsx'
+import PendingApprovals from '../components/PendingApprovals.jsx'
+import { usePolling } from '../hooks/usePolling.js'
+
+const REFRESH_MS = 3_000
+
+export default function RemediationPage() {
+  // Bumped after a decision, so both lists refresh at once.
+  const [version, setVersion] = useState(0)
+  const [message, setMessage] = useState(null)
+  const loadPending = useCallback((signal) => getPendingRemediation(signal), [version])
+  const loadActions = useCallback((signal) => getRemediationActions(signal), [version])
+  const pending = usePolling(loadPending, REFRESH_MS)
+  const actions = usePolling(loadActions, REFRESH_MS)
+  const settings = pending.data?.settings
+
+  function decided(text) {
+    setMessage(text)
+    setVersion((v) => v + 1)
+  }
+
+  return (
+    <>
+      <section className="toolbar">
+        <div>
+          <h2 className="page-title">Remediation</h2>
+          <p className="subtitle">
+            The agent proposes a fix from the playbook. Disruptive actions run only after a
+            human approves them, and succeed only if Prometheus shows the metric recovered.
+          </p>
+        </div>
+      </section>
+
+      {settings?.dry_run && (
+        <p className="note dry-run-label" role="status">
+          <strong>DRY RUN mode (REMEDIATION_DRY_RUN=true).</strong> Every check runs, but nothing is
+          restarted, stopped or deleted. Such actions end as &ldquo;dry run&rdquo;, never
+          &ldquo;succeeded&rdquo;.
+        </p>
+      )}
+      {settings && !settings.approvals_enabled && (
+        <p className="note note-error" role="alert">
+          <strong>Approvals are switched off:</strong> APPROVER_TOKEN is empty in .env. Set it and
+          restart the backend. Until then nothing disruptive can run.
+        </p>
+      )}
+      {message && <p className="note" role="status">{message}</p>}
+
+      <section aria-labelledby="pending-heading">
+        <h2 id="pending-heading">Pending approvals</h2>
+        {settings && (
+          <p className="subtitle">
+            Each proposal expires after {settings.approval_minutes} minutes. After an action the
+            agent waits {settings.verify_wait_seconds} s and re-reads the metric. At most{' '}
+            {settings.max_attempts} attempts per incident, then it stops and asks a human.
+          </p>
+        )}
+        {pending.error && <ErrorNote error={pending.error} />}
+        {pending.data && <PendingApprovals data={pending.data} onDecided={decided} />}
+      </section>
+
+      {pending.data?.left_for_human?.length > 0 && (
+        <section aria-labelledby="human-heading">
+          <h2 id="human-heading">Left for a human</h2>
+          <ul className="human-list">
+            {pending.data.left_for_human.map((h) => (
+              <li key={`${h.source}-${h.incident_id}`}>{h.message}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section aria-labelledby="history-heading">
+        <h2 id="history-heading">Action history</h2>
+        {actions.error && <ErrorNote error={actions.error} />}
+        {actions.data && <ActionHistory actions={actions.data.actions} />}
+      </section>
+    </>
+  )
+}

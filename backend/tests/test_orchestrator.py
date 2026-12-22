@@ -41,12 +41,13 @@ def test_critical_cpu_opens_an_incident_and_routes_to_remediation(orchestrator, 
     assert record["path"] == ["monitor", "analyze", "predict", "route", "remediate", "log"]
     [incident] = rows(db, Incident)
     assert (incident.metric, incident.severity, incident.status) == ("cpu", "critical", "open")
-    # Two agents ran: the real predictive agent, then the remediation stub.
+    # Two agents ran: the real predictive agent, then (Phase 4) the real
+    # Remediation Agent. The incident has no database id until this run's log
+    # step saves it, so nothing can be proposed for it yet.
     actions = {a.agent_name: a for a in rows(db, AgentAction)}
     assert actions["predict"].status == "completed"
-    # The stub must say plainly that it did nothing.
-    assert actions["remediate"].status == "not_implemented"
-    assert "Phase 4" in actions["remediate"].details["note"]
+    assert actions["remediate"].status == "completed"
+    assert actions["remediate"].details["proposed"] == []
 
 
 def test_predict_runs_on_every_cycle(orchestrator, prometheus):
@@ -117,8 +118,11 @@ def test_graph_description_comes_from_langgraph(orchestrator):
     assert {"monitor", "analyze", "route", "predict", "remediate", "deploy", "report", "log"} <= ids
     conditional = {e["target"] for e in graph["edges"] if e["conditional"]}
     assert conditional == {"remediate", "deploy", "report"}
-    stub = next(n for n in graph["nodes"] if n["id"] == "remediate")
-    assert stub["implemented"] is False and "Phase 4" in stub["description"]
+    # Phase 4 turned the remediate stub into a real agent; deploy is still a stub.
+    remediate = next(n for n in graph["nodes"] if n["id"] == "remediate")
+    assert remediate["implemented"] is True and remediate["phase"] == 4
+    deploy = next(n for n in graph["nodes"] if n["id"] == "deploy")
+    assert deploy["implemented"] is False and "Phase 5" in deploy["description"]
     # Phase 3 turned the predict stub into a real agent.
     predict = next(n for n in graph["nodes"] if n["id"] == "predict")
     assert predict["implemented"] is True and predict["phase"] == 3

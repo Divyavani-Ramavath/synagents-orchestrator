@@ -28,6 +28,9 @@ class OrchestratorState(TypedDict, total=False):
     route: str  # which agent the router chose
     route_reason: str  # why, in plain words
     pending_actions: list[dict]  # work the chosen agent is being asked to do
+    # Phase 4: what the Remediation Agent decided (proposed ids, waiting,
+    # left for a human). Only set when the route was "remediate".
+    remediation: dict[str, Any]
 
     # --- lists that grow (see the module comment) ---
     path: Annotated[list[str], operator.add]  # nodes visited, in order

@@ -9,9 +9,10 @@ from .models import (
     MetricsSnapshot,
     PredictedIncident,
     Prediction,
+    RemediationAction,
 )
 
 __all__ = [
     "AgentAction", "Base", "Database", "DatabaseError", "Event", "Incident", "MetricsSnapshot",
-    "PredictedIncident", "Prediction",
+    "PredictedIncident", "Prediction", "RemediationAction",
 ]

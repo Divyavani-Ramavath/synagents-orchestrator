@@ -14,6 +14,9 @@ dist/
 # project, are specific to that machine's own history, and are large; the
 # backend simply reports "no model trained yet" when the file is absent.
 backend/models/
+# Throw-away files the demo writes (clean_temp_files empties this folder).
+demo/scratch/*
+!demo/scratch/.gitkeep
 *.joblib
 # Byte-compiled / optimized / DLL files
 __pycache__/

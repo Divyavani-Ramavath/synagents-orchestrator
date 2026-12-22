@@ -5,9 +5,9 @@ import logging
 import threading
 from typing import Callable, TypeVar
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import URL, Engine
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -38,6 +38,10 @@ class Database:
     def __init__(self, url: URL | str):
         self.description = self._describe(url)
         kwargs = {}
+        # The in-memory SQLite used by the tests is ONE shared connection, so
+        # two worker threads must not use it at once. PostgreSQL needs no such
+        # lock: every unit of work gets its own pooled connection.
+        self._serial = threading.Lock() if str(url).startswith("sqlite") else None
         if str(url).startswith("sqlite"):
             # In-memory SQLite (used by tests only) lives in one connection.
             kwargs = {"poolclass": StaticPool, "connect_args": {"check_same_thread": False}}
@@ -67,14 +71,43 @@ class Database:
         with self._schema_lock:
             if not self._schema_ready:
                 Base.metadata.create_all(self.engine)
+                self._add_missing_columns()
                 self._schema_ready = True
                 log.info("Database tables are ready (%s).", self.description)
 
+    # Columns added after a table first shipped: (table, column, SQL type).
+    # create_all() creates missing TABLES but never alters existing ones, so a
+    # database made by an earlier phase gets these added here, once.
+    LATER_COLUMNS = [("incidents", "target", "VARCHAR(64)")]
+
+    def _add_missing_columns(self) -> None:
+        inspector = inspect(self.engine)
+        with self.engine.begin() as conn:
+            for table, column, sql_type in self.LATER_COLUMNS:
+                existing = {c["name"] for c in inspector.get_columns(table)}
+                if column not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"))
+                    log.info("Added column %s.%s (database from an earlier phase).", table, column)
+
     def _work(self, fn: Callable[[Session], T]) -> T:
+        if self._serial is None:
+            return self._unit(fn)
+        with self._serial:
+            return self._unit(fn)
+
+    def _unit(self, fn: Callable[[Session], T]) -> T:
         try:
             self.ensure_schema()
             with self._sessions.begin() as session:  # commits, or rolls back on error
                 return fn(session)
+        except IntegrityError as exc:
+            # A unique rule refused the write, e.g. a second active remediation
+            # for the same incident. The database did its job: say so plainly.
+            raise DatabaseError(
+                "The database refused a duplicate row.",
+                "Another request did the same thing first; reload to see it.",
+                code="conflict",
+            ) from exc
         except SQLAlchemyError as exc:
             raise DatabaseError(
                 f"Cannot use the database at {self.description}.",

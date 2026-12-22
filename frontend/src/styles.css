@@ -533,3 +533,125 @@ button.primary:disabled {
   color: var(--text-secondary);
   font-size: 0.9rem;
 }
+
+/* ---- Phase 4: remediation page ---- */
+button.danger {
+  padding: 8px 16px;
+  border: 1px solid var(--critical);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--critical);
+  font: inherit;
+  cursor: pointer;
+}
+button.danger:disabled,
+button.primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.proposals {
+  display: grid;
+  gap: 12px;
+}
+.proposal {
+  border-left: 4px solid var(--warning);
+}
+.proposal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+.proposal-head h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.proposal-target,
+.muted {
+  color: var(--text-secondary);
+  font-weight: normal;
+}
+.proposal-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 14px;
+  margin: 10px 0;
+}
+.proposal-facts dt {
+  color: var(--text-secondary);
+}
+.proposal-facts dd {
+  margin: 0;
+}
+.countdown {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.countdown-low {
+  color: var(--critical);
+  font-weight: 600;
+}
+.confirm {
+  display: grid;
+  gap: 8px;
+  max-width: 32rem;
+  padding: 12px;
+  border: 1px solid var(--axis);
+  border-radius: 8px;
+}
+.confirm p {
+  margin: 0;
+}
+.confirm label {
+  display: grid;
+  gap: 2px;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+.confirm input {
+  padding: 6px 8px;
+  border: 1px solid var(--axis);
+  border-radius: 4px;
+  background: var(--page);
+  color: var(--text-primary);
+  font: inherit;
+}
+.confirm-buttons {
+  display: flex;
+  gap: 8px;
+}
+.dry-run-label {
+  border: 1px dashed var(--warning);
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+.human-list li {
+  margin-bottom: 4px;
+}
+.outcome {
+  max-width: 28rem;
+}
+.details-row pre {
+  margin: 0;
+  max-height: 20rem;
+  overflow: auto;
+  font-size: 0.78rem;
+}
+.node-waiting {
+  font-size: 11px;
+  fill: var(--critical);
+  font-weight: 600;
+}
+/* Status badges. Green only for a VERIFIED success. */
+.badge-succeeded { border-color: var(--good); color: var(--good); }
+.badge-proposed { border-color: var(--warning); }
+.badge-approved,
+.badge-running { border-color: var(--series-1); color: var(--series-1); }
+.badge-rejected,
+.badge-expired { color: var(--text-secondary); }
+.badge-dry_run { border-style: dashed; border-color: var(--warning); margin-left: 6px; }
+.badge-risk-none,
+.badge-risk-low { border-color: var(--good); }
+.badge-risk-medium { border-color: var(--warning); }
+.badge-risk-high { border-color: var(--critical); color: var(--critical); }

@@ -11,3 +11,8 @@ python-dotenv==1.2.4
 scikit-learn==1.10.0
 joblib==1.6.0
 numpy==2.5.5
+
+# Phase 4: the remediation agent
+langgraph-checkpoint-postgres==3.3.0   # stores paused approvals in PostgreSQL
+psycopg-pool==3.3.4
+PyYAML==6.0.5                          # reads playbooks.yml

@@ -1,9 +1,14 @@
-# SynAgents Orchestrator - Phase 1 (monitoring) + Phase 2 (database)
+# SynAgents Orchestrator - Phases 1-4
 #
 #   node-exporter  reads CPU/memory/disk/network counters from the Linux kernel
 #   prometheus     collects ("scrapes") those numbers every 5s and stores them
 #   grafana        draws dashboards from Prometheus
-#   postgres       stores snapshots, incidents, agent actions and events
+#   postgres       stores snapshots, incidents, agent actions and events, and
+#                  (Phase 4) the paused approval workflows
+#   socket-proxy   (Phase 4) the ONLY way the backend can reach Docker, and it
+#                  allows just: read container details/logs, restart, stop
+#   demo-app       (Phase 4) a small container with a SIMULATED FAULT button;
+#                  the only container labelled synagents.remediable=true
 #
 # The FastAPI backend and React dashboard run outside Docker (see README).
 # Published ports are bound to 127.0.0.1, so only this computer can open them.
@@ -96,7 +101,73 @@ services:
       timeout: 5s
       retries: 10
 
+  # --- Phase 4 -----------------------------------------------------------------
+
+  socket-proxy:
+    # Pinned version. It is the one container that sees the real Docker socket,
+    # and it forwards only the API calls switched on below; everything else
+    # gets HTTP 403. See backend/app/remediation/docker_client.py.
+    image: lscr.io/linuxserver/socket-proxy:3.4.10-r0-ls110
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1      # GET /containers/... (details), needed for the label check
+      ALLOW_LOGS: 1      # GET /containers/{id}/logs, for collect_diagnostics
+      ALLOW_RESTARTS: 1  # POST /containers/{id}/restart (this also allows stop and kill)
+      ALLOW_STOP: 1      # POST /containers/{id}/stop
+      POST: 0            # every other change (create, exec, delete, pull...) is refused
+      EXEC: 0
+      IMAGES: 0
+      VOLUMES: 0
+      NETWORKS: 0
+      EVENTS: 0
+      PING: 1
+      VERSION: 1
+    volumes:
+      # Docker Desktop provides this path inside its Linux VM, also on Windows.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    tmpfs:
+      - /run
+    ports:
+      # Only this computer (the backend) can reach it. Never publish it wider.
+      - "127.0.0.1:${DOCKER_PROXY_PORT:-2375}:2375"
+    # Its own network with no other members, so no container (not even the
+    # demo-app) can talk to it. Only the backend on the host, through the port.
+    networks:
+      - docker-proxy
+
+  demo-app:
+    build: ./demo/app
+    image: synagents-demo-app:latest
+    # A fixed name, so incidents, the playbook and the audit trail all say
+    # "synagents-demo-app" rather than a generated name.
+    container_name: synagents-demo-app
+    restart: unless-stopped
+    labels:
+      # The ONLY container the Remediation Agent may act on.
+      synagents.remediable: "true"
+    # The SIMULATED FAULT is real CPU load, so it is fenced in: half a core,
+    # 128 MB of memory, at most 64 processes.
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    environment:
+      FAULT_MAX_SECONDS: 600
+    volumes:
+      # The one folder clean_temp_files may empty (DEMO_TEMP_DIR in .env).
+      - ./demo/scratch:/scratch
+    ports:
+      - "127.0.0.1:${DEMO_APP_PORT:-8088}:8080"
+    networks:
+      - monitoring  # so Prometheus can scrape demo-app:8080/metrics
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
 networks:
+  docker-proxy: {}
   monitoring:
     ipam:
       config:

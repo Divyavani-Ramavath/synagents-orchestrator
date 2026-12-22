@@ -1,14 +1,15 @@
 """FastAPI application: a thin web layer over the agents, orchestrator and database."""
 
+import hmac
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Annotated, Literal
 
 import httpx
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import config
 from .db import Database, DatabaseError
@@ -25,6 +26,8 @@ from .ml.model_store import ModelStore
 from .ml.trainer import NotEnoughData
 from .orchestrator import OrchestratorService
 from .orchestrator.service import RunInProgress, TrainingInProgress
+from .remediation.checkpointer import make_checkpointer
+from .remediation.service import RemediationError, RemediationService, build_from_config
 
 
 @asynccontextmanager
@@ -39,6 +42,11 @@ async def lifespan(app: FastAPI):
         app.state.agent = MonitoringAgent(PrometheusClient(http))
         app.state.db = Database(config.DATABASE_URL)
         app.state.store = ModelStore(config.MODEL_PATH)
+        # Phase 4: paused approvals are stored by LangGraph in PostgreSQL.
+        app.state.remediation = build_from_config(
+            app.state.db, app.state.agent.prometheus,
+            checkpointer=make_checkpointer(config.DATABASE_URL),
+        )
         app.state.orchestrator = OrchestratorService(
             app.state.agent,
             app.state.db,
@@ -48,6 +56,7 @@ async def lifespan(app: FastAPI):
             retrain_enabled=config.RETRAIN_ENABLED,
             min_training_minutes=config.MIN_TRAINING_MINUTES,
             min_training_rows=config.MIN_TRAINING_ROWS,
+            remediation=app.state.remediation,
         )
         # The backend starts even if PostgreSQL is down. The orchestrator then
         # reports the failure on every run, and recovers once the database is up.
@@ -57,7 +66,7 @@ async def lifespan(app: FastAPI):
         app.state.db.close()
 
 
-app = FastAPI(title="SynAgents Orchestrator API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="SynAgents Orchestrator API", version="0.4.0", lifespan=lifespan)
 
 
 def get_agent(request: Request) -> MonitoringAgent:
@@ -72,9 +81,21 @@ def get_orchestrator(request: Request) -> OrchestratorService:
     return request.app.state.orchestrator
 
 
+def get_approver_token() -> str:
+    """Read at request time (and overridable), so tests can set their own."""
+    return config.APPROVER_TOKEN
+
+
 Agent = Annotated[MonitoringAgent, Depends(get_agent)]
 Db = Annotated[Database, Depends(get_db)]
 Orchestrator = Annotated[OrchestratorService, Depends(get_orchestrator)]
+
+
+def get_remediation(orchestrator: Orchestrator) -> RemediationService:
+    return orchestrator.remediation
+
+
+Remediation = Annotated[RemediationService, Depends(get_remediation)]
 
 # HTTP status for each error code. Anything not listed is 503 (unavailable).
 ERROR_STATUS = {"prometheus_bad_response": 502, "prometheus_timeout": 504}
@@ -115,6 +136,11 @@ async def training_in_progress(_: Request, err: TrainingInProgress) -> JSONRespo
 async def not_enough_data(_: Request, err: NotEnoughData) -> JSONResponse:
     """Refusing to train is a normal answer, not a crash. It returns the facts."""
     return JSONResponse(status_code=422, content={"error": err.to_dict()})
+
+
+@app.exception_handler(RemediationError)
+async def remediation_error(_: Request, err: RemediationError) -> JSONResponse:
+    return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
 
 
 @app.exception_handler(RequestValidationError)
@@ -273,3 +299,93 @@ async def train_model(orchestrator: Orchestrator) -> dict:
     is and how much is needed, when there is too little to learn from.
     """
     return await orchestrator.train("manual")
+
+
+# --- Remediation Agent (Phase 4) ------------------------------------------------
+
+
+@app.get("/api/remediation/actions")
+async def remediation_actions(
+    db: Db,
+    status: Literal["proposed", "approved", "rejected", "expired", "running",
+                    "succeeded", "failed", "dry_run"] | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict:
+    """Every proposed action, newest first, with before/after metrics. The audit trail."""
+    rows = await db.run(lambda s: repository.list_remediation_actions(s, status, limit))
+    return {"actions": rows}
+
+
+@app.get("/api/remediation/pending")
+async def remediation_pending(orchestrator: Orchestrator, approver_token: Annotated[
+        str, Depends(get_approver_token)]) -> dict:
+    """Proposals waiting for a human, plus incidents the agent left for a human."""
+    service = orchestrator.remediation
+    return {
+        "pending": await service.pending(),
+        "left_for_human": orchestrator.remediation_agent.left_for_human,
+        "settings": {
+            "dry_run": service.settings.dry_run,
+            "approval_minutes": service.settings.approval_minutes,
+            "verify_wait_seconds": service.settings.verify_wait_seconds,
+            "max_attempts": service.settings.max_attempts,
+            "cooldown_seconds": service.settings.cooldown_seconds,
+            # The dashboard shows why Approve cannot work, instead of failing later.
+            "approvals_enabled": bool(approver_token),
+        },
+    }
+
+
+class Decision(BaseModel):
+    """Body of approve / reject. The name is saved in the audit trail."""
+
+    approver: str = Field(min_length=1, max_length=64)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class _AuthError(RemediationError):
+    def __init__(self, code: str, status: int, message: str, hint: str):
+        super().__init__(message, hint)
+        self.code, self.status = code, status
+
+
+def require_approver(
+    expected: Annotated[str, Depends(get_approver_token)],
+    x_approver_token: Annotated[str | None, Header()] = None,
+) -> None:
+    """Only someone who knows APPROVER_TOKEN (from .env) may approve or reject."""
+    if not expected:
+        raise _AuthError("approvals_disabled", 503,
+                         "Approvals are switched off: APPROVER_TOKEN is not set in .env.",
+                         "Set APPROVER_TOKEN to a long random string in .env and restart the "
+                         "backend. Until then no disruptive action can run.")
+    if not x_approver_token:
+        raise _AuthError("missing_approver_token", 401,
+                         "Approving or rejecting needs the approver token.",
+                         "Send it in the X-Approver-Token header (the dashboard asks for it).")
+    # compare_digest takes the same time for any wrong token, so the token
+    # cannot be guessed one character at a time by timing the answers.
+    if not hmac.compare_digest(x_approver_token.encode(), expected.encode()):
+        raise _AuthError("invalid_approver_token", 403, "The approver token is wrong.",
+                         "Use the APPROVER_TOKEN value from the project's .env file.")
+
+
+@app.post("/api/remediation/{action_id}/approve", dependencies=[Depends(require_approver)])
+async def approve_action(action_id: int, body: Decision, remediation: Remediation,
+                         background: BackgroundTasks) -> dict:
+    """Approve once. A second click answers 409 and runs nothing.
+
+    The action runs AFTER this reply is sent (it takes about 30 seconds with
+    verification); watch its status in GET /api/remediation/actions.
+    """
+    row = await remediation.approve(action_id, body.approver, body.note)
+    background.add_task(remediation.drive, action_id)
+    return {"action": row, "message": f"Approved. #{action_id} will run now and then be verified."}
+
+
+@app.post("/api/remediation/{action_id}/reject", dependencies=[Depends(require_approver)])
+async def reject_action(action_id: int, body: Decision, remediation: Remediation,
+                        background: BackgroundTasks) -> dict:
+    row = await remediation.reject(action_id, body.approver, body.note)
+    background.add_task(remediation.drive, action_id)  # lets the paused workflow end cleanly
+    return {"action": row, "message": f"Rejected. #{action_id} will not run."}

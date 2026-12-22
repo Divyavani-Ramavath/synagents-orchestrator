@@ -52,3 +52,16 @@ groups:
         annotations:
           summary: "Node Exporter is down"
           description: "Prometheus cannot scrape {{ $labels.instance }}, so system metrics are missing."
+
+  - name: container-thresholds
+    rules:
+      - alert: ContainerCpuAtLimit
+        # Same 85% critical limit as CONTAINER_LIMITS in backend/app/limits.py:
+        # percent of the container's OWN CPU limit, not of the whole machine.
+        expr: 100 * rate(synagents_container_cpu_usage_seconds_total[1m]) / synagents_container_cpu_limit_cores > 85
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.container }} is at its CPU limit"
+          description: "Using {{ $value | printf \"%.0f\" }}% of its CPU limit for 1 minute."

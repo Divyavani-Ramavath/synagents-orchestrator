@@ -2,6 +2,9 @@
 
 Since Phase 3 this class also owns the model: it retrains on a schedule, lets
 the dashboard retrain on demand, and reports what the current model is.
+
+Since Phase 4 it also starts the Remediation service's background ticker,
+which expires old proposals and carries on approved work after a restart.
 """
 
 import asyncio
@@ -15,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from ..agents.monitoring import MonitoringAgent
 from ..agents.predictive_agent import PredictiveAgent
+from ..agents.remediation_agent import RemediationAgent
 from ..db import (
     AgentAction,
     Database,
@@ -28,6 +32,7 @@ from ..db import (
 from ..db import repository
 from ..ml import risk, trainer
 from ..ml.model_store import ModelStore
+from ..remediation.service import RemediationService, build_from_config
 from .graph import NODE_INFO, build_graph
 from .state import OrchestratorState
 
@@ -71,6 +76,7 @@ class OrchestratorService:
         retrain_enabled: bool = True,
         min_training_minutes: int = 60,
         min_training_rows: int = 50,
+        remediation: RemediationService | None = None,
     ):
         self._db = db
         self.interval_seconds = interval_seconds
@@ -85,6 +91,11 @@ class OrchestratorService:
             self._store, self._load_history, interval_seconds
         )
 
+        # Phase 4. The service runs the approval workflows; the agent is the
+        # node in this graph that proposes them.
+        self.remediation = remediation or build_from_config(db, monitoring.prometheus)
+        self.remediation_agent = RemediationAgent(self.remediation)
+
         self._lock = asyncio.Lock()
         self._training_lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
@@ -95,6 +106,7 @@ class OrchestratorService:
         self._graph = build_graph(
             monitoring,
             self._predictive,
+            self.remediation_agent,
             self._load_open_incidents,
             self._load_open_predicted,
             self._load_recent_risks,
@@ -161,6 +173,7 @@ class OrchestratorService:
                 "predicted_incidents": state.get("predicted_incidents", []),
                 "prediction": state.get("prediction"),
                 "pending_actions": state.get("pending_actions", []),
+                "remediation": state.get("remediation"),
             },
         }
 
@@ -171,6 +184,9 @@ class OrchestratorService:
         self.scheduler_enabled = enabled
         if enabled and self._task is None:
             self._task = asyncio.create_task(self._loop(), name="orchestrator-scheduler")
+        # Always on: expiring proposals and recovering after a restart must
+        # happen even when the automatic orchestrator runs are switched off.
+        self.remediation.start()
         if self.retrain_enabled and self._retrain_task is None:
             self._retrain_task = asyncio.create_task(
                 self._retrain_loop(), name="model-retrainer"
@@ -183,6 +199,7 @@ class OrchestratorService:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 setattr(self, attribute, None)
+        await self.remediation.stop()
 
     async def _loop(self) -> None:
         while True:
@@ -255,7 +272,8 @@ class OrchestratorService:
                       "active_incidents": d.get("active_incidents", []),
                       "predicted_incidents": d.get("predicted_incidents", []),
                       "prediction": d.get("prediction"),
-                      "pending_actions": d.get("pending_actions", [])},
+                      "pending_actions": d.get("pending_actions", []),
+                      "remediation": d.get("remediation")},
         }
 
     def describe_graph(self) -> dict[str, Any]:
@@ -428,7 +446,8 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
 
     # 2. Incidents.
     for new in plan.get("open", []):
-        session.add(Incident(severity=new["severity"], metric=new["metric"], value=new["value"],
+        session.add(Incident(severity=new["severity"], metric=new["metric"],
+                             target=new.get("target"), value=new["value"],
                              threshold=new["threshold"], status="open", opened_at=now))
         saved["incidents_opened"] += 1
     for change in plan.get("update", []):
@@ -505,6 +524,7 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
             "predicted_incidents": state.get("predicted_incidents", []),
             "prediction": prediction,
             "pending_actions": state.get("pending_actions", []),
+            "remediation": state.get("remediation"),
         },
     ))
     saved["events"] += 1

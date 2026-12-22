@@ -18,3 +18,12 @@ scrape_configs:
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]
+
+  # Phase 4: the demo-app reports its OWN container CPU (read from its cgroup).
+  # The label below is how the backend knows which container a reading is
+  # about. It must equal the container_name in docker-compose.yml.
+  - job_name: containers
+    static_configs:
+      - targets: ["demo-app:8080"]
+        labels:
+          container: synagents-demo-app

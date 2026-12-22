@@ -3,6 +3,7 @@
 Keeping the rules separate makes them easy to test and easy to explain:
   classify()                   one number  -> "ok" / "warning" / "critical"
   plan_incidents()             readings + open incidents -> open / update / resolve
+  plan_container_incidents()   the same, for each measured container (Phase 4)
   plan_predicted_incidents()   risk scores + open predictions -> the same, for
                                problems that have not happened yet (Phase 3)
   choose_route()               what is wrong -> which agent runs next
@@ -10,7 +11,7 @@ Keeping the rules separate makes them easy to test and easy to explain:
 
 from typing import Any, Literal
 
-from ..limits import LIMITS, METRIC_FIELDS
+from ..limits import CONTAINER_LIMITS, LIMITS, METRIC_FIELDS
 from ..ml.risk import CRITICAL_AT, OPEN_AT, RESOLVE_BELOW, RUNS_TO_CONFIRM
 
 Level = Literal["ok", "warning", "critical"]
@@ -18,7 +19,8 @@ Level = Literal["ok", "warning", "critical"]
 # Re-exported so that `from . import rules; rules.LIMITS` keeps working.
 __all__ = [
     "LIMITS", "METRIC_FIELDS", "OPEN_AT", "RESOLVE_BELOW", "CRITICAL_AT",
-    "classify", "plan_incidents", "plan_predicted_incidents", "choose_route",
+    "CONTAINER_LIMITS", "classify", "plan_incidents", "plan_container_incidents",
+    "merge_plans", "plan_predicted_incidents", "choose_route",
 ]
 
 # What a manual run may ask for. "predict" is not in the list: since Phase 3
@@ -29,11 +31,15 @@ INTENT_ROUTES = ("deploy", "report")
 SEVERITY_RANK = {"warning": 1, "critical": 2}
 
 
+# Every metric that can open an incident: host-wide ones and per-container ones.
+ALL_LIMITS = {**LIMITS, **CONTAINER_LIMITS}
+
+
 def classify(metric: str, value: float | None) -> Level | None:
     """Return the level of a reading, or None when there is no reading."""
     if value is None:
         return None  # cannot judge a missing reading, so never call it "ok"
-    warning, critical = LIMITS[metric]
+    warning, critical = ALL_LIMITS[metric]
     if value >= critical:
         return "critical"
     if value >= warning:
@@ -41,46 +47,80 @@ def classify(metric: str, value: float | None) -> Level | None:
     return "ok"
 
 
+def _empty_plan() -> dict[str, list]:
+    return {"open": [], "update": [], "resolve": [], "active": []}
+
+
+def _plan_one(plan: dict[str, list], metric: str, value: float | None,
+              existing: dict | None, target: str | None = None) -> None:
+    """Add the decision for ONE metric (of the host, or of one container) to `plan`."""
+    level = classify(metric, value)
+    if level is None:
+        # No reading: leave any open incident alone. It is not proof of recovery.
+        if existing:
+            plan["active"].append(existing)
+    elif level == "ok":
+        if existing:
+            plan["resolve"].append({**existing, "value": value})
+    else:
+        limits = ALL_LIMITS[metric]
+        limit = limits[0 if level == "warning" else 1]
+        if existing is None:
+            new = {"severity": level, "metric": metric, "target": target,
+                   "value": value, "threshold": limit}
+            plan["open"].append(new)
+            plan["active"].append(new)
+        else:
+            # Keep the stored value current; raise severity if it got worse.
+            # (A critical incident that drops to warning keeps its severity
+            # until the metric fully recovers.)
+            severity = max(existing["severity"], level, key=SEVERITY_RANK.get)
+            if severity != existing["severity"] or value != existing["value"]:
+                limit = limits[0 if severity == "warning" else 1]
+                updated = {**existing, "severity": severity, "value": value, "threshold": limit}
+                plan["update"].append(updated)
+                plan["active"].append(updated)
+            else:
+                plan["active"].append(existing)
+
+
 def plan_incidents(metrics: dict[str, Any], open_incidents: list[dict]) -> dict[str, list]:
-    """Compare readings with the incidents that are already open.
+    """Compare the HOST readings with the host incidents that are already open.
 
     Returns {"open": [...], "update": [...], "resolve": [...], "active": [...]}
     where "active" is every incident that is open after these changes.
+    Container incidents (those with a target) are left to plan_container_incidents().
     """
-    by_metric = {i["metric"]: i for i in open_incidents}
-    plan: dict[str, list] = {"open": [], "update": [], "resolve": [], "active": []}
-
+    by_metric = {i["metric"]: i for i in open_incidents if not i.get("target")}
+    plan = _empty_plan()
     for metric, field in METRIC_FIELDS.items():
-        value = metrics.get(field)
-        level = classify(metric, value)
-        existing = by_metric.get(metric)
-
-        if level is None:
-            # No reading: leave any open incident alone. It is not proof of recovery.
-            if existing:
-                plan["active"].append(existing)
-        elif level == "ok":
-            if existing:
-                plan["resolve"].append({**existing, "value": value})
-        else:
-            limit = LIMITS[metric][0 if level == "warning" else 1]
-            if existing is None:
-                new = {"severity": level, "metric": metric, "value": value, "threshold": limit}
-                plan["open"].append(new)
-                plan["active"].append(new)
-            else:
-                # Keep the stored value current; raise severity if it got worse.
-                # (A critical incident that drops to warning keeps its severity
-                # until the metric fully recovers.)
-                severity = max(existing["severity"], level, key=SEVERITY_RANK.get)
-                if severity != existing["severity"] or value != existing["value"]:
-                    limit = LIMITS[metric][0 if severity == "warning" else 1]
-                    updated = {**existing, "severity": severity, "value": value, "threshold": limit}
-                    plan["update"].append(updated)
-                    plan["active"].append(updated)
-                else:
-                    plan["active"].append(existing)
+        _plan_one(plan, metric, metrics.get(field), by_metric.get(metric))
     return plan
+
+
+def plan_container_incidents(containers: list[dict], open_incidents: list[dict]) -> dict[str, list]:
+    """The same rules, per measured container (Phase 4).
+
+    `containers` is the Monitoring Agent's list: [{"name", "cpu_percent"}].
+    A container that is missing from the list (stopped, or restarting) gives no
+    reading, so its open incident stays open - exactly like a host metric.
+    """
+    by_target = {i["target"]: i for i in open_incidents
+                 if i.get("target") and i["metric"] == "container_cpu"}
+    plan = _empty_plan()
+    for container in containers:
+        name = container["name"]
+        _plan_one(plan, "container_cpu", container["cpu_percent"], by_target.pop(name, None), name)
+    plan["active"].extend(by_target.values())  # no reading this run
+    return plan
+
+
+def merge_plans(*plans: dict[str, list]) -> dict[str, list]:
+    merged = _empty_plan()
+    for plan in plans:
+        for key in merged:
+            merged[key].extend(plan[key])
+    return merged
 
 
 def plan_predicted_incidents(
@@ -161,6 +201,13 @@ def _confirmed(previous_risks: list[float], agrees) -> bool:
     return len(previous_risks) >= needed and all(agrees(r) for r in previous_risks[:needed])
 
 
+def incident_label(incident: dict) -> str:
+    """'cpu', or 'container_cpu (synagents-demo-app)' for a container incident.
+    (The Remediation Agent has the same helper, to avoid a circular import.)"""
+    target = incident.get("target")
+    return f"{incident['metric']} ({target})" if target else incident["metric"]
+
+
 def choose_route(
     monitoring_ok: bool,
     active_incidents: list[dict],
@@ -181,7 +228,7 @@ def choose_route(
         return "report", "Monitoring failed, so the state is unknown. Reporting the outage."
     critical = [i for i in active_incidents if i["severity"] == "critical"]
     if critical:
-        names = ", ".join(i["metric"] for i in critical)
+        names = ", ".join(incident_label(i) for i in critical)
         return "remediate", f"Critical incident open on: {names}."
     if predicted_incidents:
         worst = max(predicted_incidents, key=lambda p: p["risk"])
@@ -193,7 +240,7 @@ def choose_route(
     if intent in INTENT_ROUTES:
         return intent, f"Manual request for '{intent}'."
     if active_incidents:
-        names = ", ".join(i["metric"] for i in active_incidents)
+        names = ", ".join(incident_label(i) for i in active_incidents)
         return "report", (
             f"Warning level on: {names}, with no critical incident and no predicted failure."
         )

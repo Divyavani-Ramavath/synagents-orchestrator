@@ -15,7 +15,7 @@ from .models import (
     MetricsHistory,
     ServiceStatus,
 )
-from .prometheus_client import PrometheusClient
+from .prometheus_client import PrometheusClient, parse_value
 
 HistoryRange = Literal["15m", "1h", "6h", "24h"]
 
@@ -36,6 +36,25 @@ class MonitoringAgent:
 
     def __init__(self, prometheus: PrometheusClient):
         self._prometheus = prometheus
+
+    @property
+    def prometheus(self) -> PrometheusClient:
+        """Shared with the Remediation Agent, which re-reads metrics to verify a fix."""
+        return self._prometheus
+
+    async def containers(self) -> list[dict[str, Any]]:
+        """CPU use of each measured container, in percent of its own CPU limit.
+
+        Returns [] when no container exports metrics (for example, the demo-app
+        is not started). That is normal, not an error.
+        """
+        rows = await self._prometheus.query(queries.container_cpu())
+        out = []
+        for row in rows:
+            name = row["metric"].get("container")
+            if name:  # a series without the label cannot be acted on, so skip it
+                out.append({"name": name, "cpu_percent": parse_value(row["value"][1])})
+        return sorted(out, key=lambda c: c["name"])
 
     async def health(self) -> HealthReport:
         """Check each part of the chain. Never raises: problems are the answer."""
@@ -144,9 +163,18 @@ class MonitoringAgent:
         try:
             metrics = await self.current()
         except MonitoringError as err:
-            return {self.name: {"ok": False, "metrics": None, "error": err.to_dict()}}
+            return {self.name: {"ok": False, "metrics": None, "containers": [],
+                                "error": err.to_dict()}}
+        # Container metrics are extra (Phase 4). If they fail, the host metrics
+        # are still good, so the run goes on and the failure is reported.
+        try:
+            containers, containers_error = await self.containers(), None
+        except MonitoringError as err:
+            containers, containers_error = [], err.to_dict()
         return {
-            self.name: {"ok": True, "metrics": metrics.model_dump(mode="json"), "error": None}
+            self.name: {"ok": True, "metrics": metrics.model_dump(mode="json"),
+                        "containers": containers, "containers_error": containers_error,
+                        "error": None}
         }
 
     @staticmethod

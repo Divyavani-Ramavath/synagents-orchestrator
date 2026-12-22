@@ -11,7 +11,10 @@
         route         chooses the next agent, and why
           |  (conditional edge: the choice is stored in state["route"])
    +------+--------+----------+
- remediate        deploy    report     <- stubs: "Not implemented - Phase 4/5/6"
+ remediate        deploy    report     remediate is real (Phase 4): it PROPOSES fixes;
+   |                                    approval and execution run in a separate
+   |                                    workflow (app/remediation/workflow.py).
+   |                                    deploy/report: stubs, Phase 5/6
    +------+--------+----------+
           |
          log          saves everything to PostgreSQL
@@ -21,6 +24,10 @@
 Until Phase 3, "predict" was one of the branches after `route`. It is now a
 step of its own that always runs, because a forecast is only useful if it is
 made every time, not just when something is already wrong.
+
+Phase 4 replaced the remediate stub with the Remediation Agent. It does not
+wait for a human inside this graph: it records a proposal and returns, so this
+graph still finishes every run in moments while approvals are pending.
 """
 
 from typing import Any, Awaitable, Callable
@@ -29,6 +36,7 @@ from langgraph.graph import END, START, StateGraph
 
 from ..agents.monitoring import MonitoringAgent
 from ..agents.predictive_agent import PredictiveAgent
+from ..agents.remediation_agent import RemediationAgent
 from ..agents.stubs import STUBS
 from . import rules
 from .state import OrchestratorState
@@ -51,8 +59,9 @@ NODE_INFO: dict[str, dict[str, Any]] = {
                 "description": "Scores the risk of a future failure using an IsolationForest and a trend line."},
     "route": {"label": "Route", "implemented": True, "phase": 2,
               "description": "Chooses which agent handles this run and records why."},
-    "remediate": {"label": "Remediation", "implemented": False, "phase": 4,
-                  "description": "Not implemented - Phase 4"},
+    "remediate": {"label": "Remediation", "implemented": True, "phase": 4,
+                  "description": ("Proposes a playbook fix; a human approves it; it runs and "
+                                  "is verified against Prometheus.")},
     "deploy": {"label": "Deployment", "implemented": False, "phase": 5,
                "description": "Not implemented - Phase 5"},
     "report": {"label": "Reporting", "implemented": False, "phase": 6,
@@ -65,6 +74,7 @@ NODE_INFO: dict[str, dict[str, Any]] = {
 def build_graph(
     monitoring: MonitoringAgent,
     predictive: PredictiveAgent,
+    remediation: RemediationAgent,
     load_open_incidents: LoadOpenIncidents,
     load_open_predicted: LoadOpenIncidents,
     load_recent_risks: LoadRecentRisks,
@@ -94,16 +104,23 @@ def build_graph(
                        "message": "Skipped: no metrics to analyse."}
             return {"path": ["analyze"], "incident_plan": {}, "active_incidents": [],
                     "notes": [skipped]}
-        plan = rules.plan_incidents(result["metrics"], await load_open_incidents())
+        open_incidents = await load_open_incidents()
+        # Host metrics (Phase 2) and, since Phase 4, each measured container.
+        plan = rules.merge_plans(
+            rules.plan_incidents(result["metrics"], open_incidents),
+            rules.plan_container_incidents(result.get("containers") or [], open_incidents),
+        )
         notes = [
             {"level": "warning" if i["severity"] == "warning" else "error",
              "source": "analyze",
-             "message": f"Incident opened: {i['metric']} at {i['value']:.1f}% ({i['severity']}).",
+             "message": (f"Incident opened: {rules.incident_label(i)} at {i['value']:.1f}% "
+                         f"({i['severity']})."),
              "details": i}
             for i in plan["open"]
         ] + [
             {"level": "info", "source": "analyze",
-             "message": f"Incident resolved: {i['metric']} is back to {i['value']:.1f}%."}
+             "message": (f"Incident resolved: {rules.incident_label(i)} is back to "
+                         f"{i['value']:.1f}%.")}
             for i in plan["resolve"]
         ]
         return {"path": ["analyze"], "incident_plan": plan,
@@ -149,7 +166,7 @@ def build_graph(
         # What the chosen agent is being asked to deal with: real incidents
         # first, then the predicted ones, each marked with where it came from.
         pending = [
-            {"agent": choice, "kind": "incident", "metric": i["metric"],
+            {"agent": choice, "kind": "incident", "metric": i["metric"], "target": i.get("target"),
              "severity": i["severity"], "value": i["value"]}
             for i in state["active_incidents"]
         ] + [
@@ -177,7 +194,8 @@ def build_graph(
     graph.add_node("analyze", analyze)
     graph.add_node("predict", predict)
     graph.add_node("route", route)
-    for name in BRANCHES:
+    graph.add_node("remediate", remediation.run)
+    for name in ("deploy", "report"):
         graph.add_node(name, STUBS[name].run)
     graph.add_node("log", log)
 

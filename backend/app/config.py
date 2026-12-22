@@ -77,3 +77,38 @@ RETRAIN_ENABLED = _bool("RETRAIN_ENABLED", True)
 # "normal" from a few minutes of data and then reporting confident nonsense.
 MIN_TRAINING_MINUTES = _int("MIN_TRAINING_MINUTES", 60)
 MIN_TRAINING_ROWS = _int("MIN_TRAINING_ROWS", 50)
+
+# --- Remediation Agent (Phase 4) ---------------------------------------------
+# The backend talks to Docker ONLY through the restricted socket proxy started
+# by docker-compose.yml. It never opens the Docker socket itself.
+DOCKER_PROXY_PORT = _int("DOCKER_PROXY_PORT", 2375)
+DOCKER_PROXY_URL = os.getenv("DOCKER_PROXY_URL", f"http://127.0.0.1:{DOCKER_PROXY_PORT}")
+
+# The rule-based playbook. A relative path is read from the backend folder.
+PLAYBOOK_PATH = Path(os.getenv("PLAYBOOK_PATH", "playbooks.yml"))
+if not PLAYBOOK_PATH.is_absolute():
+    PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / PLAYBOOK_PATH
+
+# The ONE folder clean_temp_files may empty. A relative path is read from the
+# project root. The demo-app container sees the same folder as /scratch.
+DEMO_TEMP_DIR = Path(os.getenv("DEMO_TEMP_DIR", "demo/scratch"))
+if not DEMO_TEMP_DIR.is_absolute():
+    DEMO_TEMP_DIR = Path(__file__).resolve().parents[2] / DEMO_TEMP_DIR
+
+# Approve/Reject need this token in the X-Approver-Token header. While it is
+# empty, approvals are switched off (the API says so) and nothing disruptive runs.
+APPROVER_TOKEN = os.getenv("APPROVER_TOKEN", "").strip()
+
+# true = show what WOULD happen, change nothing. Every such row is labelled.
+REMEDIATION_DRY_RUN = _bool("REMEDIATION_DRY_RUN", False)
+
+# A proposal that nobody answers expires after this many minutes.
+APPROVAL_TIMEOUT_MINUTES = _int("APPROVAL_TIMEOUT_MINUTES", 15)
+# Wait this long after an action before re-reading the metric from Prometheus.
+VERIFY_WAIT_SECONDS = _int("VERIFY_WAIT_SECONDS", 30)
+# An action that has not finished after this many seconds is stopped and failed.
+ACTION_TIMEOUT_SECONDS = _int("ACTION_TIMEOUT_SECONDS", 60)
+# No new action on the same target for this long after the previous one ended.
+REMEDIATION_COOLDOWN_SECONDS = _int("REMEDIATION_COOLDOWN_SECONDS", 120)
+# After this many failed attempts on one incident, stop and escalate to a human.
+REMEDIATION_MAX_ATTEMPTS = _int("REMEDIATION_MAX_ATTEMPTS", 2)

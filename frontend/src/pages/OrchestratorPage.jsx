@@ -4,6 +4,7 @@ import {
   getIncidents,
   getOrchestratorGraph,
   getOrchestratorStatus,
+  getPendingRemediation,
   runOrchestrator,
 } from '../api.js'
 import ActivityLog from '../components/ActivityLog.jsx'
@@ -31,6 +32,7 @@ export default function OrchestratorPage() {
   const graph = usePolling(getOrchestratorGraph, 60_000)
   const incidents = usePolling(loadIncidents, REFRESH_MS)
   const actions = usePolling(loadActions, REFRESH_MS)
+  const pending = usePolling(getPendingRemediation, REFRESH_MS)
 
   async function runNow() {
     setRunning(true)
@@ -72,7 +74,8 @@ export default function OrchestratorPage() {
       <section aria-labelledby="graph-heading">
         <h2 id="graph-heading">Agent graph</h2>
         {graph.error && <ErrorNote error={graph.error} />}
-        {graph.data && <AgentGraph graph={graph.data} path={lastRun?.path} />}
+        {graph.data && <AgentGraph graph={graph.data} path={lastRun?.path}
+          waiting={pending.data?.pending.length ?? 0} />}
       </section>
 
       <section aria-labelledby="state-heading">
@@ -141,7 +144,10 @@ function LastRun({ run, source, loading }) {
         <dt>Pending actions</dt>
         <dd>
           {run.state.pending_actions.length}
-          {run.state.pending_actions.length > 0 && ' (recorded for a stub agent; nothing was executed)'}
+          {run.state.pending_actions.length > 0 &&
+            (run.route === 'remediate'
+              ? ' (handed to the Remediation Agent; see the Remediation page for proposals)'
+              : ' (recorded for a stub agent; nothing was executed)')}
         </dd>
       </dl>
     </div>
