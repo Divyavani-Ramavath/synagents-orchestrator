@@ -1,0 +1,511 @@
+"""Runs the graph: one run at a time, on a schedule or on demand, and saves it.
+
+Since Phase 3 this class also owns the model: it retrains on a schedule, lets
+the dashboard retrain on demand, and reports what the current model is.
+"""
+
+import asyncio
+import logging
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from ..agents.monitoring import MonitoringAgent
+from ..agents.predictive_agent import PredictiveAgent
+from ..db import (
+    AgentAction,
+    Database,
+    DatabaseError,
+    Event,
+    Incident,
+    MetricsSnapshot,
+    PredictedIncident,
+    Prediction,
+)
+from ..db import repository
+from ..ml import risk, trainer
+from ..ml.model_store import ModelStore
+from .graph import NODE_INFO, build_graph
+from .state import OrchestratorState
+
+log = logging.getLogger(__name__)
+
+RUN_EVENT = "run_finished"  # event message that marks the end of a saved run
+
+# How long after startup the first automatic training attempt is made. Short,
+# but not instant, so the backend finishes starting first.
+FIRST_RETRAIN_DELAY_SECONDS = 30
+
+
+class RunInProgress(Exception):
+    """A second run was requested while one is still going."""
+
+
+class TrainingInProgress(Exception):
+    """A second training was requested while one is still going."""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def network_total(metrics: dict[str, Any]) -> float | None:
+    """Received + sent. None unless BOTH are known: half a total would mislead."""
+    rx = metrics.get("network_receive_bytes_per_second")
+    tx = metrics.get("network_transmit_bytes_per_second")
+    return None if rx is None or tx is None else rx + tx
+
+
+class OrchestratorService:
+    def __init__(
+        self,
+        monitoring: MonitoringAgent,
+        db: Database,
+        interval_seconds: int,
+        store: ModelStore | None = None,
+        predictive: PredictiveAgent | None = None,
+        retrain_interval_hours: int = 6,
+        retrain_enabled: bool = True,
+        min_training_minutes: int = 60,
+        min_training_rows: int = 50,
+    ):
+        self._db = db
+        self.interval_seconds = interval_seconds
+        self.scheduler_enabled = False
+        self.retrain_interval_hours = retrain_interval_hours
+        self.retrain_enabled = retrain_enabled
+        self._min_training_minutes = min_training_minutes
+        self._min_training_rows = min_training_rows
+
+        self._store = store or ModelStore("models/predictive.joblib")
+        self._predictive = predictive or PredictiveAgent(
+            self._store, self._load_history, interval_seconds
+        )
+
+        self._lock = asyncio.Lock()
+        self._training_lock = asyncio.Lock()
+        self._task: asyncio.Task | None = None
+        self._retrain_task: asyncio.Task | None = None
+        self._last_run: dict[str, Any] | None = None
+        self._last_training: dict[str, Any] | None = None
+
+        self._graph = build_graph(
+            monitoring,
+            self._predictive,
+            self._load_open_incidents,
+            self._load_open_predicted,
+            self._load_recent_risks,
+            self._save_run,
+        )
+
+    # ---------------------------------------------------------------- running
+
+    async def run_once(self, trigger: str, intent: str | None = None) -> dict[str, Any]:
+        """Run the whole graph once and return a summary of what happened."""
+        if self._lock.locked():
+            raise RunInProgress("An orchestrator run is already in progress.")
+        async with self._lock:
+            initial: OrchestratorState = {
+                "run_id": str(uuid.uuid4()),
+                "trigger": trigger,
+                "intent": intent,
+                "started_at": _now().isoformat(),
+                "path": [],
+                "agent_calls": [],
+                "notes": [],
+            }
+            started = time.monotonic()
+            last: dict[str, Any] = dict(initial)
+            error = None
+            try:
+                # stream_mode="values" yields the full state after every node,
+                # so if a node fails we still know how far the run got.
+                async for last in self._graph.astream(initial, stream_mode="values"):
+                    pass
+            except DatabaseError as exc:
+                error = exc.to_dict()
+            except Exception as exc:  # a bug or an unexpected failure: show it, do not hide it
+                log.exception("Orchestrator run failed")
+                error = {"code": "run_failed", "message": f"{type(exc).__name__}: {exc}",
+                         "hint": "See the backend terminal for the full traceback."}
+
+            record = self._make_record(last, error, time.monotonic() - started)
+            self._last_run = record
+            return record
+
+    @staticmethod
+    def _make_record(state: dict[str, Any], error: dict | None, seconds: float) -> dict[str, Any]:
+        monitoring = state.get("monitoring") or {}
+        return {
+            "run_id": state["run_id"],
+            "trigger": state["trigger"],
+            "intent": state.get("intent"),
+            "status": "failed" if error else "completed",
+            "error": error,
+            "started_at": state["started_at"],
+            "finished_at": _now().isoformat(),
+            "duration_ms": round(seconds * 1000),
+            "path": state.get("path", []),
+            "route": state.get("route"),
+            "route_reason": state.get("route_reason"),
+            "monitoring_ok": monitoring.get("ok"),
+            "monitoring_error": monitoring.get("error"),
+            "saved": state.get("saved"),
+            # The shared state, as the dashboard shows it.
+            "state": {
+                "latest_metrics": monitoring.get("metrics"),
+                "active_incidents": state.get("active_incidents", []),
+                "predicted_incidents": state.get("predicted_incidents", []),
+                "prediction": state.get("prediction"),
+                "pending_actions": state.get("pending_actions", []),
+            },
+        }
+
+    # -------------------------------------------------------------- scheduler
+
+    def start(self, enabled: bool = True) -> None:
+        """Start the background tasks (called when the API starts)."""
+        self.scheduler_enabled = enabled
+        if enabled and self._task is None:
+            self._task = asyncio.create_task(self._loop(), name="orchestrator-scheduler")
+        if self.retrain_enabled and self._retrain_task is None:
+            self._retrain_task = asyncio.create_task(
+                self._retrain_loop(), name="model-retrainer"
+            )
+
+    async def stop(self) -> None:
+        for attribute in ("_task", "_retrain_task"):
+            task = getattr(self, attribute)
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                setattr(self, attribute, None)
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                record = await self.run_once("schedule")
+                if record["status"] == "failed":
+                    log.warning("Scheduled run failed: %s", record["error"]["message"])
+            except RunInProgress:
+                pass  # a manual run is going; skip this tick
+            await asyncio.sleep(self.interval_seconds)
+
+    async def _retrain_loop(self) -> None:
+        """Retrain every few hours, and once shortly after startup.
+
+        "Not enough data yet" is the normal answer on a fresh install, so it is
+        logged calmly and tried again next time rather than treated as a fault.
+        """
+        await asyncio.sleep(FIRST_RETRAIN_DELAY_SECONDS)
+        while True:
+            try:
+                result = await self.train("schedule")
+                log.info(
+                    "Retrained model %s on %d samples",
+                    result["version"], result["training"]["samples_total"],
+                )
+            except trainer.NotEnoughData as exc:
+                log.info("Skipping scheduled training: %s", exc.message)
+            except DatabaseError as exc:
+                log.warning("Skipping scheduled training: %s", exc.message)
+            except TrainingInProgress:
+                pass
+            except Exception:
+                log.exception("Scheduled training failed")
+            await asyncio.sleep(max(1, self.retrain_interval_hours) * 3600)
+
+    # ----------------------------------------------------------------- status
+
+    async def status(self) -> dict[str, Any]:
+        """Last run and current state. Falls back to the database after a restart."""
+        last, source = self._last_run, "memory"
+        if last is None:
+            last, source = await self._recover_last_run(), "database"
+        return {
+            "scheduler": {
+                "enabled": self.scheduler_enabled,
+                "interval_seconds": self.interval_seconds,
+                "run_in_progress": self._lock.locked(),
+                "retrain_enabled": self.retrain_enabled,
+                "retrain_interval_hours": self.retrain_interval_hours,
+                "training_in_progress": self._training_lock.locked(),
+            },
+            "last_run": last,
+            "last_run_source": source if last else None,
+            "state": last["state"] if last else None,
+            "graph_nodes": list(NODE_INFO),
+        }
+
+    async def _recover_last_run(self) -> dict[str, Any] | None:
+        try:
+            event = await self._db.run(lambda s: repository.latest_event(s, "log", RUN_EVENT))
+        except DatabaseError:
+            return None  # the status endpoint should still answer
+        if event is None:
+            return None
+        d = event["details"]
+        return {
+            **d, "status": "completed", "error": None, "finished_at": event["created_at"],
+            "duration_ms": None, "saved": None,
+            "state": {"latest_metrics": d.get("latest_metrics"),
+                      "active_incidents": d.get("active_incidents", []),
+                      "predicted_incidents": d.get("predicted_incidents", []),
+                      "prediction": d.get("prediction"),
+                      "pending_actions": d.get("pending_actions", [])},
+        }
+
+    def describe_graph(self) -> dict[str, Any]:
+        """Nodes and edges read from the compiled LangGraph itself."""
+        drawable = self._graph.get_graph()
+        nodes = [
+            {"id": n, "label": NODE_INFO.get(n, {}).get("label", n.strip("_").upper()),
+             **{k: v for k, v in NODE_INFO.get(n, {}).items() if k != "label"}}
+            for n in drawable.nodes
+        ]
+        edges = [{"source": e.source, "target": e.target, "conditional": bool(e.conditional)}
+                 for e in drawable.edges]
+        return {"nodes": nodes, "edges": edges}
+
+    # ------------------------------------------------------- model (Phase 3)
+
+    def model_info(self) -> dict[str, Any]:
+        """What GET /api/model/info returns, trained or not."""
+        model = self._store.load()
+        if model is None:
+            return {
+                "trained": False,
+                "message": "No model has been trained yet.",
+                "hint": (
+                    "Press 'Retrain model', or wait for the automatic attempt. Training needs "
+                    f"at least {self._min_training_minutes} minutes of stored metrics."
+                ),
+                "requirements": {
+                    "minimum_minutes": self._min_training_minutes,
+                    "minimum_rows": self._min_training_rows,
+                },
+                "model_path": str(self._store.path),
+                "last_attempt": self._last_training,
+            }
+        return {
+            **model.info(),
+            "model_path": str(self._store.path),
+            "last_attempt": self._last_training,
+        }
+
+    async def train(self, trigger: str = "manual") -> dict[str, Any]:
+        """Train on everything stored, measure it, and save it.
+
+        Raises NotEnoughData (with the real numbers) or DatabaseError. Those
+        are reported to the user as they are, never swallowed.
+        """
+        if self._training_lock.locked():
+            raise TrainingInProgress("A training run is already in progress.")
+        async with self._training_lock:
+            snapshots = await self._db.run(repository.all_snapshots)
+            incidents = await self._db.run(repository.all_incidents_for_training)
+            started = time.monotonic()
+            try:
+                # sklearn is CPU work: keep it off the event loop so the API
+                # stays responsive while a model trains.
+                model = await asyncio.to_thread(
+                    trainer.train,
+                    snapshots,
+                    incidents,
+                    self._store,
+                    self.interval_seconds,
+                    self._min_training_minutes,
+                    self._min_training_rows,
+                )
+            except trainer.NotEnoughData as exc:
+                self._last_training = {
+                    "at": _now().isoformat(), "trigger": trigger, "status": "refused",
+                    "reason": exc.message, "facts": exc.facts,
+                }
+                raise
+            self._last_training = {
+                "at": _now().isoformat(), "trigger": trigger, "status": "trained",
+                "version": model.version,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            }
+            return {**model.info(), "model_path": str(self._store.path)}
+
+    async def current_predictions(self) -> dict[str, Any]:
+        """The newest prediction: from the last run, or the database after a restart."""
+        if self._last_run and self._last_run["state"].get("prediction"):
+            run = self._last_run
+            return {
+                "source": "last_run",
+                "run_id": run["run_id"],
+                "created_at": run["finished_at"],
+                "prediction": run["state"]["prediction"],
+            }
+        rows = await self._db.run(repository.latest_predictions)
+        if not rows:
+            return {
+                "source": None,
+                "run_id": None,
+                "created_at": None,
+                "prediction": None,
+                "message": (
+                    "No prediction has been made yet. The predictive agent runs on every "
+                    "orchestrator cycle; press 'Run orchestrator now' or wait for the next one."
+                ),
+            }
+        return {
+            "source": "database",
+            "run_id": rows[0]["run_id"],
+            "created_at": rows[0]["created_at"],
+            # Only the saved columns survive a restart, so this is a smaller
+            # object than a fresh prediction. The dashboard says which it has.
+            "prediction": {
+                "model_version": rows[0]["model_version"],
+                "metrics": [
+                    {"metric": r["metric"], "risk": r["risk"], "driver": r["driver"],
+                     "reason": r["reason"],
+                     "predicted_time_to_failure_seconds": r["predicted_time_to_failure"]}
+                    for r in rows
+                ],
+                "overall": {
+                    "risk": max((r["risk"] for r in rows), default=0.0),
+                    "worst_metric": max(rows, key=lambda r: r["risk"])["metric"] if rows else None,
+                    "reason": max(rows, key=lambda r: r["risk"])["reason"] if rows else "",
+                },
+            },
+        }
+
+    # ------------------------------------------------------------ persistence
+
+    async def _load_open_incidents(self) -> list[dict]:
+        return await self._db.run(repository.open_incidents)
+
+    async def _load_open_predicted(self) -> list[dict]:
+        return await self._db.run(repository.open_predicted_incidents)
+
+    async def _load_recent_risks(self) -> dict[str, list[float]]:
+        """The previous runs' risk per metric, for confirming a change."""
+        return await self._db.run(
+            lambda s: repository.recent_risks(s, risk.RUNS_TO_CONFIRM - 1)
+        )
+
+    async def _load_history(self, minutes: int) -> list[dict]:
+        return await self._db.run(
+            lambda s: repository.list_snapshots_since_minutes(s, minutes)
+        )
+
+    async def _save_run(self, state: OrchestratorState) -> dict[str, int]:
+        """The 'log' node's work: write everything from this run, in ONE transaction.
+
+        Either all rows are saved or none are, so the tables never disagree.
+        """
+        return await self._db.run(lambda session: _write_run(session, state))
+
+
+def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
+    now = _now()
+    monitoring = state["monitoring"]
+    plan = state.get("incident_plan") or {}
+    predicted_plan = state.get("predicted_plan") or {}
+    prediction = state.get("prediction")
+    run_id = state["run_id"]
+    saved = {"snapshots": 0, "incidents_opened": 0, "incidents_updated": 0,
+             "incidents_resolved": 0, "predictions": 0, "predicted_opened": 0,
+             "predicted_updated": 0, "predicted_resolved": 0,
+             "agent_actions": 0, "events": 0}
+
+    # 1. The metrics snapshot (only if monitoring really returned numbers).
+    if monitoring["ok"]:
+        m = monitoring["metrics"]
+        session.add(MetricsSnapshot(
+            timestamp=datetime.fromisoformat(m["collected_at"]),
+            cpu=m["cpu_percent"], memory=m["memory_percent"], disk=m["disk_percent"],
+            network=network_total(m), load=m["load_1m"],
+        ))
+        saved["snapshots"] = 1
+
+    # 2. Incidents.
+    for new in plan.get("open", []):
+        session.add(Incident(severity=new["severity"], metric=new["metric"], value=new["value"],
+                             threshold=new["threshold"], status="open", opened_at=now))
+        saved["incidents_opened"] += 1
+    for change in plan.get("update", []):
+        row = session.get(Incident, change["id"])
+        if row is not None and row.status == "open":
+            row.value, row.severity, row.threshold = (
+                change["value"], change["severity"], change["threshold"])
+            saved["incidents_updated"] += 1
+    for change in plan.get("resolve", []):
+        row = session.get(Incident, change["id"])
+        if row is not None and row.status == "open":
+            row.value, row.status, row.resolved_at = change["value"], "resolved", now
+            saved["incidents_resolved"] += 1
+
+    # 3. Every risk score from this run (Phase 3), one row per metric.
+    if prediction is not None:
+        for result in prediction["metrics"]:
+            session.add(Prediction(
+                created_at=now, run_id=run_id, metric=result["metric"], risk=result["risk"],
+                predicted_time_to_failure=result["predicted_time_to_failure_seconds"],
+                model_version=prediction["model_version"], driver=result["driver"],
+                reason=result["reason"],
+            ))
+            saved["predictions"] += 1
+
+    # 4. Predicted incidents: forecasts, kept apart from real incidents.
+    for new in predicted_plan.get("open", []):
+        session.add(PredictedIncident(
+            metric=new["metric"], severity=new["severity"], risk=new["risk"],
+            reason=new["reason"],
+            predicted_time_to_failure=new["predicted_time_to_failure_seconds"],
+            model_version=new["model_version"], status="open", opened_at=now,
+        ))
+        saved["predicted_opened"] += 1
+    for change in predicted_plan.get("update", []):
+        row = session.get(PredictedIncident, change["id"])
+        if row is not None and row.status == "open":
+            row.risk, row.severity, row.reason = (
+                change["risk"], change["severity"], change["reason"])
+            row.predicted_time_to_failure = change["predicted_time_to_failure_seconds"]
+            row.model_version = change["model_version"]
+            saved["predicted_updated"] += 1
+    for change in predicted_plan.get("resolve", []):
+        row = session.get(PredictedIncident, change["id"])
+        if row is not None and row.status == "open":
+            # Severity and reason are updated too, or a closed row would keep
+            # the wording from when it was at its worst next to its new, low
+            # risk - which reads as a contradiction.
+            row.risk, row.severity, row.reason = (
+                change["risk"], change["severity"], change["reason"])
+            row.status, row.resolved_at = "resolved", now
+            saved["predicted_resolved"] += 1
+
+    # 5. Which agents were called.
+    for call in state.get("agent_calls", []):
+        session.add(AgentAction(created_at=now, **call))
+        saved["agent_actions"] += 1
+
+    # 6. The event log: one row per note, then one closing row for the run.
+    for note in state.get("notes", []):
+        session.add(Event(created_at=now, run_id=run_id, level=note["level"],
+                          source=note["source"], message=note["message"],
+                          details=note.get("details", {})))
+        saved["events"] += 1
+    session.add(Event(
+        created_at=now, run_id=run_id, level="info", source="log", message=RUN_EVENT,
+        details={
+            "run_id": run_id, "trigger": state["trigger"], "intent": state.get("intent"),
+            "started_at": state["started_at"], "path": state["path"],
+            "route": state.get("route"), "route_reason": state.get("route_reason"),
+            "monitoring_ok": monitoring["ok"], "monitoring_error": monitoring["error"],
+            "latest_metrics": monitoring["metrics"],
+            "active_incidents": state.get("active_incidents", []),
+            "predicted_incidents": state.get("predicted_incidents", []),
+            "prediction": prediction,
+            "pending_actions": state.get("pending_actions", []),
+        },
+    ))
+    saved["events"] += 1
+    return saved

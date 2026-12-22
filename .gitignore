@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Python
 .venv/
 __pycache__/
@@ -10,7 +9,12 @@ dist/
 
 # Local settings / secrets
 .env
-=======
+
+# Trained model files. These are built by training on the machine that runs the
+# project, are specific to that machine's own history, and are large; the
+# backend simply reports "no model trained yet" when the file is absent.
+backend/models/
+*.joblib
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -234,4 +238,3 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
->>>>>>> 3c1c7b8de74f85f3492d6c31d43a6abb88d4ce35

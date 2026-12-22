@@ -1,11 +1,13 @@
 import { useState } from 'react'
 import MonitorPage from './pages/MonitorPage.jsx'
 import OrchestratorPage from './pages/OrchestratorPage.jsx'
+import PredictionsPage from './pages/PredictionsPage.jsx'
 
-// No router library is needed for two pages: a tab simply picks which one to show.
+// No router library is needed for a few pages: a tab simply picks which to show.
 const PAGES = [
   ['monitor', 'System monitor', MonitorPage],
   ['orchestrator', 'Orchestrator', OrchestratorPage],
+  ['predictions', 'Predictions', PredictionsPage],
 ]
 
 export default function App() {

@@ -1,0 +1,156 @@
+"""SIMULATED DATA for tests only.
+
+These stand-ins replace Prometheus and PostgreSQL so the tests run without
+Docker. Nothing here is used by the application itself.
+  - FakePrometheus: answers queries with numbers the test chooses.
+  - sqlite_db(): a throw-away in-memory database (the app uses PostgreSQL).
+  - snapshots()/seed(): made-up metric history for the Phase 3 model tests.
+"""
+
+import asyncio
+import random
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+import httpx
+
+from app.agents.monitoring import MonitoringAgent, PrometheusClient
+from app.db import Database, Incident, MetricsSnapshot
+
+
+def _success(result):
+    return httpx.Response(200, json={"status": "success", "data": {"result": result}})
+
+
+class FakePrometheus:
+    """A pretend Prometheus. Change `.cpu` etc. between runs to simulate load."""
+
+    def __init__(self, cpu=10.0, memory=20.0, disk=30.0):
+        self.cpu, self.memory, self.disk = cpu, memory, disk
+        self.down = False  # True = connection refused
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("connection refused")
+        query = request.url.params["query"]
+        if query.startswith("node_uname_info"):
+            labels = {"nodename": "test-host", "sysname": "Linux", "release": "6.0"}
+            return _success([{"metric": labels, "value": [0, "1"]}])
+        if query.startswith("max(up"):
+            value = 1
+        elif "node_cpu" in query:
+            value = self.cpu
+        elif "node_filesystem" in query:
+            value = self.disk
+        elif "node_memory" in query:
+            value = self.memory
+        else:
+            value = 5
+        return _success([{"metric": {}, "value": [0, str(value)]}])
+
+    def agent(self) -> MonitoringAgent:
+        http = httpx.AsyncClient(base_url="http://prometheus.test", transport=httpx.MockTransport(self))
+        return MonitoringAgent(PrometheusClient(http))
+
+
+def sqlite_db() -> Database:
+    return Database("sqlite://")
+
+
+def unreachable_postgres() -> Database:
+    """A REAL connection attempt to a port where nothing listens."""
+    return Database("postgresql+psycopg://nobody:nopass@127.0.0.1:1/none")
+
+
+# --- SIMULATED metric history, for the Phase 3 model tests -------------------
+
+START = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def snapshots(
+    count: int,
+    step_seconds: int = 15,
+    start: datetime = START,
+    cpu: Callable[[int], float | None] | float = 10.0,
+    memory: Callable[[int], float | None] | float = 20.0,
+    disk: Callable[[int], float | None] | float = 30.0,
+    network: Callable[[int], float | None] | float = 1000.0,
+    load: Callable[[int], float | None] | float = 0.5,
+) -> list[dict[str, Any]]:
+    """MADE-UP snapshots, oldest first, as the repository returns them.
+
+    Each metric is either a fixed number or a function of the row index, so a
+    test can write `cpu=lambda i: 50 + i` for a steady climb.
+    """
+    def value(spec, i):
+        return spec(i) if callable(spec) else spec
+
+    return [
+        {
+            "timestamp": (start + timedelta(seconds=step_seconds * i)).isoformat(),
+            "cpu": value(cpu, i),
+            "memory": value(memory, i),
+            "disk": value(disk, i),
+            "network": value(network, i),
+            "load": value(load, i),
+        }
+        for i in range(count)
+    ]
+
+
+def seed(db: Database, rows: list[dict[str, Any]], incidents: list[dict] | None = None) -> None:
+    """Write MADE-UP snapshots and incidents into a test database."""
+
+    def write(session):
+        for row in rows:
+            session.add(MetricsSnapshot(
+                timestamp=datetime.fromisoformat(row["timestamp"]),
+                cpu=row["cpu"], memory=row["memory"], disk=row["disk"],
+                network=row["network"], load=row["load"],
+            ))
+        for incident in incidents or []:
+            session.add(Incident(**incident))
+
+    asyncio.run(db.run(write))
+
+
+def recent(count: int, step_seconds: int = 15, **kwargs) -> list[dict[str, Any]]:
+    """Life-like readings that END a moment ago, not in 2026-01-01.
+
+    The predictive agent only reads the last HISTORY_MINUTES of stored data, so
+    history dated in the past is invisible to it - exactly as it would be on a
+    real machine that was switched off for a week.
+    """
+    rows = lifelike(count, step_seconds=step_seconds, **kwargs)
+    # Shift the whole series so the newest reading is one step before now.
+    newest = datetime.fromisoformat(rows[-1]["timestamp"])
+    shift = (datetime.now(timezone.utc) - timedelta(seconds=step_seconds)) - newest
+    return [
+        {**row, "timestamp": (datetime.fromisoformat(row["timestamp"]) + shift).isoformat()}
+        for row in rows
+    ]
+
+
+def lifelike(count: int, spike_from: int | None = None, seed: int = 1, step_seconds: int = 15):
+    """MADE-UP readings that wobble like real ones, optionally with a spike.
+
+    Real metrics are never perfectly flat, and the wobble matters: an
+    IsolationForest isolates points by splitting on variation, so a completely
+    flat series gives it nothing to learn (see the no-variation test below).
+    """
+    random.seed(seed)
+    cpu = [random.uniform(8, 12) for _ in range(count)]
+    memory = [random.uniform(19, 21) for _ in range(count)]
+    disk = [30 + i * 0.001 for i in range(count)]
+    network = [random.uniform(800, 1200) for _ in range(count)]
+    load = [random.uniform(0.4, 0.6) for _ in range(count)]
+    if spike_from is not None:
+        for i in range(spike_from, count):
+            cpu[i] = random.uniform(93, 99)
+            load[i] = random.uniform(7, 9)
+    return snapshots(
+        count,
+        step_seconds=step_seconds,
+        cpu=lambda i: cpu[i], memory=lambda i: memory[i], disk=lambda i: disk[i],
+        network=lambda i: network[i], load=lambda i: load[i],
+    )
