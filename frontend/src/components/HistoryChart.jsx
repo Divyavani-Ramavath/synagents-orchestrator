@@ -25,7 +25,7 @@ function timeTicks(points) {
 function HistoryTable({ title, points, series, format }) {
   return (
     <div className="table-scroll" tabIndex={0} role="region" aria-label={`${title} table`}>
-      <table>
+      <table className="chart-table">
         <thead>
           <tr>
             <th scope="col">Time</th>

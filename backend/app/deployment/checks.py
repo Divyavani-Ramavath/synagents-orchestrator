@@ -33,6 +33,9 @@ class Facts:
     docker_error: dict | None = None  # {"message", "hint"} when Docker cannot be reached
     image_error: str | None = None  # why the image could not be found
     image_id: str | None = None
+    # True when the target's container was made from an image whose CONTENT
+    # differs from the image the tag points at now (see DeploymentService.gather).
+    image_stale: bool = False
     # container name -> {"exists", "running", "image_id", "labels", "status"}
     containers: dict[str, dict] = field(default_factory=dict)
     legacy_running: bool = False
@@ -141,14 +144,15 @@ def _docker_checks(facts: Facts, target: Version) -> list[dict[str, Any]]:
     info = facts.containers.get(target.container) or {}
     labels = info.get("labels") or {}
     if not info.get("exists"):
-        problem = (f"Its container {target.container} does not exist. Create it (stopped) with: "
-                   "docker compose --profile demo up --no-start")
+        problem = (f"Its container {target.container} does not exist. Create it with: "
+                   "docker compose up -d (the backend then stops the versions that are not live)")
     elif labels.get(DEPLOYABLE_LABEL) != "true" or labels.get(VERSION_LABEL) != target.version:
         problem = (f"{target.container} is not labelled {DEPLOYABLE_LABEL}=true and "
                    f"{VERSION_LABEL}={target.version}, so it is not trusted.")
-    elif facts.image_id and info.get("image_id") != facts.image_id:
+    elif facts.image_stale:
         problem = (f"{target.container} was made from an OLDER build of {target.image}. "
-                   "Recreate it: docker compose --profile demo up --no-start --force-recreate")
+                   f"Recreate it: docker compose up -d --build --force-recreate "
+                   f"demo-{target.version}")
     else:
         problem = None
     checks.append(_check("container is ready", problem is None,
@@ -159,7 +163,8 @@ def _docker_checks(facts: Facts, target: Version) -> list[dict[str, Any]]:
         "at most one version running", len(running) <= 1,
         f"Running now: {', '.join(running) or 'none'}." if len(running) <= 1 else
         f"{len(running)} versions are running ({', '.join(running)}), so it is unclear which is "
-        "live. Stop the extra ones by hand (docker stop <name>), then try again."))
+        "live. The backend stops the ones no deployment made live within about 10 seconds "
+        "(or stop them by hand: docker stop <name>); then try again."))
 
     live = live_version(facts.containers)
     checks.append(_check("not already live", live != target.version,

@@ -27,7 +27,7 @@ export default function ActionHistory({ actions }) {
     return <p className="empty-text">No remediation has been proposed yet.</p>
   }
   return (
-    <div className="table-scroll">
+    <div className="table-scroll table-data">
       <table>
         <thead>
           <tr>

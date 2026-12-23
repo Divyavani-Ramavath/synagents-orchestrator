@@ -1,6 +1,49 @@
 # SynAgents Orchestrator
 
-A multi-agent system for IT operations.
+A multi-agent system for IT operations, built as a college mini project.
+Five agents, joined by a LangGraph orchestrator, watch a machine, predict
+trouble, propose fixes, deploy new versions and write reports. **A human
+approves every action that changes something.**
+
+| Agent | What it does |
+|---|---|
+| Monitoring | Reads real CPU, memory, disk and network from Prometheus every 15 s |
+| Predictive Failure | Scores the risk (0-100) of a failure that has *not happened yet*, with the reasons |
+| Remediation | Proposes a fix from a playbook, waits for approval, runs it, checks the metric recovered |
+| Deployment | Deploys a new version of a demo app after approval, health-checks it, rolls back by itself if it fails |
+| Reporting | Writes incident, daily and custom reports from the database, as PDF and CSV |
+
+![The dashboard](docs/screenshots/01-monitor.png)
+
+## Quick start (Windows, Docker Desktop)
+
+Start Docker Desktop, then in PowerShell, in the project folder:
+
+```powershell
+copy .env.example .env
+docker compose up -d --build
+```
+
+The first build takes a few minutes. Open the dashboard at
+<http://localhost:5173>.
+
+To **approve** fixes and deployments, put a token in `.env` once:
+
+```powershell
+$b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b)
+# paste the output after APPROVER_TOKEN= in .env, then:
+docker compose up -d backend
+```
+
+Before a demo, check every service:
+`powershell -ExecutionPolicy Bypass -File scripts\demo-check.ps1`.
+See [Setup](#setup) for the ports,
+[Troubleshooting](#troubleshooting-windows--docker-desktop) when something
+fails, [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) for a 10-minute
+demonstration, and [TEST_REPORT.md](TEST_REPORT.md) for what was tested and
+the results.
+
+## How it was built
 
 - **Phase 1** collects real system metrics.
 - **Phase 2** adds the **orchestrator**: a LangGraph program that reads those
@@ -22,13 +65,18 @@ A multi-agent system for IT operations.
   [Deployment](#deployment-agent-phase-5), the
   [Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback) or the
   [review questions](#phase-5-review-questions).
-- **Phase 6** (this version) adds the **Reporting Agent**: it turns the data
+- **Phase 6** adds the **Reporting Agent**: it turns the data
   in PostgreSQL into incident reports, daily summaries and custom-range
   reports, with plain-English recommendations, downloadable as **PDF (with
   charts) and CSV**. Every number comes from a database query. With it, **no
   agent stubs are left**. Jump to [Reporting](#reporting-agent-phase-6), the
   [Phase 6 demo](#phase-6-demo-incident---report---pdf) or the
   [review questions](#phase-6-review-questions).
+- **Phase 7** (this version) adds no new agent. It packages the backend and
+  dashboard as containers so **the whole stack starts with one command**,
+  fixes the bugs found by end-to-end and failure tests on the running stack,
+  and adds the demo scripts and the documentation. See
+  [What changed in Phase 7](#what-changed-in-phase-7).
 
 Phase 3 reports its own accuracy honestly, including when that accuracy is
 poor, and refuses to train at all when there is too little data. See
@@ -75,68 +123,75 @@ three places, all labelled:
   the machine genuinely busy so a prediction has something to predict. The
   *work* is artificial; every measurement taken of it is real.
 
+The Phase 7 end-to-end tests ([scripts/e2e_check.py](scripts/e2e_check.py))
+press the same SIMULATED FAULT button and deploy `v3-broken`; the rows they
+leave are labelled the same way, and
+[scripts/demo-reset.ps1](scripts/demo-reset.ps1) removes them.
+
 ## Architecture
 
-```text
-   Linux kernel (/proc, /sys)
-          |
-          v
-  +----------------+  scraped every 5s  +--------------------+
-  | Node Exporter  | <----------------- | Prometheus  :9090  |--------+
-  | :9100          |                    | storage + alerts   |        |
-  +----------------+                    +--------------------+        |
-                                           ^                          | PromQL
-                                           | PromQL                   v
-                            +------------------------------+   +--------------+
-                            | FastAPI backend       :8000  |   | Grafana :3000|
-                            |                              |   +--------------+
-                            |  Monitoring Agent  (real)    |
-                            |        ^                     |
-                            |        | "monitor" node      |        +--------------------+
-                            |  LangGraph Orchestrator -----+------->| PostgreSQL   :5432 |
-                            |   |  every 15 s, or on demand|  SQL   |  metrics_snapshots |
-                            |   +-> Predictive    (REAL) <-+--------+  incidents         |
-                            |   |     reads history, scores|  reads |  predictions       |
-                            |   |     risk, saves forecasts|        |  predicted_incidents
-                            |   +-> Remediation   (REAL) --+------->|  agent_actions     |
-                            |   |   proposes; approval     |        |  events            |
-                            |   |   workflows paused here -+------->|  remediation_actions
-                            |   +-> Deployment    (REAL) --+------->|  deployments       |
-                            |   |   pre-checks; deployment |        |  checkpoints (LangGraph)
-                            |   |   workflows paused here  |        |  reports (Phase 6) |
-                            |   +-> Reporting     (REAL) --+------->+--------------------+
-                            |       reads all tables, writes reports -> PDF / CSV
-                            +----+----------+---------+----+
-                                 | HTTP     |         | GET /health (Phase 5)
-                                 v          |         v
-                       +--------------------+   +-------------------------------+
-                       | socket-proxy :2375 |-->| demo-v1 :8088  demo-v2 :8089  |
-                       | allows ONLY: read  |   | demo-v3-broken :8090          |
-                       | containers+images, |   | one container per version,    |
-                       | logs, start,       |   | SIMULATED FAULT button,       |---> scraped by
-                       | restart, stop      |   | /metrics = its own CPU        |     Prometheus
-                       +--------------------+   +-------------------------------+
-                         | /var/run/docker.sock (only this container sees it)
-                         v
-                       Docker Engine
-                                            | joblib
-                                            v
-                               backend/models/predictive.joblib
-                               (StandardScaler + IsolationForest,
-                                retrained every 6 hours)
-                                     ^
-                                     | JSON (/api/...)
-                            +------------------+
-                            | React      :5173 |
-                            +------------------+
+```mermaid
+flowchart LR
+    user(["Operator<br/>browser"])
+    subgraph compose["docker compose up -d --build (one Compose project)"]
+        direction LR
+        fe["frontend<br/>React dashboard<br/>(nginx) :5173"]
+        subgraph be["backend: FastAPI :8000"]
+            direction TB
+            orch{{"LangGraph orchestrator<br/>every 15 s"}}
+            mon["Monitoring Agent"]
+            pred["Predictive Failure Agent<br/>scikit-learn model"]
+            rem["Remediation Agent<br/>approval workflow"]
+            dep["Deployment Agent<br/>approval, verify, rollback"]
+            rep["Reporting Agent<br/>PDF / CSV"]
+            orch --> mon --> pred
+            orch --> rem
+            orch --> dep
+            orch --> rep
+        end
+        pg[("PostgreSQL :5432<br/>metrics, incidents, actions,<br/>deployments, reports,<br/>LangGraph checkpoints")]
+        prom["Prometheus :9090"]
+        ne["Node Exporter<br/>(host network)"]
+        graf["Grafana :3000"]
+        proxy["socket-proxy<br/>allowlist: read, start,<br/>stop, restart. Not published"]
+        demo["demo-v1 / demo-v2 /<br/>demo-v3-broken<br/>(SIMULATED FAULT)"]
+    end
+    docker[("Docker Engine")]
 
-  In Docker:      Node Exporter, Prometheus, Grafana, PostgreSQL, socket-proxy,
-                  and (profile "demo") demo-v1, demo-v2, demo-v3-broken
-  Outside Docker: FastAPI (with the orchestrator inside it), React
-  Arrows between services point from the one that asks to the one that answers.
-  The orchestrator is not a separate service: it is a background task inside
-  the FastAPI process.
+    user -->|HTTP| fe
+    fe -->|/api/ proxy| be
+    be -->|PromQL| prom
+    be -->|SQL| pg
+    be -->|Docker API, allowlisted| proxy
+    be -->|GET /health| demo
+    proxy -->|docker.sock| docker
+    docker -.->|start / stop / restart| demo
+    prom -->|scrape| ne
+    prom -->|scrape /metrics| demo
+    graf -->|PromQL| prom
 ```
+
+Arrows point from the part that asks to the part that answers. Every box
+inside the Compose project is a container; the ports are the defaults in
+`.env` and are bound to `127.0.0.1` only.
+
+- **The orchestrator is not a separate service**: it is a background task
+  inside the FastAPI process. Each run goes monitor → analyze → predict →
+  route → one of remediate / deploy / report → log (see the next section).
+- **The backend never sees the Docker socket.** It talks to `socket-proxy`
+  over a private network, and the proxy refuses everything except reading
+  containers and images and starting, stopping and restarting a container
+  (`POST=0`, so for example *create a container* answers 403). The backend
+  also checks its own allowlist and the container's labels before every
+  action.
+- **Paused approvals live in PostgreSQL** (LangGraph's checkpointer), so a
+  proposal or deployment request survives a backend restart.
+- **Prometheus reads its targets from a template**
+  ([monitoring/prometheus/prometheus.yml.template](monitoring/prometheus/prometheus.yml.template)),
+  filled in at start-up with the Compose project name and the Node Exporter
+  port, so a second copy of the project can run next to the first.
+- The trained model is a file, `backend/models/predictive.joblib`, mounted
+  into the backend container so it survives a rebuild.
 
 ## How the LangGraph flow works
 
@@ -309,8 +364,9 @@ writes a line to `events`, so the full history of an action can be read back.
    name, Compose service or image contains `postgres`, `prometheus`, `backend`,
    `socket-proxy`, `orchestrator`, `grafana` or `node-exporter`.
 4. **No Docker socket in the backend.** The backend talks to a
-   [socket proxy](https://github.com/linuxserver/docker-socket-proxy) on
-   `127.0.0.1:2375`. The proxy is the only container that sees the socket, and
+   [socket proxy](https://github.com/linuxserver/docker-socket-proxy) at
+   `socket-proxy:2375`, on a private Docker network (since Phase 7 the port
+   is not published on the computer at all). The proxy is the only container that sees the socket, and
    it forwards only: read container details, read logs, restart, stop (and,
    since Phase 5, start, and read image details).
    Create, exec, delete, pull and the rest are refused with HTTP 403 by the
@@ -472,7 +528,7 @@ says in plain English why it was refused
 |---|---|
 | version is allowed | The version is not `v1`, `v2` or `v3-broken` |
 | Docker is reachable | The socket proxy does not answer |
-| image exists | The image was never built (`docker compose --profile demo build`) |
+| image exists | The image was never built (`docker compose up -d --build`) |
 | container is ready | The container is missing, not labelled `synagents.deployable=true` + its version, or made from an older build |
 | at most one version running | Two versions run at once, so "live" is unclear |
 | not already live | That version is already the live one |
@@ -490,7 +546,8 @@ still labelled just before it is started.
 
 1. **Least privilege.** The socket proxy still has `POST=0`, so the backend
    **cannot create containers** or pull images. Each version's container is
-   created once, stopped, by you (`docker compose --profile demo up --no-start`).
+   created by `docker compose up -d` (since Phase 7, which also starts them;
+   the backend then stops the ones no deployment made live).
    Deploying is only *start* the new one and *stop* the old one. Phase 5 added
    two permissions to the proxy: `ALLOW_START` and `IMAGES` (read-only, because
    `POST=0`).
@@ -708,117 +765,139 @@ docker compose exec postgres psql -U synagents -d synagents -c "DELETE FROM pred
 
 ## Setup
 
-You need:
+You need **Docker Desktop** (Windows 10/11, with the WSL 2 option), started
+and showing "Engine running". Nothing else: Python and Node.js run inside the
+containers. (They are only needed to run the unit tests, see [Tests](#tests).)
 
-- Docker with Compose. On Windows, install
-  [Docker Desktop](https://www.docker.com/products/docker-desktop/) with the
-  WSL 2 option, and **start it** (wait until the whale icon says it is running).
-- Python 3.11 or newer
-- Node.js 22.12 or newer
+The commands are for Windows PowerShell, run in the project folder.
 
-The commands are for Windows PowerShell. Use three terminals, each starting in
-the project folder.
-
-**0. Settings (optional)**
+**1. Settings**
 
 ```powershell
-Copy-Item .env.example .env
+copy .env.example .env
 ```
 
-Every setting has a default, so this step is only needed to change a port,
-a password or the poll interval, **and to set `APPROVER_TOKEN`**, without which
-remediation proposals can be seen but not approved. See [Configuration](#configuration).
+Every port, password and interval is in this one file. The defaults work;
+change a port only if it is taken (see [Ports](#ports)). Set `APPROVER_TOKEN`
+as shown in the [Quick start](#quick-start-windows-docker-desktop): without
+it, proposals and deployment requests can be seen but not approved.
 
-**1. Docker services (Prometheus, Grafana, Node Exporter, PostgreSQL, socket proxy) and the demo-app versions**
+**2. Start everything**
 
 ```powershell
-docker compose up -d --build --remove-orphans
-docker compose --profile demo build
-docker compose --profile demo up --no-start
+docker compose up -d --build
 docker compose ps
 ```
 
-The first line starts the five services (`postgres` should say `healthy`);
-`--remove-orphans` removes Phase 4's `synagents-demo-app` container if you have
-one. The next two build the three demo-app versions and create their
-containers **stopped**: the Deployment Agent starts them (see
-[Deployment](#deployment-agent-phase-5)). **No demo-app runs until you deploy
-v1** from the Deployments tab (step 2 of the
-[Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback)), so the
-Prometheus target `containers` shows the stopped versions as DOWN until then.
+This builds the backend, the dashboard and the three demo-app versions, and
+starts all of them. After 1-2 minutes every service should be `running`, and
+`postgres`, `prometheus`, `backend` and `frontend` `healthy`.
 
-**2. Backend**
+`up` starts **all three** demo-app versions, but only one may be live. Within
+about 10 seconds the backend stops the ones no deployment made live (on a new
+install it keeps **v1**) and writes why in the event log.
 
-```powershell
-cd backend
-python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements-dev.txt
-.venv\Scripts\python -m app
-```
-
-`python -m app` starts the API on `BACKEND_PORT` from `.env`. The orchestrator
-starts with it and runs every `POLL_INTERVAL_SECONDS`.
-
-**3. Frontend**
+**3. Check**
 
 ```powershell
-cd frontend
-npm.cmd install
-npm.cmd run dev
+powershell -ExecutionPolicy Bypass -File scripts\demo-check.ps1
 ```
 
-(`npm.cmd` avoids PowerShell's "running scripts is disabled" error.)
+It checks Docker, every container, every address, the orchestrator, the demo
+app, anything that would block a deployment, and the safety rules. It ends
+with `READY FOR THE DEMO` (exit code 0) or the list of what failed, each with
+the command that fixes it.
 
 **4. Open**
 
-| Page | Address |
+| Page | Address (default ports) |
 |---|---|
-| Dashboard (tabs: System monitor, Orchestrator, Predictions, Remediation, Deployments) | <http://localhost:5173> |
-| demo-app v1 (SIMULATED FAULT button), once deployed | <http://localhost:8088> |
-| demo-app v2 / v3-broken, while running | <http://localhost:8089> / <http://localhost:8090> |
+| Dashboard | <http://localhost:5173> |
+| demo-app v1 (SIMULATED FAULT button) | <http://localhost:8088> |
+| demo-app v2 / v3-broken, while deployed | <http://localhost:8089> / <http://localhost:8090> |
 | API documentation | <http://localhost:8000/docs> |
-| Prometheus | <http://localhost:9090> |
+| Prometheus (targets) | <http://localhost:9090/targets> |
 | Grafana | <http://localhost:3000>, login `admin` / `admin`, folder **SynAgents** |
 
 **5. Train the predictive model** (after about an hour of running)
 
 The model needs history, so there is nothing to train on at first: the
 Predictions page says so, and the thresholds and trend line work meanwhile.
-Once the orchestrator has been running for an hour, press **Retrain model** on
-the Predictions page. See [Training the model](#training-the-model).
+After an hour, press **Retrain model** on the Predictions page. See
+[Training the model](#training-the-model).
 
-**Stop:** Ctrl+C in the backend and frontend terminals, then
-`docker compose down`. This keeps all stored data.
+**Changed a setting in `.env`?** `docker compose up -d` applies it (it
+re-creates only the containers whose settings changed).
 
-### Reset the database
+**Stop:** `docker compose down`. This keeps all stored data (the volumes).
+**Start again:** `docker compose up -d`.
 
-To delete all stored snapshots, incidents and logs, stop everything and remove
-the volumes with `docker compose down --volumes`. This also deletes Prometheus
-and Grafana data. The tables are re-created on the next start. Do this if you
-change `POSTGRES_USER`, `POSTGRES_PASSWORD` or `POSTGRES_DB` after the first start,
-because Postgres only reads them when it creates a new volume.
+### Ports
+
+All ports are set in `.env` and bound to `127.0.0.1`, so other computers
+cannot reach them.
+
+| Setting | Default | Service |
+|---|---|---|
+| `FRONTEND_PORT` | 5173 | Dashboard (nginx in the `frontend` container; it also forwards `/api/` to the backend) |
+| `BACKEND_PORT` | 8000 | FastAPI backend and orchestrator |
+| `PROMETHEUS_PORT` | 9090 | Prometheus |
+| `GRAFANA_PORT` | 3000 | Grafana |
+| `POSTGRES_PORT` | 5432 | PostgreSQL |
+| `NODE_EXPORTER_PORT` | 9100 | Node Exporter (host network, so it is a port of the Docker VM) |
+| `DEMO_APP_PORT` | 8088 | demo-app v1 |
+| `DEMO_V2_PORT` / `DEMO_V3_PORT` | 8089 / 8090 | demo-app v2 and v3-broken |
+| *(none)* | 2375 | socket-proxy: **not published**; only the backend reaches it, on a private network |
+
+### Running a second copy
+
+To run another copy next to the first (for example a clean test), clone it
+into another folder, `copy .env.example .env` there, and change in that
+`.env`: `COMPOSE_PROJECT_NAME` (e.g. `synagentstest`), **every** port above,
+and `MONITORING_SUBNET` / `MONITORING_GATEWAY` (e.g. `172.29.0.0/24` /
+`172.29.0.1`). The project name becomes the prefix of every container, image
+and volume, so the two copies share nothing. Set it in `.env`, not with
+`docker compose -p`, because the backend reads it from `.env` too. It must
+not contain the words postgres, prometheus, grafana, backend, orchestrator,
+socket-proxy or node-exporter, which the remediation safety rules protect.
+
+### Reset
+
+**Clear the demo data only** (before a demo, or after a rehearsal):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\demo-reset.ps1 -Preview   # shows what would go, deletes nothing
+powershell -ExecutionPolicy Bypass -File scripts\demo-reset.ps1            # asks you to type RESET first
+```
+
+It deletes only the rows the demo creates: incidents on the demo-app
+containers (and deployment incidents), their remediation actions,
+deployments, the events and reports about them, and their paused LangGraph
+workflows. It also stops v2 and v3-broken, starts v1, and empties
+`demo/scratch`. It **keeps** the measured metrics, host incidents, risk
+scores, the trained model, and the Prometheus and Grafana data. It stops the
+backend during the delete and always starts it again.
+
+**Delete everything** (rarely needed): `docker compose down --volumes`
+deletes **all** stored data, including Prometheus and Grafana. The tables are
+re-created on the next start. Only do this if you changed `POSTGRES_USER`,
+`POSTGRES_PASSWORD` or `POSTGRES_DB` after the first start, because Postgres
+reads them only when it creates a new volume.
 
 The trained model lives outside the database, in `backend/models/`. Deleting
-that file simply means there is no model until the next training run; nothing
-else breaks.
+that file means there is no model until the next training run; nothing else
+breaks.
 
 ## Phase 4 demo: incident -> approval -> restart -> recovery
 
 For Windows 10/11 with Docker Desktop, in PowerShell from the project folder.
 Allow about 5 minutes.
 
-**1. Set an approver token** (once). In `.env` (copy `.env.example` first):
+**1. Set an approver token** (once), as in the
+[Quick start](#quick-start-windows-docker-desktop).
 
-```powershell
-.\backend\.venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(24))"
-# paste the output after APPROVER_TOKEN= in .env
-```
-
-**2. Start everything**, as in [Setup](#setup) step 1, then the backend and
-the dashboard (restart the backend if it was running, so it reads the token).
-Since Phase 5 the demo-app is deployed, not just started: on the
-**Deployments** tab deploy **v1** and approve it (step 2 of the
-[Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback)). Open
+**2. Start everything**, as in [Setup](#setup). v1 is the live version after
+the start (or deploy it from the **Deployments** tab). Open
 <http://localhost:9090/targets>: `node`, `prometheus` and the
 `synagents-demo-v1` entry of `containers` should be **UP**.
 
@@ -848,17 +927,19 @@ with "normal"), and about 30 s later the row becomes **succeeded** with
   button again straight after the restart. Verification sees the CPU still
   high: `failed`, incident open. After the cooldown a second attempt is
   proposed; if that fails too it is **ESCALATED** and the agent stops.
-- **Survives a restart**: with a proposal pending, stop the backend (Ctrl+C)
-  and start it again. The proposal is still there, and Approve resumes the
+- **Survives a restart**: with a proposal pending, run
+  `docker compose restart backend`. The proposal is still there, and Approve resumes the
   same paused workflow from PostgreSQL.
-- **Dry run**: set `REMEDIATION_DRY_RUN=true`, restart the backend. Proposals
+- **Dry run**: set `REMEDIATION_DRY_RUN=true`, run `docker compose up -d backend`. Proposals
   and rows say DRY RUN, Approve shows what would happen, nothing restarts,
   and the row ends as `dry_run`.
 - **Docker unavailable**: `docker compose stop socket-proxy`. The agent says
   "Docker is unavailable ... nothing is proposed"; an approved action fails
   with "Cannot reach Docker".
-- **Check the proxy for yourself**: `curl.exe -X POST http://127.0.0.1:2375/containers/create`
-  answers **403**: the proxy refuses anything that is not on its list.
+- **Check the proxy for yourself**: section 8 of
+  [scripts/demo-check.ps1](scripts/demo-check.ps1) asks the proxy, from
+  inside the backend container, to create a container: it answers **403**,
+  because the proxy refuses anything that is not on its list.
 
 The fault also stops by itself after 10 minutes.
 
@@ -868,22 +949,16 @@ For Windows 10/11 with Docker Desktop, in PowerShell from the project folder.
 Allow about 10 minutes. Needs `APPROVER_TOKEN` in `.env` (step 1 of the
 [Phase 4 demo](#phase-4-demo-incident---approval---restart---recovery)).
 
-**1. Build the three versions and create their containers, stopped** (once,
-and again after you change [demo/app/](demo/app/app.py)):
+**1. Start everything** as in [Setup](#setup) (since Phase 7 this also
+builds the three versions and creates their containers), and open the
+**Deployments** tab. Enter your name and the token once; the tab remembers
+them until it is closed. Upgrading from Phase 6? Run
+`docker compose up -d --build --remove-orphans` once, which also removes
+Phase 4's `synagents-demo-app` container.
 
-```powershell
-docker compose up -d --build --remove-orphans     # the stack; also removes Phase 4's synagents-demo-app
-docker compose --profile demo build               # images synagents-demo-app:v1, :v2, :v3-broken
-docker compose --profile demo up --no-start       # containers synagents-demo-v1/-v2/-v3-broken, STOPPED
-docker compose --profile demo ps -a               # three demo containers, "Created"
-docker images synagents-demo-app                  # three tags
-```
-
-Start (or restart) the backend and the dashboard as in [Setup](#setup), and
-open the **Deployments** tab. Enter your name and the token once; the tab
-remembers them until it is closed.
-
-**2. First deployment: v1.** Nothing is live yet. Pick **v1**, press
+**2. The live version: v1.** On a new install v1 is live after the start.
+(To show a first deployment, deploy v1 after a
+[demo reset](#reset) has stopped it, or go straight to step 3.) Pick **v1**, press
 **Request deployment**. The pre-checks pass, the timeline shows *Requested*
 and a countdown. Press **Approve**. Within about 30 s the timeline goes
 *Deploying -> Verifying* (five health checks appear as PASS) -> **Succeeded**.
@@ -915,7 +990,7 @@ then approve it. It is verified like any deployment.
 - **Double click**: approve the same request twice (e.g. from two browser
   tabs): the second answers `not_pending`, it deploys once.
 - **Backend restart during verification**: approve v2, and while the timeline
-  says *Verifying*, stop the backend (Ctrl+C) and start it again. Within 10 s
+  says *Verifying*, run `docker compose restart backend`. Within 10 s
   it rolls back, with the reason "The backend stopped while this deployment
   was in progress ...".
 - **Failed rollback** is hard to cause by hand on purpose (the previous
@@ -934,21 +1009,14 @@ then approve it. It is verified like any deployment.
 For Windows 10/11 with Docker Desktop, in PowerShell from the project folder.
 Allow about 10 minutes.
 
-**1. Install the two new packages** (once): `reportlab` draws the PDF and
-`tzdata` gives Windows the time-zone database.
-
-```powershell
-cd backend
-.venv\Scripts\pip install -r requirements.txt
-cd ..
-```
+**1. (Nothing to install:** `reportlab` and `tzdata` are in the backend
+image.)
 
 **2. Choose the time zone** (optional) in `.env`, e.g. `REPORT_TIMEZONE=Asia/Kolkata`.
 Leave the other `REPORT_*` settings as they are.
 
-**3. Start everything** as usual: `docker compose up -d`, then the backend
-(`cd backend; .venv\Scripts\python -m app`) and the dashboard
-(`cd frontend; npm run dev`). Open http://localhost:5173 and the **Reports** tab.
+**3. Start everything** as usual: `docker compose up -d`. Open
+http://localhost:5173 and the **Reports** tab.
 On the first start the agent already makes an incident report for each
 incident resolved in the last 24 hours, and yesterday's daily summary.
 
@@ -1361,8 +1429,9 @@ read it. Real environment variables win over the file.
 
 | Setting | Default | Used by |
 |---|---|---|
-| `FRONTEND_PORT` | 5173 | `npm run dev` |
-| `BACKEND_PORT` | 8000 | `python -m app`, and the dashboard's proxy |
+| `COMPOSE_PROJECT_NAME` | synagents | Prefix of every container, image and volume (Phase 7). Change it only for a [second copy](#running-a-second-copy) |
+| `FRONTEND_PORT` | 5173 | The dashboard (nginx in the `frontend` container) |
+| `BACKEND_PORT` | 8000 | The API on this computer |
 | `PROMETHEUS_PORT` | 9090 | Docker, and the backend's Prometheus address |
 | `GRAFANA_PORT` | 3000 | Docker |
 | `POSTGRES_PORT` | 5432 | Docker, and the backend's database address |
@@ -1377,7 +1446,8 @@ read it. Real environment variables win over the file.
 | `MIN_TRAINING_ROWS` | 50 | Fewest usable readings that may be trained on |
 | `APPROVER_TOKEN` | *(empty = approvals off)* | Required in the `X-Approver-Token` header to approve or reject (Phase 4) |
 | `REMEDIATION_DRY_RUN` | false | `true` = check everything, change nothing; rows labelled DRY RUN |
-| `DOCKER_PROXY_PORT` | 2375 | The socket proxy on this computer (Docker, and the backend) |
+| `NODE_EXPORTER_PORT` | 9100 | Node Exporter, in the Docker VM's network (Phase 7) |
+| `MONITORING_SUBNET` / `MONITORING_GATEWAY` | 172.28.0.0/24 / 172.28.0.1 | The network Prometheus uses to reach Node Exporter (Phase 7) |
 | `DEMO_APP_PORT` | 8088 | demo-app v1's page |
 | `DEMO_V2_PORT` / `DEMO_V3_PORT` | 8089 / 8090 | demo-app v2 and v3-broken (Phase 5) |
 | `DEPLOY_MAX_RISK` | 60 | A deployment is blocked when the predicted risk is at or above this (0-100) |
@@ -1499,9 +1569,32 @@ real connection to a closed port to prove the "database down" messages.
 | `test_reporting_api.py` | The report endpoints and their error codes, 503 on every one with the database down, PDF and CSV downloads (numbers, time-zone offsets, sections, charts, empty periods) |
 | `test_remediation_flow.py` | End to end with a fake Docker: proposal pauses the workflow, monitoring not blocked, approve -> verified success -> incident resolved, double approval runs once, reject, expiry, resuming after a restart (pending and approved), an action interrupted mid-run is not repeated, failed verification and escalation, Docker unavailable (proposing and executing), Prometheus down while verifying, timeout, dry run, read-only auto-run, and every API error code |
 
+| `test_deployment_reconcile.py` | Phase 7: after `docker compose up` starts every version, the backend keeps the right one (fresh install, last success, after a rollback), and does nothing during a deployment, after a failed rollback, or with Docker down |
+| `test_demo_app.py` | Phase 7: the demo app stops at once on `docker stop`, and stopping the SIMULATED FAULT really stops its workers |
+
 With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
-`requirements-dev.txt`). Phase 6 result: **343 passed**, 92% of the backend
-code covered.
+`requirements-dev.txt`). Phase 7 result: **363 passed** (see
+[TEST_REPORT.md](TEST_REPORT.md)).
+
+The unit tests need Python 3.11+ on the computer, once:
+`cd backend; python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt`.
+
+**Dashboard tests** (Node.js 22): `cd frontend; npm.cmd install; npm.cmd test`
+(the forecast chart's numbers).
+
+**End-to-end tests on the running stack** ([scripts/e2e_check.py](scripts/e2e_check.py)).
+They run inside the backend container and use the real services:
+
+```powershell
+Get-Content scripts\e2e_check.py | docker compose exec -T backend python - health predict deploy reject incident report
+```
+
+Each step prints PASS or FAIL lines, and the exit code is the number of
+failures. `incident` and `reject` press the demo app's **SIMULATED FAULT**
+button; `deploy` deploys v2, then v3-broken (SIMULATED FAULT, rolled back),
+then v1 again; `report` compares every number of a generated report with its
+own SQL. They create real rows: clear them afterwards with
+[scripts/demo-reset.ps1](scripts/demo-reset.ps1).
 
 The accuracy figures in the tests are **never asserted to be good**. The tests
 check that a figure is measured honestly or reported as not measured; what the
@@ -1511,11 +1604,14 @@ number turns out to be is a property of the data, not of the code.
 
 ```text
 .env.example                      The one settings file (copy to .env)
-docker-compose.yml                Prometheus, Node Exporter, Grafana, PostgreSQL, socket-proxy,
-                                  and demo-v1 / demo-v2 / demo-v3-broken (profile "demo")
+docker-compose.yml                The whole stack: frontend, backend, Prometheus, Node Exporter,
+                                  Grafana, PostgreSQL, socket-proxy, demo-v1 / -v2 / -v3-broken
+TEST_REPORT.md                    Phase 7 test results
+docs/                             DEMO_SCRIPT.md, VIVA_QUESTIONS.md, PPT_CONTENT.md, screenshots/
 backend/
+  Dockerfile                      The backend image (Phase 7)
   app/
-    __main__.py                   `python -m app`: starts the API on BACKEND_PORT
+    __main__.py                   `python -m app`: starts the API (in the container)
     main.py                       FastAPI routes and error replies
     config.py                     Settings from .env
     limits.py                     The warning and critical limits, in one place
@@ -1564,23 +1660,34 @@ backend/
   models/                         The trained model (not in git; made by training)
   playbooks.yml                   The remediation rules (Phase 4)
   tests/
+frontend/
+  Dockerfile, nginx.conf          The dashboard image: built with Node, served by nginx (Phase 7)
+  tests/                          Node tests of the forecast chart's numbers (Phase 7)
 frontend/src/
-  App.jsx                         Tabs
+  App.jsx                         Tabs (the open tab is kept in the address, e.g. #reports)
   pages/                          MonitorPage, OrchestratorPage, PredictionsPage, RemediationPage,
                                   DeploymentsPage, ReportsPage
   components/                     AgentGraph, PendingApprovals, ActionHistory, RiskGauge,
                                   DeploymentTimeline, DeploymentHistory, ApproverForm,
                                   ReportForm, ReportList, ReportPreview, ...
-monitoring/                       Prometheus and Grafana configuration
+monitoring/                       Prometheus (prometheus.yml.template, alerts.yml) and Grafana configuration
 demo/
   app/                            The demo-app (SIMULATED FAULT button, /metrics, /health);
                                   built as v1, v2 and v3-broken (SIMULATED FAULT)
   scratch/                        The one folder clean_temp_files may empty
 scripts/
   demo-load.ps1                   SIMULATED LOAD, for a live demonstration
+  demo-check.ps1                  Checks every service before a demo (Phase 7)
+  demo-reset.ps1                  Clears only the demo data, after confirmation (Phase 7)
+  e2e_check.py                    End-to-end tests against the running stack (Phase 7)
 ```
 
 ## Troubleshooting (Windows / Docker Desktop)
+
+**Start here:** `powershell -ExecutionPolicy Bypass -File scripts\demo-check.ps1`
+names the part that fails and the command that fixes it. Then
+`docker compose ps` and `docker compose logs <service>` (for example
+`docker compose logs backend`).
 
 | Problem | What to do |
 |---|---|
@@ -1589,36 +1696,33 @@ scripts/
 | Docker Desktop says "WSL 2 installation is incomplete" or will not start | Open PowerShell as administrator and run `wsl --update`, then `wsl --set-default-version 2`, and restart Docker Desktop. If virtualization is off, enable "Intel VT-x" or "SVM" in the BIOS |
 | `Ports are not available: ... bind: Only one usage of each socket address` (port conflict) | Another program uses that port. Find it with `netstat -ano \| findstr :5432` (use your port), then look up the PID in Task Manager > Details. Easier: pick a free port in `.env` (for example `POSTGRES_PORT=5433`) and run `docker compose up -d` again. A local PostgreSQL service on Windows is the usual cause of 5432 conflicts |
 | Windows reserves some port ranges, so a port fails although nothing uses it | Run `netsh interface ipv4 show excludedportrange protocol=tcp`. Choose a port outside the listed ranges |
-| `npm run dev` says the port is in use | Change `FRONTEND_PORT` in `.env`. The dashboard refuses to silently pick another port |
-| Backend: `[Errno 10048]` address already in use | Change `BACKEND_PORT` in `.env` and restart the backend (and `npm run dev`, which reads it too) |
-| The dashboard shows "database_unreachable" | Run `docker compose ps`. If `postgres` is missing, run `docker compose up -d`. If it is running, the port or password in `.env` differs from the one used when the volume was first created (see **Reset the database**) |
-| `password authentication failed for user` | The volume was created with different credentials. Use the old values in `.env`, or reset the database |
-| Everything works, but the dashboard says "Cannot reach the backend API" | The backend is not running, or `BACKEND_PORT` differs between terminals. Restart both after editing `.env` |
+| The first `docker compose up -d --build` fails while downloading | Docker Hub, PyPI or npm is slow or blocked (college networks). Retry the same command; it continues where it stopped. Or use a mobile hotspot |
+| The dashboard says "Cannot reach the backend API" | The backend is starting, restarting or has stopped: `docker compose ps backend`, then `docker compose logs backend`. It is normal for a few seconds after `docker compose restart backend` |
+| The dashboard does not open at all | `docker compose ps frontend`. If it is not running: `docker compose up -d frontend` and `docker compose logs frontend` |
+| `backend` keeps restarting | `docker compose logs backend` shows why. Usually the database settings in `.env` differ from the ones the volume was created with (see [Reset](#reset)) |
+| The dashboard shows "database_unreachable" | `docker compose ps postgres`. If it is stopped: `docker compose up -d postgres`; the backend reconnects by itself |
+| `password authentication failed for user` | The volume was created with different credentials. Use the old values in `.env`, or delete everything (see [Reset](#reset)) |
+| "Cannot connect to Prometheus" | `docker compose up -d prometheus`. The orchestrator keeps running and reports the outage; no incident is opened or closed on missing data |
 | Docker Desktop is slow, or the machine is out of memory | Docker Desktop's WSL 2 VM can take half of your RAM. Limit it in `%UserProfile%\.wslconfig` (`[wsl2]` then `memory=3GB`), run `wsl --shutdown`, restart Docker Desktop |
-| Docker cannot read files in `monitoring/` | OneDrive may have moved them online-only. Right-click the project folder > "Always keep on this device", or move the project out of OneDrive (this also stops it syncing `node_modules`) |
+| Docker cannot read files in `monitoring/` | OneDrive may have moved them online-only. Right-click the project folder > "Always keep on this device", or move the project out of OneDrive |
 | Dashes for the first 30 seconds | Normal: a rate needs at least two readings |
-| Target `node` is DOWN | Run `docker compose logs node-exporter`. On Linux, a firewall may block containers from reaching port 9100 on the host |
-| Docker reports that the address pool overlaps | Another network uses 172.28.0.0/24. Change the subnet, gateway and `extra_hosts` address in `docker-compose.yml` |
-| pip or npm fail on the college network | Set the proxy (`$env:HTTPS_PROXY = "http://..."`) or use a mobile hotspot. Image downloads from Docker Hub can also be slow: wait, or retry `docker compose pull` |
-| `.venv\Scripts\python` fails with "running scripts is disabled" | Call the `python.exe` directly as shown above (do not use `Activate.ps1`) |
+| Target `node` is DOWN | `docker compose logs node-exporter`. If `NODE_EXPORTER_PORT` is taken in the Docker VM, choose another in `.env` and run `docker compose up -d` |
+| Docker reports that the address pool overlaps | Another network uses 172.28.0.0/24. Set `MONITORING_SUBNET` and `MONITORING_GATEWAY` in `.env` to a free range (e.g. `172.29.0.0/24` and `172.29.0.1`), then `docker compose up -d` |
 | The Predictions page says no model is trained | Expected until an hour of history exists. Press **Retrain model**; if it refuses, the message gives the real counts |
 | Training is refused although the stack ran all day | The orchestrator only stores a snapshot while it is running, and a sleeping laptop stores nothing. Check `GET /api/model/info` - `last_attempt` shows the usable rows and the span |
-| `pip install` of scikit-learn takes a long time or fails | It is a large wheel. Retry on a faster network; on an unusual Python version there may be no wheel and it would have to compile, so use Python 3.11-3.13 |
-| Remediation tab: "Approvals are switched off" | Set `APPROVER_TOKEN` in `.env` and restart the backend |
+| Remediation tab: "Approvals are switched off" | Set `APPROVER_TOKEN` in `.env` and run `docker compose up -d backend` |
 | Approve answers `invalid_approver_token` | The token typed in the dashboard differs from `.env`. It is remembered per browser tab; close the tab to type it again |
-| "Docker is unavailable ... socket proxy at http://127.0.0.1:2375" | `docker compose up -d socket-proxy`, then `docker compose logs socket-proxy`. If port 2375 is taken (Docker Desktop's "Expose daemon on tcp://localhost:2375" setting), set `DOCKER_PROXY_PORT=2376` in `.env` and restart Docker services and the backend |
-| Target `containers` is DOWN in Prometheus | Normal for versions that are not deployed (they are stopped). For the live one: `docker compose logs demo-v1` (or `demo-v2`) |
-| The fault does not open an incident | Check <http://localhost:8088/metrics> shows `synagents_container_cpu_usage_seconds_total`. If it is missing, the container cannot read its cgroup (unusual on Docker Desktop); `docker compose logs demo-v1` says why |
-| Deployment blocked: "There is no local image called ..." | `docker compose --profile demo build` |
-| Deployment blocked: "container ... does not exist" | `docker compose --profile demo up --no-start` |
-| Deployment blocked: "made from an OLDER build" | You rebuilt the image: `docker compose --profile demo up --no-start --force-recreate` (then deploy again; the recreated containers are stopped) |
-| Deployment blocked: "synagents-demo-app is still running" | Phase 4's container: `docker compose up -d --remove-orphans` |
+| "Docker is unavailable ... socket proxy" | `docker compose up -d socket-proxy`, then `docker compose logs socket-proxy` |
+| Target `containers` is DOWN in Prometheus for v2 / v3-broken | Normal: only the live version runs. For the live one: `docker compose logs demo-v1` |
+| The fault does not open an incident | Check <http://localhost:8088/metrics> shows `synagents_container_cpu_usage_seconds_total`. If it is missing, `docker compose logs demo-v1` says why |
+| Deployment blocked: "Risk NN/100 is at or above the limit 60" or "Predicted failure on: memory" right after starting the stack | Real readings: memory and CPU climb while the stack starts, and the trend looks steep. Wait 5-10 minutes until the risk falls and the predicted failure closes (it needs 3 calm runs), then try again. This is why the demo script starts the stack early |
+| Deployment blocked: "There is no local image called ..." | `docker compose up -d --build` |
+| Deployment blocked: "container ... does not exist" | `docker compose up -d` (the backend then stops the versions that are not live) |
+| Deployment blocked: "made from an OLDER build" | You changed `demo/app/` and rebuilt only the image: `docker compose up -d --build --force-recreate demo-v1` (use the version named) |
+| Deployment blocked: "2 versions are running" | Somebody started one by hand. The backend stops the one no deployment made live within about 10 s; or `docker stop <name>` |
 | Deployment blocked: "There is no current risk score" | Wait for the next orchestrator run (15 s), or check Prometheus is up |
-| Deployment blocked: "2 versions are running" | Someone started one by hand: `docker stop synagents-demo-v3-broken` (the one that should not run) |
-| Deployment fails: "Ports are not available" for 8089/8090 | Pick free ports in `.env` (`DEMO_V2_PORT`, `DEMO_V3_PORT`), run `docker compose --profile demo up --no-start --force-recreate`, restart the backend |
-| Docker answers 403 on start | The socket proxy is from before Phase 5: `docker compose up -d socket-proxy` (it needs `ALLOW_START=1`) |
 | A proposal is "Blocked by a safety rule" | The target lacks `synagents.remediable=true` or is a protected part of the system. This is by design |
-| The demo script says it cannot pull `stress-ng` | It falls back to busybox CPU loops by itself. For memory load too, pre-pull it once with `docker pull colinianking/stress-ng:latest` |
+| The demo-load script says it cannot pull `stress-ng` | It falls back to busybox CPU loops by itself. For memory load too, pre-pull it once with `docker pull colinianking/stress-ng:latest` |
 
 **Fallback if Prometheus cannot reach Node Exporter:** in `docker-compose.yml`,
 replace `network_mode: host` with `networks: [monitoring]` under
@@ -1681,6 +1785,74 @@ network card then shows only the traffic of the Node Exporter container.
 - **Custom ranges are limited to 31 days**, to keep a report quick to build.
 - **The daily schedule is checked every minute**: a daily report arrives up to
   a minute after `REPORT_DAILY_AT`, or when the backend next starts if it was off.
+
+## What changed in Phase 7
+
+Phase 7 added no agent and no major feature. It made the project start with
+one command, tested it end to end on the running stack, fixed what the tests
+found, and documented it. The full results are in [TEST_REPORT.md](TEST_REPORT.md).
+
+**Packaging**
+
+- The backend and the dashboard now run in containers
+  ([backend/Dockerfile](backend/Dockerfile), [frontend/Dockerfile](frontend/Dockerfile)),
+  so `docker compose up -d --build` starts everything. Before, the backend and
+  the dashboard ran in two extra terminals, and the demo-app needed three more
+  commands.
+- The dashboard is served by nginx, which also forwards `/api/` to the
+  backend and answers a clear JSON error ("Cannot reach the backend API")
+  while the backend restarts.
+- The socket proxy's port is no longer published on the computer: only the
+  backend can reach it.
+- `COMPOSE_PROJECT_NAME` and every port are in `.env`, so a second copy can
+  run next to the first (see [Running a second copy](#running-a-second-copy)).
+- [scripts/demo-check.ps1](scripts/demo-check.ps1) checks every service before
+  a demo; [scripts/demo-reset.ps1](scripts/demo-reset.ps1) clears only the demo
+  data, after a preview and a typed confirmation;
+  [scripts/e2e_check.py](scripts/e2e_check.py) runs the end-to-end tests
+  against the running stack.
+
+**Bugs found on the running stack and fixed** (each has a test that fails
+without the fix):
+
+| Bug | Fix | Test |
+|---|---|---|
+| `docker compose up` started all three demo versions, so none was "the live one" and every deployment was blocked | The Deployment service stops the versions no deployment made live (`reconcile()`) | [test_deployment_reconcile.py](backend/tests/test_deployment_reconcile.py) |
+| The automatic incident report was written while the fix was still being verified, and showed the action as "running" forever | Wait until the incident's actions have finished | `test_the_automatic_report_waits_until_the_fix_has_finished` |
+| After a rebuild every deployment was blocked as "made from an OLDER build" (Docker Desktop's containerd store gives each build a new image ID) | Compare what is in the image (layers, command, settings), not its ID | 3 tests in `test_deployment_flow.py`, 2 in `test_deployment_checks.py` |
+| `docker stop` of a demo-app took 10 s and ended with SIGKILL (Python as PID 1 ignores SIGTERM) | A SIGTERM handler | [test_demo_app.py](backend/tests/test_demo_app.py) |
+| With that handler, "stop the SIMULATED FAULT" no longer stopped it (the busy workers inherited the handler), so the incident never resolved | The workers reset SIGTERM to the default | `test_a_fault_worker_does_not_inherit_the_sigterm_handler` |
+| The forecast chart's axis showed "999999%" when a trend pointed below 0 | Projections are clamped to 0-100 | [frontend/tests/forecastRows.test.mjs](frontend/tests/forecastRows.test.mjs) |
+| With Prometheus stopped, the Predictions page kept showing the last stored score as "Risk right now" | No current score is shown when the last run could not make one; a score read back after a restart, or older than 60 s, is labelled | `test_an_old_score_is_never_shown_as_current_while_prometheus_is_down` |
+
+## Known limitations
+
+- **Approvals use one shared token**, not user accounts. The approver's name
+  is recorded but not proven.
+- **One backend process.** Two backends at once are not supported.
+- **On Windows the "host" is Docker Desktop's Linux VM**, not Windows; memory,
+  disk and uptime will not match Task Manager.
+- **The model's measured accuracy is low** on this machine's own history
+  (see [Limitations](#limitations-read-this-before-quoting-the-accuracy)); the
+  thresholds and the trend line do most of the useful work.
+- **Right after the stack starts, deployments can be refused for a few
+  minutes**: the rising memory and CPU of the start-up look like a trend
+  towards the limit, and a predicted failure needs three calm runs to close.
+  Start the stack 15 minutes before a demo.
+- **The anomaly score can be high at a low CPU reading** when the machine has
+  been very quiet, because "unusual for this machine" is measured against its
+  own history. It is shown with its reason, but it is a false alarm.
+- **Container CPU is not stored per reading**, so the incident report of a
+  demo-app incident has no metric chart.
+- **The backend cannot create containers** (the proxy forbids it), so the
+  three demo versions must exist; `docker compose up -d` creates them.
+- **The faults are SIMULATED**: the demo-app's CPU fault and the `v3-broken`
+  version. Their effects (CPU use, failed health checks, restarts, rollbacks)
+  are real and measured.
+- **No HTTPS and no login** on the dashboard: everything is bound to
+  `127.0.0.1` and meant for one computer.
+
+The older per-phase limitations below still apply.
 
 ## Likely review questions
 
@@ -1897,7 +2069,8 @@ section, on the page, in the PDF and in the CSV.
 | 3 | Predictive | Done |
 | 4 | Remediation, with human approval | Done |
 | 5 | Deployment, with approval, verification and rollback | Done |
-| 6 | Reporting: incident, daily and custom reports, PDF and CSV | Done (this version) |
+| 6 | Reporting: incident, daily and custom reports, PDF and CSV | Done |
+| 7 | Integration, one-command start, end-to-end and failure tests, demo scripts, documentation | Done (this version) |
 
 Every agent is now real. Each phase replaced a stub with a real agent that has
 the same `run(state)` method, so the graph, the routing and the database never
@@ -1905,25 +2078,19 @@ had to be rebuilt; Phase 6 removed the last one, and `agents/stubs.py` with it.
 
 ## Screenshots
 
-Take these from your own running stack, save them in `docs/screenshots/`, then
-delete this sentence and remove the comment markers around the images below.
+Real screenshots of the running stack, taken in Phase 7 (see
+[docs/screenshots/README.md](docs/screenshots/README.md) for what each shows
+and how it was taken).
 
-<!--
-![System monitor](docs/screenshots/dashboard.png)
-![Orchestrator page](docs/screenshots/orchestrator.png)
-![Incidents and activity log](docs/screenshots/incidents.png)
-![Risk gauges](docs/screenshots/predictions.png)
-![Forecast chart with the projected line](docs/screenshots/forecast.png)
-![Model info, with the measured scores](docs/screenshots/model-info.png)
-![Training refused, with the real counts](docs/screenshots/not-enough-data.png)
-![Dashboard with the database stopped](docs/screenshots/database-down.png)
-![Pending approval with countdown](docs/screenshots/pending-approval.png)
-![Action history with before/after metrics](docs/screenshots/action-history.png)
-![Deployments tab: version picker and current version](docs/screenshots/deployments.png)
-![Reports tab: generate form, list and preview](docs/screenshots/reports.png)
-![Incident report timeline](docs/screenshots/incident-report.png)
-![Daily summary PDF with charts](docs/screenshots/report-pdf.png)
-![Deployment timeline during verification](docs/screenshots/deploy-timeline.png)
-![v3-broken rolled back automatically](docs/screenshots/rollback.png)
-![Deployment blocked by the pre-checks](docs/screenshots/deploy-blocked.png)
--->
+| | |
+|---|---|
+| ![System monitor](docs/screenshots/01-monitor.png) | ![Orchestrator: the agent graph and last run](docs/screenshots/02-orchestrator.png) |
+| System monitor | Orchestrator: agent graph, last run, incidents |
+| ![Predictions](docs/screenshots/03-predictions.png) | ![Pending approval](docs/screenshots/04-remediation-pending.png) |
+| Predictions: risk scores with reasons, forecasts | Remediation: a proposal waiting for a human |
+| ![Deployments](docs/screenshots/05-deployments.png) | ![Reports](docs/screenshots/06-reports.png) |
+| Deployments: current version and history, including the automatic rollback of v3-broken | Reports: list and preview |
+| ![Prometheus stopped](docs/screenshots/07-prometheus-down.png) | ![Database stopped](docs/screenshots/08-database-down.png) |
+| Prometheus stopped: a clear error, no stale values | PostgreSQL stopped: live metrics continue, stored data shows an error |
+| ![Backend restarting](docs/screenshots/09-backend-restarting.png) | ![Prometheus targets](docs/screenshots/10-prometheus-targets.png) |
+| Backend restarting: the dashboard says so | Prometheus targets: only the live demo version is up |

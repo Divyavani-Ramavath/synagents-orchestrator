@@ -1,0 +1,261 @@
+# Test report: Phase 7
+
+Real results of the Phase 7 integration, end-to-end, failure, clean-install
+and security tests, run on 23 December 2026 (times in UTC). Nothing here is
+estimated; every figure comes from a test run's output. Where a run failed,
+the failure and its cause are given.
+
+**SIMULATED** marks the two deliberate faults: the demo-app's CPU fault
+button and the `v3-broken` version. Their effects (CPU use, failed health
+checks, restarts, rollbacks) were real and measured.
+
+## Environment
+
+| | |
+|---|---|
+| Computer | Windows 11 Home, Docker Desktop (engine 29.10.2, containerd image store), Compose 5.8.1 |
+| Measured host | Docker Desktop's Linux VM (kernel 6.18.58.1-microsoft-standard-WSL2), 7.5 GiB memory |
+| Backend tests | Python 3.13 (`backend/.venv`), pytest |
+| Dashboard tests | Node.js 22.20, `node --test` |
+| Browser checks | Headless Microsoft Edge, 1366 × 768, through `playwright-core` |
+| Main stack | Compose project `synagents`, default ports, existing data kept (765 metric snapshots, 8 incidents and 6 deployments at the start) |
+| Clean-install stack | Compose project `synagentsfresh` in a separate folder, all ports different (15173, 18000, 19090, 13000, 15432, 19100, 18088-18090), subnet 172.29.0.0/24 |
+
+## Summary
+
+| Test | Result |
+|---|---|
+| 1. Integration: all 5 agents in the LangGraph graph, no stubs | **Pass** |
+| 2. Backend unit tests | **363 passed**, 0 failed (343 at the start of Phase 7; 20 added) |
+| 2. Dashboard unit tests | **5 passed**, 0 failed (new) |
+| 3. End-to-end on the main stack | **Pass** after fixes (first runs found 3 bugs, see below) |
+| 3. End-to-end on the clean install | **56 passed, 0 failed** (first run 33 passed, 5 failed: 1 bug + start-up risk, see below) |
+| 4. Failure: Prometheus stopped | **Pass** (one bug found and fixed) |
+| 4. Failure: PostgreSQL stopped | **Pass** |
+| 4. Failure: backend restarted with an approval pending | **Pass** |
+| 5. Clean install from a separate folder | **Pass**: started with the two documented commands, `demo-check` READY first time |
+| 6. Security | **Pass**: no secret in the code or the git history |
+| 7. Dashboard: console errors on every tab | **None** (3 full passes); only the expected "503" resource errors during the outage tests |
+| 8. demo-check / demo-reset | **Pass** (reset tested for real only on the clean install) |
+| Bugs found and fixed | **7**, each with a test that fails without the fix |
+
+## 1. Integration check
+
+Read before changing code: `backend/app/orchestrator/graph.py` wires
+monitor → analyze → predict → route → {remediate, deploy, report} → log, and
+each node calls a real agent class (`MonitoringAgent`, `PredictiveAgent`,
+`RemediationAgent`, `DeploymentAgent`, `ReportingAgent`).
+
+- No stub code remains: `agents/stubs.py` was removed in Phase 6. A stale,
+  git-ignored `stubs.cpython-313.pyc` cache file was left in
+  `backend/app/agents/__pycache__/` and was deleted.
+- Checked at run time on both stacks by `e2e_check.py health` ("graph: X is a
+  real agent" for all five) and by `demo-check.ps1` ("All 5 agents are in
+  the LangGraph graph").
+
+**Missing before Phase 7** (listed before any change): the backend and
+dashboard ran outside Docker in two extra terminals, the demo-app needed
+three more commands, there was no one-command start, no `TEST_REPORT.md`, no
+demo check or reset script, and the README still described the manual setup.
+
+## 2. Unit tests
+
+```text
+cd backend; .venv\Scripts\python -m pytest -q      ->  363 passed in 59.70s
+cd frontend; npm.cmd test                          ->  tests 5, pass 5, fail 0
+```
+
+New tests (all pass; each bug test was checked to fail with the fix removed):
+
+| File | Tests |
+|---|---|
+| `backend/tests/test_deployment_reconcile.py` (new) | 10 |
+| `backend/tests/test_demo_app.py` (new) | 3 |
+| `backend/tests/test_deployment_flow.py` | +3 |
+| `backend/tests/test_deployment_checks.py` | +2 |
+| `backend/tests/test_reporting_service.py` | +1 |
+| `backend/tests/test_predictive_api.py` | +1 |
+| `frontend/tests/forecastRows.test.mjs` (new) | 5 |
+
+No test was deleted, skipped or weakened.
+
+## 3. End-to-end tests on the running stack
+
+Script: [scripts/e2e_check.py](scripts/e2e_check.py), run inside the backend
+container against the real services:
+`Get-Content scripts\e2e_check.py | docker compose exec -T backend python - <steps>`.
+
+### Main stack (`synagents`)
+
+| Run | Steps | Result | Notes |
+|---|---|---|---|
+| A | health, predict | 14/14 pass | Model v11, trained on 677 samples; every risk score had a reason |
+| B | health, reject, deploy, report, incident | 41 pass, 4 fail | 3 deploy fails = **bug 3** (every version "made from an OLDER build"). 1 fail was in the test script itself (it compared unrounded values with the report's 3-decimal values); the script was corrected |
+| C | incident (earlier) | 11 pass, 1 fail | **Bug 2**: report #11 was made while action #37 was still running |
+| D | health, deploy | health pass; deploy refused | Refused with "Predicted failure on: cpu (risk 51/100)" right after a CPU-heavy rebuild. Correct behaviour, see Limitations |
+| E | deploy (after fixing bug 3) | **12/12 pass** | below |
+
+**Incident flow** (run B, after the fix of bug 2), SIMULATED fault on
+`synagents-demo-v1`:
+
+| Step | Result |
+|---|---|
+| SIMULATED FAULT started | 200 |
+| Incident opened from Prometheus readings | #43, critical |
+| Proposal, waiting for a human | #39 `restart_container`, risk medium; nothing restarted before approval |
+| Approval; a second approval | 200; second refused with 409 `not_pending` |
+| Container really restarted | `StartedAt` changed |
+| Recovery verified from Prometheus | **succeeded**, CPU **99.95 % → 4.42 %** (must be below 70 %) |
+| Incident resolved, report made by itself | yes; report #14 created 05:18:36, *after* action #39 finished at 05:18:33 |
+| Report matches the database | incident times, limit, action status and before/after values |
+| Duration | 74 s from fault to verified recovery |
+
+**Rejecting a fix runs nothing** (run B): proposal #38 rejected → status
+`rejected`, `started_at` empty, container `StartedAt` unchanged, incident
+"left for a human"; it resolved after the fault was stopped by hand.
+
+**Deployment flow** (run E):
+
+| Deployment | Result |
+|---|---|
+| #39 v1 → v2 | **succeeded**, 5/5 health checks; v1 stopped and kept for rollback |
+| #40 v2 → v3-broken (SIMULATED FAULT) | health check 1 **failed** with `HTTP 503: SIMULATED FAULT`, **rolled back automatically**, v2 passed 5/5 again and kept serving |
+| #41 v2 → v1 | **succeeded**, 5/5 |
+
+**Prediction** (run A): five risk scores, each 0-100 with a reason, for
+example "Memory is at 30.1% and rising by +0.34% per minute, which reaches its
+90% limit in about 3 hours". When there was no model the message was "No
+model has been trained yet … Training needs at least 60 minutes of stored
+metrics" (clean install).
+
+**Report numbers match the database** (run B, report #12, 6 hours): readings
+35 = 35; CPU average/peak 3.311/33.906 = SQL; memory and disk average/peak
+equal; incidents by severity, remediation actions by status, deployments by
+status, blocked requests and risk scores (count, average, peak) equal to
+independent SQL; PDF and CSV downloaded.
+
+### Clean install (`synagentsfresh`)
+
+First run, straight after the start: **33 passed, 5 failed**.
+
+- 3 deploy fails: refused with "Risk 98/100 is at or above the limit 60.
+  Highest: memory". Memory rose quickly in the first minutes after the start.
+  The refusal is the designed behaviour; it is listed under Limitations.
+- 2 fails: after "stop the SIMULATED FAULT" the incident never resolved. Cause:
+  **bug 5** (the fault's workers ignored the stop). Found here because the
+  main stack's tests had cleared the fault by restarting the container.
+
+After fixing bug 5 and rebuilding: **56 passed, 0 failed** (health 12,
+predict 2, deploy 12, reject 6, incident 13, report 11). Highlights:
+incident #3 CPU **99.78 % → 4.45 %**, verified, report #5 made automatically,
+80 s end to end; v3-broken failed check 1 and rolled back to v2; report #6
+matched SQL on 84 readings and 420 risk scores.
+
+## 4. Failure tests
+
+One at a time on the main stack, each service restored and recovery checked
+before the next. Screenshots are in [docs/screenshots/](docs/screenshots/).
+
+| Test | What the dashboard and API showed | Recovery |
+|---|---|---|
+| `docker compose stop prometheus` | `/api/health` "degraded", Prometheus down; `/api/metrics/current` 503 "Cannot connect to Prometheus"; System monitor: red banner and dashes, no old values; Orchestrator: "Monitoring failed … Start it with: docker compose up -d"; Predictions: "No current risk score: the last orchestrator run could not make one. Cannot connect to Prometheus …" (after the fix of **bug 6**: before, the last stored score was shown as "Risk right now") | `docker compose start prometheus`: health ok within 40 s, a fresh score from the last run |
+| `docker compose stop postgres` | `/api/health` "degraded", database down; incidents, actions, deployments and reports answer 503 `database_unreachable` "Cannot use the database at postgres:5432/synagents" with the fix; live metrics kept coming from Prometheus (truly live); every stored-data panel showed the error | `docker compose start postgres`: health ok, all endpoints 200, metric snapshots written again without restarting the backend |
+| Backend stopped and started with proposal #40 pending | While down, the dashboard showed "Cannot reach the backend API. It may be starting or restarting…" (nginx's 503 JSON); nothing was restarted | Back in about 7 s; proposal #40 still pending with the same ID; approving it restarted the container and verification **succeeded** (CPU 99.95 % → 4.48 %); incident #44 resolved; report #15 made after the action finished |
+
+## 5. Clean install
+
+1. Cloned the repository into a separate folder and applied the uncommitted
+   Phase 7 changes (the files you will commit).
+2. `copy .env.example .env`, then changed only `COMPOSE_PROJECT_NAME`, every
+   port, the monitoring subnet and `APPROVER_TOKEN`.
+3. `docker compose up -d --build`: all containers started in **118 s**.
+4. `demo-check.ps1`: **READY FOR THE DEMO (0 warnings)** first time; exactly
+   one live version (v1), all 5 agents, the proxy refused a container create
+   with 403.
+5. End-to-end tests as above.
+6. Removed afterwards with `docker compose -p synagentsfresh down -v` and its
+   five images. The main stack's volumes (`synagents_postgres-data`,
+   `synagents_prometheus-data`, `synagents_grafana-data`) were never touched.
+
+## 6. Security check
+
+| Check | Result |
+|---|---|
+| Secrets in the code | None. Only development placeholders: `POSTGRES_PASSWORD=synagents_dev_password` (in `.env.example` and the Compose defaults), Grafana `admin`/`admin`, and `test-approver-token` in the tests |
+| Secrets in the git history | **None found** in all 11 commits: no token patterns (`ghp_`, `sk-`, `AKIA`, private keys), `.env` never committed, and the real `APPROVER_TOKEN` appears in no commit |
+| `.env` ignored | Yes (`.gitignore` line 173); `APPROVER_TOKEN` is empty in `.env.example` |
+| Only allowlisted actions run | Remediation: 4 actions in code, label `synagents.remediable=true` required, protected names refused (unit tests). Deployment: 3 allowlisted versions with labels |
+| Backend has no Docker socket | Confirmed by `demo-check.ps1`: no `docker.sock` mount in the backend; a "create container" request through the proxy, from inside the backend, answers **403**. Phase 7 also stopped publishing the proxy's port 2375 on the computer |
+| Ports | All bound to `127.0.0.1` |
+
+## 7. Dashboard
+
+- Three full passes over all six tabs in headless Edge with **no console
+  errors, page errors or failed requests**. During the outage tests the only
+  console entries were the browser's own "Failed to load resource: 503",
+  which is the error being displayed.
+- A regression introduced while fixing bug 7 ("DEFAULT_HORIZON_MINUTES
+  is not defined") was caught by this check and fixed before anything else.
+- Changes: larger base font (106-112 %) for projectors, consistent table
+  alignment, scrollable long tables, a warning style for old or restored
+  scores, the open tab kept in the address (`#reports`), and the forecast
+  "now" label kept inside the chart.
+
+## 8. Demo scripts
+
+- `scripts/demo-check.ps1`: clean install READY with 0 warnings (exit 0).
+  Main stack at the end of testing: READY with **2 warnings**: "Predicted
+  risk 86/100 is at or above DEPLOY_MAX_RISK 60, so deployments are refused
+  now" and "Open predicted failure(s): #28 memory". Memory had risen from
+  about 21 % to 30 % while the second (clean-install) stack ran in the same
+  Docker VM. The check reported it rather than hiding it.
+- `scripts/demo-reset.ps1`:
+  - `-Preview` on the main stack: would delete 6 incidents, 7 actions,
+    9 deployments, 101 events, 9 reports, 16 paused workflows. **Not run for
+    real on the main stack**, to keep your data.
+  - Real run on the clean install: answering anything but `RESET` cancelled
+    with nothing changed; with `RESET` it deleted 3 incidents, 3 actions,
+    3 deployments, 40 events, 5 reports and 6 workflows, kept the metric
+    snapshots (89 → 91, still growing) and risk scores (445 → 455), restarted
+    the backend, and `demo-check` was READY afterwards.
+
+## Bugs found and fixed
+
+| # | Bug | Found by | Fix | Test |
+|---|---|---|---|---|
+| 1 | `docker compose up` started all three demo versions; with none "live", every deployment was blocked | One-command start | `DeploymentService.reconcile()` stops versions no deployment made live (fresh install keeps v1) | `test_deployment_reconcile.py` (10) |
+| 2 | Automatic incident report made while the fix was still verifying; it showed "running" forever | E2E run C | Reports wait for the incident's actions to finish | `test_the_automatic_report_waits_until_the_fix_has_finished` |
+| 3 | Every deployment blocked as "OLDER build" after a rebuild (containerd gives each build a new image ID) | E2E run B | Compare image content, not IDs | 3 in `test_deployment_flow.py`, 2 in `test_deployment_checks.py` |
+| 4 | `docker stop` of the demo app took 10 s and ended with SIGKILL (137) | Timing the rollback | SIGTERM handler | `test_demo_app.py` (2) |
+| 5 | After fix 4, stopping the SIMULATED FAULT did not stop it; the incident never resolved | Clean-install E2E | Workers reset SIGTERM to the default, and are reaped | `test_a_fault_worker_does_not_inherit_the_sigterm_handler` |
+| 6 | Prometheus down: the last stored score was still shown as "Risk right now" | Failure test | No current score without a fresh run; restored and old scores labelled | `test_an_old_score_is_never_shown_as_current_while_prometheus_is_down` |
+| 7 | Forecast axis labels like "999999%" when a trend went below 0 | Browser check | Clamp projections to 0-100 | `forecastRows.test.mjs` (5) |
+
+Bug 5 was caused by the fix for bug 4, which was made earlier in Phase 7.
+Also fixed: `demo-check.ps1` first reported READY while an open predicted
+failure would have refused deployments; it now checks for that.
+
+## Known limitations seen in testing
+
+- **Deployments can be refused for several minutes after the stack starts**
+  or after heavy rebuilds (risk 98 on the clean install, 51 and 86 on the main
+  stack). The risk is computed from real rising readings; a predicted failure
+  needs 3 calm runs to close. Start the stack 15 minutes before a demo.
+- **The model's measured accuracy is poor**: the latest model (v16, 751
+  readings) raised 2 alarms on 216 held-back readings, both false, and missed
+  all 91 readings that came before an incident (0 % precision, 0 % recall).
+  The dashboard shows these figures.
+- The anomaly part of the risk can be high at a low reading when the machine
+  has been very quiet.
+- One shared approval token; one backend process; local only (no HTTPS).
+- Deployment IDs can have gaps (seen on the main stack: #6, then #39); the
+  cause was not investigated.
+
+## Not tested
+
+- Linux or macOS hosts, and Docker Desktop with the classic (non-containerd)
+  image store.
+- A real multi-hour demo; the longest continuous run was about 1.5 days of
+  stored history from earlier phases.
+- The screenshots listed as "still to take" in
+  [docs/screenshots/README.md](docs/screenshots/README.md).

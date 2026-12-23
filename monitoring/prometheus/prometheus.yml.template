@@ -1,4 +1,12 @@
 # Prometheus configuration: what to collect, how often, and which alerts to check.
+#
+# Phase 7: this is a TEMPLATE. Prometheus cannot read environment variables,
+# so when its container starts (docker-compose.yml, service "prometheus") the
+# two placeholders below are filled in from .env and the result is written to
+# /tmp/prometheus.yml:
+#   @NODE_EXPORTER_PORT@   NODE_EXPORTER_PORT       (default 9100)
+#   @PREFIX@               COMPOSE_PROJECT_NAME     (default synagents)
+# That lets a second copy of the project run next to the first one.
 
 global:
   scrape_interval: 5s       # collect new values every 5 seconds
@@ -6,13 +14,13 @@ global:
   evaluation_interval: 15s  # check the alert rules every 15 seconds
 
 rule_files:
-  - alerts.yml
+  - /etc/prometheus/alerts.yml
 
 scrape_configs:
   # System metrics. The backend, Grafana and the alerts all select job="node".
   - job_name: node
     static_configs:
-      - targets: ["node-exporter:9100"]
+      - targets: ["node-exporter:@NODE_EXPORTER_PORT@"]
 
   # Prometheus also monitors itself.
   - job_name: prometheus
@@ -31,10 +39,13 @@ scrape_configs:
     static_configs:
       - targets: ["demo-v1:8080"]
         labels:
-          container: synagents-demo-v1
+          container: "@PREFIX@-demo-v1"
       - targets: ["demo-v2:8080"]
         labels:
-          container: synagents-demo-v2
+          container: "@PREFIX@-demo-v2"
       - targets: ["demo-v3-broken:8080"]
         labels:
-          container: synagents-demo-v3-broken
+          container: "@PREFIX@-demo-v3-broken"
+
+  # Phase 7: the backend itself is not scraped (it has no /metrics). Its health
+  # is checked by Docker (docker compose ps) and by scripts/demo-check.ps1.

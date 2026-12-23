@@ -82,12 +82,12 @@ class DockerClient:
         except httpx.RequestError as exc:
             raise DockerUnavailable(
                 f"Cannot reach Docker through the socket proxy at {self.address}.",
-                "Start Docker Desktop, then: docker compose up -d socket-proxy",
+                "Start Docker Desktop, then: docker compose up -d (and see: docker compose ps socket-proxy)",
             ) from exc
         if response.status_code == 404:
             if kind == "image":
                 raise TargetNotFound(f"There is no local image called '{name}'.",
-                                     "Build the demo images with: docker compose --profile demo build")
+                                     "Build the demo images with: docker compose up -d --build")
             raise TargetNotFound(f"There is no container called '{name}'.",
                                  "List containers with: docker ps -a")
         if response.status_code == 403:

@@ -22,59 +22,15 @@ import {
   YAxis,
 } from 'recharts'
 import { formatTime } from '../format.js'
+import { DEFAULT_HORIZON_MINUTES, buildRows } from '../forecastRows.js'
 
 const toTime = (ms) => formatTime(new Date(ms))
 const toExactTime = (ms) => new Date(ms).toLocaleTimeString()
 
-// How far past "now" to draw the dotted line.
-const DEFAULT_HORIZON_MINUTES = 30
-const FORECAST_STEPS = 12
-
-/**
- * Builds the chart rows: measured points, then projected ones.
- *
- * `history` are the stored snapshots; `trend` is the fitted line from the
- * backend (slope per minute and where the line sits now).
- */
-export function buildRows(history, trend, metricKey, horizonMinutes) {
-  const measured = history
-    .map((point) => ({
-      time: new Date(point.timestamp).getTime(),
-      actual: point[metricKey],
-      forecast: null,
-    }))
-    .filter((row) => Number.isFinite(row.time))
-
-  if (!measured.length) return { rows: [], now: null }
-  const now = measured[measured.length - 1].time
-
-  // No usable line: show the measurements alone rather than inventing a trend.
-  if (!trend || trend.slope_per_minute == null || trend.fitted_value == null) {
-    return { rows: measured, now }
-  }
-
-  // The projection starts at the last measured moment, so the dotted line
-  // joins the solid one instead of floating away from it.
-  measured[measured.length - 1].forecast = trend.fitted_value
-
-  const minutes = horizonMinutes ?? DEFAULT_HORIZON_MINUTES
-  const step = minutes / FORECAST_STEPS
-  const projected = Array.from({ length: FORECAST_STEPS }, (_, i) => {
-    const ahead = step * (i + 1)
-    return {
-      time: now + ahead * 60_000,
-      actual: null,
-      forecast: trend.fitted_value + trend.slope_per_minute * ahead,
-    }
-  })
-
-  return { rows: [...measured, ...projected], now }
-}
-
 function ForecastTable({ rows, now, label }) {
   return (
     <div className="table-scroll" tabIndex={0} role="region" aria-label={`${label} table`}>
-      <table>
+      <table className="chart-table">
         <thead>
           <tr>
             <th scope="col">Time</th>
@@ -142,7 +98,9 @@ export default function ForecastChart({ metric, history, trend, threshold, asTab
             <YAxis
               width={56}
               domain={[0, Math.min(100, Math.ceil((highest + 10) / 10) * 10)]}
-              tickFormatter={(v) => `${v}%`}
+              // The domain above is final: never widened to fit the data.
+              allowDataOverflow
+              tickFormatter={(v) => `${Math.round(v)}%`}
               axisLine={false}
               tickLine={false}
               tick={{ fill: 'var(--text-secondary)', fontSize: 12 }}
@@ -183,7 +141,9 @@ export default function ForecastChart({ metric, history, trend, threshold, asTab
               strokeWidth={1.5}
               label={{
                 value: 'now',
-                position: 'insideTopLeft',
+                // With no projection the marker is at the right edge: put the
+                // word on its left so it is not cut off.
+                position: rows.some((r) => r.time > now) ? 'insideTopLeft' : 'insideTopRight',
                 fill: 'var(--text-secondary)',
                 fontSize: 12,
               }}
@@ -216,7 +176,12 @@ export default function ForecastChart({ metric, history, trend, threshold, asTab
 }
 
 function describe(trend, threshold) {
-  if (!trend || trend.fit_quality === 'not_enough_data') {
+  if (!trend) {
+    // No current prediction at all (e.g. Prometheus is down): the trend line
+    // comes with each fresh risk score, so there is none to draw now.
+    return 'No trend line: there is no current risk score (see "Risk right now" above).'
+  }
+  if (trend.fit_quality === 'not_enough_data') {
     return 'Not enough stored readings yet to fit a trend line.'
   }
   const speed = `${trend.slope_per_minute >= 0 ? '+' : ''}${trend.slope_per_minute.toFixed(3)}% per minute`

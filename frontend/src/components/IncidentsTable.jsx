@@ -6,7 +6,7 @@ export default function IncidentsTable({ incidents }) {
     return <p className="empty-text">No incidents have been recorded yet.</p>
   }
   return (
-    <div className="table-scroll">
+    <div className="table-scroll table-data">
       <table>
         <thead>
           <tr>
@@ -14,8 +14,8 @@ export default function IncidentsTable({ incidents }) {
             <th>Status</th>
             <th>Severity</th>
             <th>Metric</th>
-            <th>Value</th>
-            <th>Limit</th>
+            <th className="num">Value</th>
+            <th className="num">Limit</th>
             <th>Opened</th>
             <th>Resolved</th>
           </tr>
@@ -31,8 +31,8 @@ export default function IncidentsTable({ incidents }) {
                 <span className={`badge badge-${i.severity}`}>{i.severity}</span>
               </td>
               <td>{i.metric}</td>
-              <td>{i.value.toFixed(1)}%</td>
-              <td>{i.threshold}%</td>
+              <td className="num">{i.value.toFixed(1)}%</td>
+              <td className="num">{i.threshold}%</td>
               <td>{formatDateTime(i.opened_at)}</td>
               <td>{formatDateTime(i.resolved_at)}</td>
             </tr>

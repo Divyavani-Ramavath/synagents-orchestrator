@@ -10,7 +10,7 @@ export default function PredictedIncidentsTable({ predicted }) {
     return <p className="empty-text">No failures are currently predicted.</p>
   }
   return (
-    <div className="table-scroll">
+    <div className="table-scroll table-data">
       <table>
         <thead>
           <tr>

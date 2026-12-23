@@ -7,7 +7,7 @@ export default function ActivityLog({ actions }) {
     return <p className="empty-text">No agent has been called yet.</p>
   }
   return (
-    <div className="table-scroll">
+    <div className="table-scroll table-data">
       <table>
         <thead>
           <tr>

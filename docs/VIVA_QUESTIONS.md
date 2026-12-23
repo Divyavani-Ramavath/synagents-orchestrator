@@ -1,0 +1,178 @@
+# Viva questions: SynAgents Orchestrator
+
+Twenty-five likely questions, with short answers based on this code. File
+paths are given so each answer can be checked.
+
+---
+
+### Overview
+
+**1. What problem does the project solve?**
+Operations teams notice problems late and fix them by hand. SynAgents
+monitors a machine, predicts failures before they happen, proposes and runs
+fixes after a human approves them, deploys new versions safely with
+automatic rollback, and writes reports, all from one dashboard.
+
+**2. What are the five agents?**
+Monitoring (reads Prometheus), Predictive Failure (risk scores with reasons),
+Remediation (playbook fix, approval, verification), Deployment (approval,
+health checks, automatic rollback) and Reporting (incident, daily and custom
+reports as PDF/CSV). They are in [backend/app/agents/](../backend/app/agents/).
+
+**3. Why "multi-agent"? Isn't it just one program?**
+Each agent has one job, its own inputs and its own decision rules, and they
+share one state through the orchestrator. They do run in one backend process,
+which keeps deployment simple. "Agent" here means an autonomous component
+with a goal, not necessarily a separate process or an LLM.
+
+**4. Is there an LLM in it?**
+No. Decisions are made by explicit rules, a statistical trend line and a
+scikit-learn model. That is deliberate: every decision can be explained and
+tested, and nothing depends on an external AI service.
+
+### Orchestration (LangGraph)
+
+**5. What does LangGraph do here?**
+It runs the graph in [backend/app/orchestrator/graph.py](../backend/app/orchestrator/graph.py):
+monitor → analyze → predict → route → (remediate | deploy | report) → log.
+All nodes share one state dictionary. `route` is a conditional edge whose
+choice comes from [rules.py](../backend/app/orchestrator/rules.py).
+
+**6. How does `route` choose the next agent?**
+First match wins: monitoring failed → report; a critical incident → remediate;
+a predicted failure → remediate; a manual deploy/report request → there; a
+warning or all normal → report. A current problem beats a forecast, and both
+beat a manual request, so nothing is deployed while something is on fire.
+
+**7. How often does it run, and can two runs overlap?**
+Every `POLL_INTERVAL_SECONDS` (15 s), or on demand. Runs never overlap; a
+second request while one runs gets `409 run_in_progress`.
+
+**8. How does an approval survive a backend restart?**
+The approval workflow calls LangGraph's `interrupt()` and the paused state is
+saved by the PostgreSQL checkpointer
+([remediation/checkpointer.py](../backend/app/remediation/checkpointer.py)).
+After a restart the same workflow resumes from the database. Tested in Phase 7:
+the backend was restarted with proposal #40 pending; it was still there with
+the same ID, and approving it restarted the container and verified recovery.
+
+### Monitoring and prediction
+
+**9. Where do the metrics come from?**
+Node Exporter reads the Linux kernel, Prometheus scrapes it every 5 s, and the
+Monitoring Agent queries Prometheus with PromQL
+([agents/monitoring/queries.py](../backend/app/agents/monitoring/queries.py)).
+On Windows the "host" is Docker Desktop's Linux VM.
+
+**10. How is the risk score calculated?**
+Three signals, each 0-100, and the worst one wins
+([ml/risk.py](../backend/app/ml/risk.py)): proximity (how close to the
+limit), trend (a fitted line and when it would cross the limit) and anomaly
+(how unusual the reading is for this machine). The worst wins so one real
+alarm is never diluted by two calm signals.
+
+**11. What machine-learning model do you use and why?**
+A `StandardScaler` + `IsolationForest` (scikit-learn), trained on 20
+features built from this machine's own stored history. Isolation Forest is
+unsupervised, which fits because there are almost no labelled failures to
+learn from.
+
+**12. How accurate is the model?**
+Honestly, poor. The latest model (v16, trained on 751 readings over 1.6 days)
+was measured on 216 held-back readings it never saw: it raised 2 alarms, both
+false, and missed all 91 readings that came before a real incident, so 0 %
+precision and 0 % recall. (Earlier models measured up to 33 % precision and
+about 1 % recall.) The project shows that number on the Predictions page
+instead of hiding it, refuses to train on less than 60 minutes / 50 rows, and
+relies mostly on the thresholds and the trend line.
+
+**13. How do you avoid false alarms flapping on and off?**
+A predicted failure opens only when the risk is at least 70 for 3 runs in a
+row, and closes only when it is below 50 for 3 runs (`RUNS_TO_CONFIRM`,
+`OPEN_AT`, `RESOLVE_BELOW`). This was added after a single odd reading opened
+and closed 17 predicted failures in 5 minutes.
+
+### Remediation and safety
+
+**14. What can the Remediation Agent actually do?**
+Only four allowlisted actions, written in code
+([remediation/actions.py](../backend/app/remediation/actions.py)):
+`restart_container`, `stop_container`, `collect_diagnostics` and
+`clean_temp_files`. The playbook ([backend/playbooks.yml](../backend/playbooks.yml))
+can only choose among them; it cannot run a command.
+
+**15. How do you stop it from restarting the database by mistake?**
+A target must carry the label `synagents.remediable=true`, and anything whose
+name, service or image contains postgres, prometheus, grafana, backend,
+orchestrator, socket-proxy or node-exporter is refused even if labelled.
+The check runs again just before the action.
+
+**16. Why doesn't the backend mount the Docker socket?**
+The socket gives root-level control of the host. The backend talks to a
+socket proxy that allows only reading containers/images and start, stop and
+restart, with `POST=0` for everything else. Phase 7 also stopped publishing
+the proxy's port, so only the backend can reach it. `demo-check.ps1` proves
+it: a "create container" request answers 403.
+
+**17. How do you know a fix worked?**
+After the action the agent waits `VERIFY_WAIT_SECONDS` (30 s) and re-reads the
+metric from Prometheus. "Succeeded" is only written if it is below the
+recovery limit; otherwise the action is "failed", and after 2 failed attempts
+the incident is escalated to a human.
+
+**18. What stops a double click from restarting twice?**
+`UPDATE ... SET status='approved' WHERE id=? AND status='proposed'` is atomic
+in PostgreSQL. Only the first request changes the row; the second gets 409.
+
+### Deployment
+
+**19. How does a deployment work?**
+Pre-checks (allowlisted version, image exists, one live version, no critical
+incident, risk below `DEPLOY_MAX_RISK` = 60, nothing else running) → human
+approval → start the new version next to the old one → 5 health checks 3 s
+apart plus Prometheus readings → stop the old one. If any check fails, the old
+version is kept and the new one is stopped: an automatic rollback.
+
+**20. How do you demonstrate a rollback without breaking something real?**
+`v3-broken` is built with `BROKEN_HEALTH`, so its `/health` really answers
+503. It is labelled **SIMULATED FAULT** everywhere. The failed check, the
+rollback and the old version staying up are real.
+
+### Reporting and data
+
+**21. How do you prove the report numbers are real?**
+Every number is a SQL query ([reporting/queries.py](../backend/app/reporting/queries.py)).
+The Phase 7 end-to-end test generated a report and recomputed every figure
+(readings, averages, peaks, incidents, actions, deployments, risk scores) with
+its own independent SQL; all matched.
+
+**22. What happens when the database or Prometheus is down?**
+Tested in Phase 7. Prometheus down: health is "degraded", the monitor shows a
+red banner and dashes, and no risk score is shown as current. PostgreSQL down:
+live metrics continue, every stored-data view shows "Cannot use the database"
+with the fix, and the backend reconnects by itself when it returns. Nothing
+fake or stale is shown as live.
+
+### Testing and engineering
+
+**23. How did you test it?**
+363 backend unit tests (pytest, with fake Prometheus, Docker and SQLite), 5
+dashboard tests, and in Phase 7 end-to-end tests on the running stack
+([scripts/e2e_check.py](../scripts/e2e_check.py)), failure tests, a headless
+browser check of every tab for console errors, and a clean install in a
+separate folder with different ports. Results are in [TEST_REPORT.md](../TEST_REPORT.md).
+
+**24. What bugs did end-to-end testing find that unit tests missed?**
+Seven, for example: `docker compose up` started all three demo versions, so
+every deployment was blocked; Docker Desktop's containerd store gives every
+rebuild a new image ID, which looked like an "older build"; the incident
+report was written before the fix was verified; and stopping the simulated
+fault stopped nothing once a SIGTERM handler was added. Each now has a test
+that fails without the fix.
+
+**25. What are the main limitations and future work?**
+One shared approval token instead of user accounts; one backend process; a
+weak ML model on little data; only four remediation actions; simulated
+faults; no HTTPS. Future work: real logins and roles, more actions and
+playbooks, alert notifications, Kubernetes support, and a model trained on
+longer history.

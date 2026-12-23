@@ -26,8 +26,11 @@ APP = "demo-app"  # the one application the Deployment Agent may deploy
 DEPLOYABLE_LABEL = "synagents.deployable"
 VERSION_LABEL = "synagents.version"
 
+# Container names start with the Compose project name ("synagents" by default).
+PREFIX = config.CONTAINER_PREFIX
+
 # The Phase 4 container. If it still exists it holds port 8088, which v1 needs.
-LEGACY_CONTAINER = "synagents-demo-app"
+LEGACY_CONTAINER = f"{PREFIX}-demo-app"
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,9 @@ class Version:
 
     @property
     def health_url(self) -> str:
+        if config.DEMO_HEALTH_VIA_NETWORK:
+            # In Docker: the container's own port, by name, on the shared network.
+            return f"http://{self.container}:8080/health"
         return f"http://127.0.0.1:{self.port}/health"
 
     @property
@@ -56,11 +62,11 @@ class Version:
 VERSIONS: dict[str, Version] = {
     v.version: v
     for v in (
-        Version("v1", "synagents-demo-app:v1", "synagents-demo-v1", config.DEMO_APP_PORT,
+        Version("v1", f"{PREFIX}-demo-app:v1", f"{PREFIX}-demo-v1", config.DEMO_APP_PORT,
                 "Stable release."),
-        Version("v2", "synagents-demo-app:v2", "synagents-demo-v2", config.DEMO_V2_PORT,
+        Version("v2", f"{PREFIX}-demo-app:v2", f"{PREFIX}-demo-v2", config.DEMO_V2_PORT,
                 "Healthy update: a new status page and a /version endpoint."),
-        Version("v3-broken", "synagents-demo-app:v3-broken", "synagents-demo-v3-broken",
+        Version("v3-broken", f"{PREFIX}-demo-app:v3-broken", f"{PREFIX}-demo-v3-broken",
                 config.DEMO_V3_PORT,
                 "SIMULATED FAULT: built broken on purpose. Its /health answers 503, "
                 "so the agent must roll it back.",

@@ -5,8 +5,8 @@ stand in for the real ones. "Starting" a container only flips a flag in the
 fake, and "v3-broken" answers 503 like the real SIMULATED FAULT image.
 
 At the start of every test v1 is live (running) and v2 / v3-broken exist,
-stopped - exactly what `docker compose --profile demo up --no-start` plus a
-first deployment of v1 leaves behind.
+stopped - exactly what `docker compose up -d` leaves behind once the backend
+has stopped the versions no deployment made live (see test_deployment_reconcile.py).
 """
 
 import asyncio
@@ -329,6 +329,39 @@ def test_blocked_when_the_image_was_never_built(orchestrator, docker):
 
 def test_blocked_when_the_container_is_from_an_older_build(orchestrator, docker):
     docker.images["synagents-demo-app:v2"] = "sha256:rebuilt"
+    reasons = blocked(orchestrator).to_dict()["reasons"]
+    assert any("OLDER build" in r for r in reasons)
+
+
+def test_a_rebuild_with_the_same_content_is_not_an_older_build(orchestrator, docker):
+    """Found in Phase 7: Docker Desktop's containerd image store gives every build
+    a new id (it adds a time-stamped provenance record), so after
+    `docker compose up -d --build` the tag's id differs from the container's even
+    though nothing changed, and every deployment was blocked as "OLDER build"."""
+    docker.images["synagents-demo-app:v2"] = "sha256:v2-rebuilt"
+    docker.image_content["sha256:v2-rebuilt"] = docker.image_content["sha256:v2"] = {
+        "RootFS": {"Layers": ["base", "app.py"]},
+        "Config": {"Env": ["APP_VERSION=v2"], "Cmd": ["python", "-u", "app.py"]}}
+
+    row = asyncio.run(request(orchestrator))
+    assert row["status"] == "requested"
+    check = next(c for c in row["prechecks"] if c["check"] == "container is ready")
+    assert check["passed"]
+
+
+def test_a_rebuild_with_new_code_is_still_an_older_build(orchestrator, docker):
+    docker.images["synagents-demo-app:v2"] = "sha256:v2-new-code"
+    docker.image_content["sha256:v2"] = {"RootFS": {"Layers": ["base", "app.py"]},
+                                         "Config": {"Env": ["APP_VERSION=v2"]}}
+    docker.image_content["sha256:v2-new-code"] = {"RootFS": {"Layers": ["base", "app.py v2.1"]},
+                                                  "Config": {"Env": ["APP_VERSION=v2"]}}
+    reasons = blocked(orchestrator).to_dict()["reasons"]
+    assert any("OLDER build" in r for r in reasons)
+
+
+def test_blocked_when_the_containers_old_image_is_gone(orchestrator, docker):
+    docker.images["synagents-demo-app:v2"] = "sha256:v2-rebuilt"
+    docker.deleted_images.add("sha256:v2")  # cannot be compared: recreate it
     reasons = blocked(orchestrator).to_dict()["reasons"]
     assert any("OLDER build" in r for r in reasons)
 

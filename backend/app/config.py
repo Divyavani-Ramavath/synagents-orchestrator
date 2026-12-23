@@ -25,7 +25,13 @@ def _bool(name: str, default: bool) -> bool:
 
 
 # --- Ports ------------------------------------------------------------------
+# BACKEND_PORT is the port on YOUR computer (used in hints and links).
 BACKEND_PORT = _int("BACKEND_PORT", 8000)
+# Where uvicorn listens. Outside Docker: 127.0.0.1:BACKEND_PORT, this computer
+# only. Inside Docker (docker-compose.yml sets these): 0.0.0.0:8000 in the
+# container, and Compose publishes it on 127.0.0.1:BACKEND_PORT.
+BACKEND_HOST = os.getenv("BACKEND_HOST", "127.0.0.1")
+BACKEND_LISTEN_PORT = _int("BACKEND_LISTEN_PORT", BACKEND_PORT)
 PROMETHEUS_PORT = _int("PROMETHEUS_PORT", 9090)
 
 # --- Prometheus -------------------------------------------------------------
@@ -114,6 +120,13 @@ REMEDIATION_COOLDOWN_SECONDS = _int("REMEDIATION_COOLDOWN_SECONDS", 120)
 REMEDIATION_MAX_ATTEMPTS = _int("REMEDIATION_MAX_ATTEMPTS", 2)
 
 # --- Deployment Agent (Phase 5) ----------------------------------------------
+# The demo containers are called "<COMPOSE_PROJECT_NAME>-demo-v1" and so on
+# (docker-compose.yml), so two copies of the project can run side by side.
+CONTAINER_PREFIX = os.getenv("COMPOSE_PROJECT_NAME", "synagents").strip() or "synagents"
+# true = the backend runs in Docker (docker-compose.yml sets it) and reaches
+# each version's /health by container name on the Docker network. false = it
+# runs on this computer and uses the published port on 127.0.0.1.
+DEMO_HEALTH_VIA_NETWORK = _bool("DEMO_HEALTH_VIA_NETWORK", False)
 # Approvals reuse APPROVER_TOKEN and APPROVAL_TIMEOUT_MINUTES from Phase 4.
 #
 # Each demo-app version has its own container, created (stopped) by Docker

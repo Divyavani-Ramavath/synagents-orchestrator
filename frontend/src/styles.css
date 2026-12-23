@@ -33,6 +33,21 @@
   box-sizing: border-box;
 }
 
+/* Phase 7: readable on a projector. Every size below is in rem, so this one
+   number scales the whole dashboard: 17px text, and 18px on a wide screen
+   (1080p projectors), where the page may also use more of the width. */
+html {
+  font-size: 106.25%;
+}
+@media (min-width: 1500px) {
+  html {
+    font-size: 112.5%;
+  }
+  main {
+    max-width: 1440px;
+  }
+}
+
 body {
   margin: 0;
   background: var(--page);
@@ -227,6 +242,12 @@ h3 {
   border-color: var(--critical);
 }
 
+/* Phase 7: "this is not live" notes (a saved or old score). */
+.note-warning {
+  border-color: var(--warning);
+  border-left-width: 4px;
+}
+
 .controls {
   display: flex;
   flex-wrap: wrap;
@@ -255,16 +276,33 @@ table {
   font-variant-numeric: tabular-nums;
 }
 
+/* Phase 7: text is left-aligned, numbers right-aligned (class "num"), so the
+   columns line up the same way in every table. The chart tables (time,
+   then numbers only) keep every column but the first on the right. */
 th,
 td {
-  padding: 4px 8px;
+  padding: 5px 10px;
   border-bottom: 1px solid var(--grid);
+  text-align: left;
+  vertical-align: top;
+}
+
+th.num,
+td.num,
+.chart-table th,
+.chart-table td {
   text-align: right;
 }
 
-th:first-child,
-td:first-child {
+.chart-table th:first-child,
+.chart-table td:first-child {
   text-align: left;
+}
+
+/* Data tables: tall enough for about ten rows, then they scroll. */
+.table-data {
+  height: auto;
+  max-height: 24rem;
 }
 
 thead th {
@@ -376,7 +414,7 @@ button.primary:disabled {
 }
 .node-sub {
   fill: var(--text-secondary);
-  font-size: 9px;
+  font-size: 10.5px;
 }
 .last-run dl {
   display: grid;

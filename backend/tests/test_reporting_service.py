@@ -180,6 +180,33 @@ def test_a_resolved_incident_gets_its_report_once(seeded):
     assert [r["incident_id"] for r in asyncio.run(svc.generate_due())] == [2]
 
 
+def test_the_automatic_report_waits_until_the_fix_has_finished(seeded):
+    """Found in Phase 7, on the running stack: the incident resolved 4 s after the
+    restart, the report was made 13 s later, and the fix (still being verified)
+    stayed "running" with no result in that report for ever. Now the report
+    waits for the action to finish, and shows how it really ended."""
+    def set_status(status, **fields):
+        def work(s):
+            action = s.get(repository.RemediationAction, 1)  # the fix for incident #1
+            action.status = status
+            for name, value in fields.items():
+                setattr(action, name, value)
+        asyncio.run(seeded.run(work))
+
+    set_status("running", finished_at=None)
+    clock = Clock(at(11))  # incident #1 resolved at 10:10:30
+    svc = make_reporting(seeded, clock=clock)
+    made = asyncio.run(svc.generate_due())
+    assert 1 not in [r["incident_id"] for r in made]  # not yet: its fix is running
+
+    set_status("succeeded", finished_at=at(11, 0, 30))
+    clock.now = at(11, 1)
+    made = asyncio.run(svc.generate_due())
+    assert [r["incident_id"] for r in made] == [1]
+    report = asyncio.run(svc.get(made[0]["id"]))
+    assert [a["status"] for a in report["data"]["remediation"]] == ["succeeded"]
+
+
 def test_old_incidents_are_not_reported_automatically(seeded):
     svc = make_reporting(seeded, clock=Clock(NOW + timedelta(days=5)))
     assert asyncio.run(svc.generate_due()) == []
