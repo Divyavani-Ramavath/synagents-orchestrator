@@ -193,6 +193,11 @@ class FakeDocker:
         self.on_restart: Callable[[str], None] | None = None  # e.g. "the fault is gone"
         # Phase 5
         self.images: dict[str, str] = {}  # local image tag -> image id
+        # Phase 7: image id -> what it contains (layers, env ...). An id not
+        # listed here contains something unique to that id, so two different
+        # ids differ unless a test says they hold the same content.
+        self.image_content: dict[str, dict] = {}
+        self.deleted_images: set[str] = set()
         self.on_start: Callable[[str], None] | None = None
         self.on_stop: Callable[[str], None] | None = None
 
@@ -232,8 +237,13 @@ class FakeDocker:
         self.calls.append((request.method, request.url.path))
         kind, name, operation = request.url.path.strip("/").split("/", 2)
         if kind == "images":
-            if request.method == "GET" and name in self.images:
-                return httpx.Response(200, json={"Id": self.images[name], "RepoTags": [name]})
+            # Looked up by tag (synagents-demo-app:v2) or by id (sha256:...).
+            image_id = self.images.get(name, name if name.startswith("sha256:") else None)
+            if request.method == "GET" and image_id and image_id not in self.deleted_images:
+                content = self.image_content.get(image_id) or {
+                    "RootFS": {"Layers": [f"layer-of-{image_id}"]}, "Config": {}}
+                tags = [t for t, i in self.images.items() if i == image_id]
+                return httpx.Response(200, json={"Id": image_id, "RepoTags": tags, **content})
             return httpx.Response(404, json={"message": f"No such image: {name}"})
         container = self.containers.get(name)
         if container is None:

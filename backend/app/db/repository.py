@@ -13,6 +13,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from .models import (
+    ACTIVE_STATUSES,
     DEPLOYMENT_ACTIVE_STATUSES,
     AgentAction,
     Deployment,
@@ -743,13 +744,23 @@ def resolved_incidents_without_report(session: Session, since: datetime, until: 
 
     An incident is skipped if it has a report that is ready or generating, or
     one that FAILED after `retry_before` (it is retried later, not every tick).
+
+    It is also skipped, for now, while a remediation action for it is still
+    proposed, approved or running. An incident usually resolves a few seconds
+    after its fix runs, while the fix is still being VERIFIED (about 30 s), and
+    a report made then would say "running" for ever, with no result. (Found in
+    Phase 7.) It is reported on the first tick after the action has finished.
     """
     reported = select(Report.incident_id).where(
         Report.report_type == "incident", Report.incident_id.is_not(None),
         or_(Report.status != "failed", Report.finished_at >= retry_before))
+    still_acting = select(RemediationAction.incident_id).where(
+        RemediationAction.source == "incident", RemediationAction.incident_id.is_not(None),
+        RemediationAction.status.in_(ACTIVE_STATUSES))
     return list(session.scalars(
         select(Incident.id).where(Incident.status == "resolved", Incident.resolved_at >= since,
-                                  Incident.resolved_at <= until, Incident.id.not_in(reported))
+                                  Incident.resolved_at <= until, Incident.id.not_in(reported),
+                                  Incident.id.not_in(still_acting))
         .order_by(Incident.id).limit(limit)))
 
 

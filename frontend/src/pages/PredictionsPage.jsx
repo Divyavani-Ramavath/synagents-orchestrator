@@ -91,6 +91,7 @@ export default function PredictionsPage() {
         <h2 id="risk-heading">Risk right now</h2>
         {prediction ? (
           <>
+            <ScoreAge source={current.data.source} createdAt={current.data.created_at} />
             <Overall overall={prediction.overall} anomaly={prediction.anomaly} />
             <div className="grid cards">
               {metrics.map((result) => (
@@ -137,6 +138,33 @@ export default function PredictionsPage() {
       </section>
     </>
   )
+}
+
+// When the score was made. A score saved before a backend restart, or one
+// older than a few runs, is labelled as such: it is never passed off as live.
+const STALE_AFTER_SECONDS = 60
+
+function ScoreAge({ source, createdAt }) {
+  if (!createdAt) return null
+  const at = new Date(createdAt)
+  const age = Math.round((Date.now() - at.getTime()) / 1000)
+  if (source === 'database') {
+    return (
+      <p className="note note-warning" role="status">
+        <strong>Saved score from {at.toLocaleTimeString()}</strong>, read back from the database
+        after the backend restarted. It is not live: the next orchestrator run makes a fresh one.
+      </p>
+    )
+  }
+  if (age > STALE_AFTER_SECONDS) {
+    return (
+      <p className="note note-warning" role="status">
+        <strong>This score is {age} seconds old</strong> (made at {at.toLocaleTimeString()}). The
+        orchestrator should score every few seconds: check the Orchestrator tab.
+      </p>
+    )
+  }
+  return <p className="subtitle">Scored at {at.toLocaleTimeString()} by the last orchestrator run.</p>
 }
 
 // The headline number, with the reason spelled out underneath it.

@@ -1,34 +1,41 @@
-# SynAgents Orchestrator - Phases 1-5
+# SynAgents Orchestrator - the WHOLE project (Phase 7)
 #
+# Start everything with ONE command, from the project folder:
+#     copy .env.example .env
+#     docker compose up -d --build
+# Then open the dashboard: http://localhost:5173 (FRONTEND_PORT in .env).
+#
+#   frontend       the React dashboard (nginx), which forwards /api to the backend
+#   backend        FastAPI + the LangGraph orchestrator and its five agents
 #   node-exporter  reads CPU/memory/disk/network counters from the Linux kernel
 #   prometheus     collects ("scrapes") those numbers every 5s and stores them
 #   grafana        draws dashboards from Prometheus
-#   postgres       stores snapshots, incidents, agent actions and events, and
-#                  (Phase 4) the paused approval workflows
-#   socket-proxy   (Phase 4) the ONLY way the backend can reach Docker, and it
-#                  allows just: read container/image details and logs, start,
-#                  restart, stop. It can NOT create, delete or exec anything.
+#   postgres       stores snapshots, incidents, agent actions, events, reports
+#                  and the paused approval workflows
+#   socket-proxy   the ONLY way the backend can reach Docker, and it allows
+#                  just: read container/image details and logs, start, restart,
+#                  stop. It can NOT create, delete or exec anything. It is not
+#                  published on this computer at all: only the backend reaches it.
 #   demo-v1/v2/v3-broken
-#                  (Phase 5) the demo app, one container per version, in the
-#                  "demo" profile. They are CREATED STOPPED:
-#                      docker compose --profile demo build
-#                      docker compose --profile demo up --no-start
-#                  and only the Deployment Agent starts/stops them, after a
-#                  human approves. (Phase 4's single "demo-app" became these.)
+#                  the demo app, one container per version. "up" creates and
+#                  starts all three; within 10 seconds the backend stops the
+#                  ones no deployment made live (v2 and v3-broken on a fresh
+#                  install), so exactly one version serves. After that only the
+#                  Deployment Agent starts/stops them, after a human approves.
 #
-# The FastAPI backend and React dashboard run outside Docker (see README).
 # Published ports are bound to 127.0.0.1, so only this computer can open them.
-# Ports and passwords come from .env (see .env.example); defaults apply without it.
+# Ports, passwords and the project name come from .env (see .env.example);
+# defaults apply without it. Two copies can run side by side if their .env
+# files use a different COMPOSE_PROJECT_NAME, different ports and a different
+# MONITORING_SUBNET (see "Running a second copy" in the README).
 
-name: synagents
+name: ${COMPOSE_PROJECT_NAME:-synagents}
 
 # Settings every demo-app version shares (a YAML anchor, merged in below with "<<:").
 x-demo-version: &demo-version
-  # Not started by "docker compose up -d": only created, then started by the
-  # Deployment Agent. See the comment at the top of this file.
-  profiles: ["demo"]
   # A version the agent started comes back after a Docker restart; one it
-  # stopped stays stopped.
+  # stopped stays stopped. (Phase 7: no profile any more, so the one
+  # "docker compose up" creates them; see the comment at the top.)
   restart: unless-stopped
   # The SIMULATED FAULT button makes real CPU load, so it is fenced in: half a
   # core, 128 MB of memory, at most 64 processes.
@@ -62,6 +69,8 @@ services:
       - --path.procfs=/host/proc
       - --path.sysfs=/host/sys
       - --path.rootfs=/rootfs
+      # On the Docker host's network, so the port must be free there.
+      - --web.listen-address=:${NODE_EXPORTER_PORT:-9100}
     # Read-only views of the host's kernel files and disks.
     volumes:
       - /proc:/host/proc:ro
@@ -71,10 +80,19 @@ services:
   prometheus:
     image: prom/prometheus:v3.17.0-busybox
     restart: unless-stopped
+    # Fill the two placeholders of prometheus.yml.template from .env, then
+    # start Prometheus with the result. ($$ = a literal $ for the shell.)
+    environment:
+      NODE_EXPORTER_PORT: ${NODE_EXPORTER_PORT:-9100}
+      CONTAINER_PREFIX: ${COMPOSE_PROJECT_NAME:-synagents}
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - --config.file=/etc/prometheus/prometheus.yml
-      - --storage.tsdb.path=/prometheus
-      - --storage.tsdb.retention.time=7d
+      - >-
+        sed -e "s/@NODE_EXPORTER_PORT@/$$NODE_EXPORTER_PORT/g"
+        -e "s/@PREFIX@/$$CONTAINER_PREFIX/g"
+        /etc/prometheus/prometheus.yml.template > /tmp/prometheus.yml &&
+        exec /bin/prometheus --config.file=/tmp/prometheus.yml
+        --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=7d
     volumes:
       - ./monitoring/prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus
@@ -86,7 +104,7 @@ services:
     # This line makes the name "node-exporter" point at the host side of our
     # network, which is the gateway address fixed at the bottom of this file.
     extra_hosts:
-      - "node-exporter:172.28.0.1"
+      - "node-exporter:${MONITORING_GATEWAY:-172.28.0.1}"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
       interval: 10s
@@ -164,13 +182,74 @@ services:
     read_only: true
     tmpfs:
       - /run
-    ports:
-      # Only this computer (the backend) can reach it. Never publish it wider.
-      - "127.0.0.1:${DOCKER_PROXY_PORT:-2375}:2375"
-    # Its own network with no other members, so no container (not even the
-    # demo-app) can talk to it. Only the backend on the host, through the port.
+    # Phase 7: NOT published on this computer. Its own network, whose only
+    # other member is the backend, so no other container (not even the
+    # demo-app) and nothing on this computer can talk to it.
     networks:
       - docker-proxy
+
+  # --- Phase 7: the backend and the dashboard, in Docker too ----------------------
+
+  backend:
+    build: ./backend
+    image: ${COMPOSE_PROJECT_NAME:-synagents}-backend:latest
+    restart: unless-stopped
+    # Every setting from .env (approver token, timings, report time zone ...).
+    env_file:
+      - path: .env
+        required: false
+    # ... except these, which differ inside Docker: services are reached by
+    # their names on the Docker networks, not through ports on 127.0.0.1.
+    environment:
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-synagents}
+      BACKEND_HOST: 0.0.0.0
+      BACKEND_LISTEN_PORT: "8000"
+      PROMETHEUS_URL: http://prometheus:9090
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      DOCKER_PROXY_URL: http://socket-proxy:2375
+      DEMO_HEALTH_VIA_NETWORK: "true"
+      DEMO_TEMP_DIR: /scratch
+      MODEL_PATH: /app/models/predictive.joblib
+    volumes:
+      # The trained model, kept on this computer so a rebuild does not lose it.
+      - ./backend/models:/app/models
+      # The one folder clean_temp_files may empty (the demo-app sees it too).
+      - ./demo/scratch:/scratch
+    # NO Docker socket here, on purpose: Docker is reached only through
+    # socket-proxy, on the docker-proxy network.
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    networks:
+      - default       # postgres
+      - monitoring    # prometheus, and the demo-app versions' /health
+      - docker-proxy  # socket-proxy
+    depends_on:
+      postgres:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
+      socket-proxy:
+        condition: service_started
+
+  frontend:
+    build: ./frontend
+    image: ${COMPOSE_PROJECT_NAME:-synagents}-frontend:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:8080"
+    networks:
+      - default  # nginx forwards /api/ to backend:8000
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    # Started after the backend, but it does not wait for it to be healthy:
+    # while the backend is down it shows "Cannot reach the backend API".
+    depends_on:
+      backend:
+        condition: service_started
 
   # --- Phase 5: one container per demo-app version --------------------------------
   # The settings they share are in x-demo-version at the top of this file.
@@ -180,8 +259,8 @@ services:
     build:
       context: ./demo/app
       args: {APP_VERSION: v1}
-    image: synagents-demo-app:v1
-    container_name: synagents-demo-v1
+    image: ${COMPOSE_PROJECT_NAME:-synagents}-demo-app:v1
+    container_name: ${COMPOSE_PROJECT_NAME:-synagents}-demo-v1
     labels:
       synagents.remediable: "true"   # Phase 4: the Remediation Agent may restart it
       synagents.deployable: "true"   # Phase 5: the Deployment Agent may start/stop it
@@ -194,8 +273,8 @@ services:
     build:
       context: ./demo/app
       args: {APP_VERSION: v2}
-    image: synagents-demo-app:v2
-    container_name: synagents-demo-v2
+    image: ${COMPOSE_PROJECT_NAME:-synagents}-demo-app:v2
+    container_name: ${COMPOSE_PROJECT_NAME:-synagents}-demo-v2
     labels:
       synagents.remediable: "true"
       synagents.deployable: "true"
@@ -210,8 +289,8 @@ services:
       # SIMULATED FAULT: this image is built broken ON PURPOSE. Its /health
       # answers 503, so deploying it really fails and is rolled back.
       args: {APP_VERSION: v3-broken, SIMULATED_FAULT: broken-health}
-    image: synagents-demo-app:v3-broken
-    container_name: synagents-demo-v3-broken
+    image: ${COMPOSE_PROJECT_NAME:-synagents}-demo-app:v3-broken
+    container_name: ${COMPOSE_PROJECT_NAME:-synagents}-demo-v3-broken
     labels:
       synagents.remediable: "true"
       synagents.deployable: "true"
@@ -220,13 +299,15 @@ services:
       - "127.0.0.1:${DEMO_V3_PORT:-8090}:8080"
 
 networks:
+  default: {}
   docker-proxy: {}
   monitoring:
     ipam:
       config:
         # Fixed so that prometheus can reach node-exporter at the gateway.
-        - subnet: 172.28.0.0/24
-          gateway: 172.28.0.1
+        # A second copy of the project needs a different one (.env).
+        - subnet: ${MONITORING_SUBNET:-172.28.0.0/24}
+          gateway: ${MONITORING_GATEWAY:-172.28.0.1}
 
 volumes:
   prometheus-data:

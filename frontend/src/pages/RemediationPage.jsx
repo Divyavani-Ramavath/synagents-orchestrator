@@ -44,7 +44,7 @@ export default function RemediationPage() {
       {settings && !settings.approvals_enabled && (
         <p className="note note-error" role="alert">
           <strong>Approvals are switched off:</strong> APPROVER_TOKEN is empty in .env. Set it and
-          restart the backend. Until then nothing disruptive can run.
+          apply it with <code>docker compose up -d backend</code>. Until then nothing disruptive can run.
         </p>
       )}
       {message && <p className="note" role="status">{message}</p>}

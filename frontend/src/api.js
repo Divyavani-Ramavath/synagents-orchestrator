@@ -24,7 +24,7 @@ async function getJson(path, signal, method = 'GET') {
     throw new ApiError({
       code: 'backend_unreachable',
       message: 'Cannot reach the backend API.',
-      hint: 'Start it from the backend folder with: python -m uvicorn app.main:app',
+      hint: 'Check it is running: docker compose ps backend (and docker compose logs backend).',
     })
   }
   if (!response.ok) {

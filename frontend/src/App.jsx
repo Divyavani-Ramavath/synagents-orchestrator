@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import MonitorPage from './pages/MonitorPage.jsx'
 import OrchestratorPage from './pages/OrchestratorPage.jsx'
 import PredictionsPage from './pages/PredictionsPage.jsx'
@@ -16,9 +16,27 @@ const PAGES = [
   ['reports', 'Reports', ReportsPage],
 ]
 
+// The open tab is kept in the address (#reports, ...), so refreshing the page
+// during a demo stays on the same tab, and a tab can be opened by its link.
+const fromHash = () => {
+  const id = window.location.hash.slice(1)
+  return PAGES.some(([page]) => page === id) ? id : 'monitor'
+}
+
 export default function App() {
-  const [active, setActive] = useState('monitor')
+  const [active, setActive] = useState(fromHash)
   const Page = PAGES.find(([id]) => id === active)[2]
+
+  useEffect(() => {
+    const onHash = () => setActive(fromHash())
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+
+  const open = (id) => {
+    setActive(id)
+    window.history.replaceState(null, '', `#${id}`)
+  }
 
   return (
     <main>
@@ -29,7 +47,7 @@ export default function App() {
             key={id}
             className={id === active ? 'tab tab-active' : 'tab'}
             aria-current={id === active ? 'page' : undefined}
-            onClick={() => setActive(id)}
+            onClick={() => open(id)}
           >
             {label}
           </button>

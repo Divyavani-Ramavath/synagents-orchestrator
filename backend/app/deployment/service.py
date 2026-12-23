@@ -32,7 +32,7 @@ from ..limits import CONTAINER_LIMITS
 from ..remediation.docker_client import DockerClient, DockerError, TargetNotFound
 from ..remediation.service import parse_time
 from . import versions
-from .checks import Facts, live_version, run_prechecks
+from .checks import Facts, live_version, run_prechecks, running_versions
 from .health import HealthProbe
 from .versions import APP, DEPLOYABLE_LABEL, VERSION_LABEL, VERSIONS, Version
 from .workflow import IN_FLIGHT, build_workflow
@@ -45,10 +45,27 @@ RESTART_REASON = ("The backend stopped while this deployment was in progress, so
 # The new version must use less than this share of its CPU limit (the
 # container_cpu WARNING limit), as measured by Prometheus.
 CPU_LIMIT = CONTAINER_LIMITS["container_cpu"][0]
+# The version that counts as live when no deployment has ever been recorded
+# (a fresh install). See reconcile().
+BASELINE_VERSION = "v1"
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def image_content(image: dict) -> tuple:
+    """What an image really contains, from Docker's GET /images/{name}/json.
+
+    Two builds of the same code give the same layers and settings, even when
+    their ids differ. A code change gives different layers, and v1 / v2 /
+    v3-broken differ in their environment (APP_VERSION) and labels.
+    """
+    config = image.get("Config") or {}
+    return (tuple((image.get("RootFS") or {}).get("Layers") or []),
+            tuple(config.get("Env") or []), tuple(config.get("Cmd") or []),
+            tuple(config.get("Entrypoint") or []),
+            tuple(sorted((config.get("Labels") or {}).items())))
 
 
 # --- errors the API turns into clear HTTP answers ----------------------------
@@ -162,6 +179,23 @@ class DeploymentService:
             return False
         return bool((info.get("State") or {}).get("Running"))
 
+    async def _same_content(self, old_image_id: str, current: dict) -> bool:
+        """Was the container made from the same CONTENT as the image the tag has now?
+
+        Comparing image ids is not enough (found in Phase 7): with Docker
+        Desktop's containerd image store, every build adds a provenance record
+        with a time stamp, so `docker compose up -d --build` gives the tag a new
+        id even when nothing changed. Compose rightly keeps the container (its
+        content is the same), and the id check then called every version "an
+        OLDER build" and blocked every deployment. What matters is what the
+        container runs: its layers, environment, command and labels.
+        """
+        try:
+            old = await self.docker.image(old_image_id)
+        except TargetNotFound:
+            return False  # the old image is gone, so it cannot be compared: rebuild
+        return image_content(old) == image_content(current)
+
     async def gather(self, kind: str, target: Version | None, *, no_target_reason: str = "",
                      risk: float | None = None, risk_reason: str = "") -> Facts:
         """Everything the pre-checks judge, read fresh from Docker and the database."""
@@ -172,7 +206,11 @@ class DeploymentService:
             facts.legacy_running = await self._legacy_running()
             if target is not None:
                 try:
-                    facts.image_id = (await self.docker.image(target.image)).get("Id")
+                    image = await self.docker.image(target.image)
+                    facts.image_id = image.get("Id")
+                    made_from = (facts.containers.get(target.container) or {}).get("image_id")
+                    if made_from and made_from != facts.image_id:
+                        facts.image_stale = not await self._same_content(made_from, image)
                 except TargetNotFound as exc:
                     facts.image_error = f"{exc.message} {exc.hint}".strip()
         except DockerError as exc:
@@ -364,6 +402,74 @@ class DeploymentService:
         for deployment_id in await self.db.run(repository.unfinished_deployments):
             if deployment_id not in self._driving:
                 await self.drive(deployment_id)
+        await self.reconcile()
+
+    async def reconcile(self) -> list[str]:
+        """Stop demo versions that Docker Compose started but no deployment made live.
+
+        `docker compose up -d` starts EVERY demo container it has created, so
+        right after it v1, v2 and v3-broken all run, and nothing is clearly
+        live. This puts back the state the deployment history records:
+          * the last finished deployment SUCCEEDED -> its new version is live;
+          * it was ROLLED BACK                     -> its old version is live;
+          * nothing was ever deployed              -> the baseline, v1, is live.
+        Every other running version is stopped (never deleted). It changes
+        nothing while a deployment is in progress (two versions run then, on
+        purpose), after a FAILED rollback (a human must look), or when the
+        version to keep is not running. Returns the containers it stopped.
+        """
+        # Docker first, then the database: a deployment cannot start while two
+        # versions run (pre-check "at most one version running"), so if none is
+        # in progress after this read, the running ones are not part of one.
+        try:
+            containers = await self.containers()
+        except DockerError:
+            return []  # the Deployments page already says Docker is unavailable
+        running = running_versions(containers)
+        if len(running) <= 1:
+            return []
+        active, last = await self.db.run(lambda s: (
+            repository.active_deployment(s, APP), repository.last_finished_deployment(s, APP)))
+        if active is not None:
+            return []
+        if last is None:
+            keep = BASELINE_VERSION
+            why = f"No deployment is recorded yet, so the baseline {keep} stays live."
+        elif last["status"] == "succeeded":
+            keep = last["to_version"]
+            why = f"Deployment #{last['id']} made {keep} live."
+        elif last["status"] == "rolled_back":
+            keep = last["from_version"]
+            why = f"Deployment #{last['id']} was rolled back to {keep or 'nothing'}."
+        else:
+            return []  # the last rollback FAILED: leave it to a human
+        if keep is not None and keep not in running:
+            return []
+        stopped = []
+        for name in running:
+            if name == keep:
+                continue
+            version = VERSIONS[name]
+            try:
+                await self.docker.stop(version.container)
+            except DockerError as exc:
+                log.warning("Could not stop %s: %s", version.container, exc.message)
+                continue
+            stopped.append(version.container)
+        if stopped:
+            def work(s):
+                for container in stopped:
+                    repository.resolve_open_incidents(
+                        s, f"{container} was stopped: no deployment made it live.",
+                        target=container)
+                repository.deploy_audit(
+                    s, None, "warning",
+                    f"Stopped {', '.join(stopped)}: running, but no deployment made "
+                    f"{'them' if len(stopped) > 1 else 'it'} live (docker compose up starts "
+                    f"every demo container). {why} Nothing was deployed.",
+                    {"stopped": stopped, "kept": keep, "running_before": running})
+            await self.db.run(work)
+        return stopped
 
     def start(self) -> None:
         if self._loop_task is None:

@@ -419,13 +419,32 @@ class OrchestratorService:
 
     async def current_predictions(self) -> dict[str, Any]:
         """The newest prediction: from the last run, or the database after a restart."""
-        if self._last_run and self._last_run["state"].get("prediction"):
-            run = self._last_run
+        run = self._last_run
+        if run and run["state"].get("prediction"):
             return {
                 "source": "last_run",
                 "run_id": run["run_id"],
                 "created_at": run["finished_at"],
                 "prediction": run["state"]["prediction"],
+            }
+        if run is not None:
+            # A run HAS happened since the backend started, and it could not
+            # score (e.g. Prometheus is down). Answering with the last STORED
+            # score would show old data as current: the Predictive Agent itself
+            # refuses to do that. (Found in Phase 7: with Prometheus stopped, the
+            # dashboard kept showing "Risk right now 24/100".)
+            why = ((run.get("monitoring_error") or {}).get("message")
+                   or (run.get("error") or {}).get("message")
+                   or "The Predictive Agent did not produce a score.")
+            return {
+                "source": None,
+                "run_id": run["run_id"],
+                "created_at": None,
+                "prediction": None,
+                "run_finished_at": run["finished_at"],
+                "message": ("No current risk score: the last orchestrator run "
+                            f"could not make one. {why} Older scores "
+                            "are in the history; none is shown as current."),
             }
         rows = await self._db.run(repository.latest_predictions)
         if not rows:

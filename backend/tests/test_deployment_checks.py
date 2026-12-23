@@ -37,6 +37,19 @@ def test_all_checks_pass_for_a_normal_deployment():
     assert len(checks) == 11  # every check is listed, passed ones included
 
 
+def test_a_container_from_an_older_build_is_not_ready():
+    """The service decides whether the CONTENT differs (Phase 7); the check judges it."""
+    problems = failed(run_prechecks(facts(image_stale=True), 60))
+    assert "OLDER build" in problems["container is ready"]
+    assert "--force-recreate demo-v2" in problems["container is ready"]
+
+
+def test_a_different_image_id_alone_is_not_an_older_build():
+    """Ids differ after every rebuild on Docker Desktop; only content counts."""
+    checks = run_prechecks(facts(image_id="sha256:rebuilt", image_stale=False), 60)
+    assert failed(checks) == {}
+
+
 def test_risk_exactly_at_the_limit_is_blocked():
     assert "at or above the limit 60" in failed(run_prechecks(facts(risk=60.0), 60))[
         "predicted risk below the limit"]

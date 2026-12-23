@@ -56,7 +56,7 @@ export default function DeploymentsPage() {
       {data && !data.approvals_enabled && (
         <p className="note note-error" role="alert">
           <strong>Approvals are switched off:</strong> APPROVER_TOKEN is empty in .env. Set it and
-          restart the backend. Until then nothing can be deployed.
+          apply it with <code>docker compose up -d backend</code>. Until then nothing can be deployed.
         </p>
       )}
       {data?.docker_error && <ErrorNote error={data.docker_error} />}

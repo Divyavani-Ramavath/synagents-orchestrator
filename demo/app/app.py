@@ -39,6 +39,8 @@ Standard library only: no pip install, a tiny image, nothing to go wrong.
 import json
 import multiprocessing
 import os
+import signal
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -63,6 +65,11 @@ _lock = threading.Lock()
 
 def _busy_loop(seconds: int) -> None:
     """Burn CPU until told to stop or until `seconds` have passed."""
+    # A forked worker inherits the parent's SIGTERM handler (on_sigterm), which
+    # would swallow the SIGTERM that stop_fault() sends with terminate(): the
+    # load then kept running until FAULT_MAX_SECONDS. (Found in Phase 7.) So
+    # the worker goes back to the default: SIGTERM ends it at once.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         pass
@@ -90,6 +97,8 @@ def stop_fault() -> bool:
         alive = [p for p in procs if p and p.is_alive()]
         for p in alive:
             p.terminate()
+        for p in alive:
+            p.join(timeout=2)  # reap it, so no zombie process is left behind
         _fault.update(process=None, others=[], started=None)
         if alive:
             print("SIMULATED FAULT stopped by hand", flush=True)
@@ -246,7 +255,20 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)  # keep the logs readable
 
 
+def on_sigterm(_signum=None, _frame=None) -> None:
+    """`docker stop` (and restart) sends SIGTERM: stop the fault, then exit at once.
+
+    Found in Phase 7: as PID 1 in its container, Python IGNORES SIGTERM unless
+    it installs a handler, so every stop waited Docker's full 10-second grace
+    period and ended with SIGKILL (exit code 137). That made every deployment,
+    rollback and restart 10 seconds slower than it needs to be.
+    """
+    stop_fault()
+    sys.exit(0)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, on_sigterm)
     print(f"demo-app {APP_VERSION} listening on :{PORT} "
           f"(container CPU limit {cpu_limit_cores():.2f} cores)"
           + (" - SIMULATED FAULT: /health will answer 503" if BROKEN_HEALTH else ""), flush=True)

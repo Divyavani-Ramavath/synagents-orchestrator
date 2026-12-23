@@ -251,6 +251,26 @@ def test_prometheus_down_makes_no_prediction_rather_than_a_made_up_one(prometheu
     assert "monitoring failed" in actions["predict"]["details"]["note"]
 
 
+def test_an_old_score_is_never_shown_as_current_while_prometheus_is_down(prometheus):
+    """Found in Phase 7 on the running stack: after Prometheus stopped, the
+    newest run could not score, and /api/predictions/current answered with the
+    last STORED score (source "database"), shown as "Risk right now"."""
+    run()  # a normal run: a score is made and stored
+    assert client.get("/api/predictions/current").json()["source"] == "last_run"
+
+    prometheus.down = True
+    run()  # this run cannot score
+    body = client.get("/api/predictions/current").json()
+    assert body["prediction"] is None
+    assert body["source"] is None
+    assert "No current risk score" in body["message"]
+    assert "Prometheus" in body["message"]  # says why
+
+    prometheus.down = False
+    run()
+    assert client.get("/api/predictions/current").json()["source"] == "last_run"
+
+
 def test_the_new_endpoints_report_a_database_outage_clearly():
     app.dependency_overrides[get_db] = unreachable_postgres
     for path in ["/api/predictions/history", "/api/predicted-incidents"]:
