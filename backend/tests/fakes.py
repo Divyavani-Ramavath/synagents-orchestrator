@@ -5,10 +5,14 @@ Docker. Nothing here is used by the application itself.
   - FakePrometheus: answers queries with numbers the test chooses.
   - sqlite_db(): a throw-away in-memory database (the app uses PostgreSQL).
   - snapshots()/seed(): made-up metric history for the Phase 3 model tests.
+  - FakeDocker: a pretend Docker API (Phase 4). Nothing is ever restarted.
+  - FakeDemoApps: pretend demo-app versions answering /health (Phase 5).
+    "v3-broken" answers 503, like the real SIMULATED FAULT image.
 """
 
 import asyncio
 import random
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -16,6 +20,7 @@ import httpx
 
 from app.agents.monitoring import MonitoringAgent, PrometheusClient
 from app.db import Database, Incident, MetricsSnapshot
+from app.remediation.docker_client import DockerClient
 
 
 def _success(result):
@@ -28,11 +33,26 @@ class FakePrometheus:
     def __init__(self, cpu=10.0, memory=20.0, disk=30.0):
         self.cpu, self.memory, self.disk = cpu, memory, disk
         self.down = False  # True = connection refused
+        # Phase 4: per-container CPU, in percent of the container's own limit.
+        # A name missing from the dict = that container is not being scraped.
+        self.containers: dict[str, float] = {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
             raise httpx.ConnectError("connection refused")
         query = request.url.params["query"]
+        if query.startswith("up{"):
+            # Phase 5: "is this container being scraped?" = it is in .containers.
+            wanted = re.search(r'container="([^"]+)"', query).group(1)
+            return _success([{"metric": {"container": wanted}, "value": [0, "1"]}]
+                            if wanted in self.containers else [])
+        if "synagents_container_cpu" in query:
+            wanted = re.search(r'container="([^"]+)"', query)
+            return _success([
+                {"metric": {"container": name}, "value": [0, str(value)]}
+                for name, value in self.containers.items()
+                if wanted is None or wanted.group(1) == name
+            ])
         if query.startswith("node_uname_info"):
             labels = {"nodename": "test-host", "sysname": "Linux", "release": "6.0"}
             return _success([{"metric": labels, "value": [0, "1"]}])
@@ -154,3 +174,146 @@ def lifelike(count: int, spike_from: int | None = None, seed: int = 1, step_seco
         cpu=lambda i: cpu[i], memory=lambda i: memory[i], disk=lambda i: disk[i],
         network=lambda i: network[i], load=lambda i: load[i],
     )
+
+
+# --- SIMULATED Docker, for the Phase 4 remediation tests ----------------------
+
+
+class FakeDocker:
+    """A pretend Docker Engine API behind the real DockerClient.
+
+    It answers the same paths the socket proxy forwards, and records every
+    call, so a test can prove that a blocked action never reached Docker.
+    """
+
+    def __init__(self):
+        self.containers: dict[str, dict] = {}
+        self.down = False  # True = the socket proxy is not running
+        self.calls: list[tuple[str, str]] = []
+        self.on_restart: Callable[[str], None] | None = None  # e.g. "the fault is gone"
+        # Phase 5
+        self.images: dict[str, str] = {}  # local image tag -> image id
+        self.on_start: Callable[[str], None] | None = None
+        self.on_stop: Callable[[str], None] | None = None
+
+    def add(self, name: str, remediable: bool = True, service: str = "demo-app",
+            image: str = "synagents-demo-app:latest", labels: dict | None = None,
+            running: bool = True, image_id: str | None = None) -> None:
+        all_labels = {"com.docker.compose.service": service, **(labels or {})}
+        if remediable:
+            all_labels["synagents.remediable"] = "true"
+        self.containers[name] = {"labels": all_labels, "image": image, "running": running,
+                                 "image_id": image_id or f"sha256:{image}",
+                                 "started_at": "2026-01-01T00:00:00.123456789Z"}
+
+    def add_demo_versions(self, live: str | None = "v1") -> None:
+        """The three Phase 5 version containers, as docker-compose.yml creates them."""
+        for version in ("v1", "v2", "v3-broken"):
+            tag = f"synagents-demo-app:{version}"
+            self.images[tag] = f"sha256:{version}"
+            self.add(f"synagents-demo-{version}", service=f"demo-{version}", image=tag,
+                     running=version == live, image_id=f"sha256:{version}",
+                     labels={"synagents.deployable": "true", "synagents.version": version})
+
+    def starts(self) -> list[str]:
+        return [path.split("/")[2] for method, path in self.calls
+                if method == "POST" and path.endswith("/start")]
+
+    def stops(self) -> list[str]:
+        return [path.split("/")[2] for method, path in self.calls
+                if method == "POST" and path.endswith("/stop")]
+
+    def mutations(self) -> list[tuple[str, str]]:
+        return [c for c in self.calls if c[0] == "POST"]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("connection refused")
+        self.calls.append((request.method, request.url.path))
+        kind, name, operation = request.url.path.strip("/").split("/", 2)
+        if kind == "images":
+            if request.method == "GET" and name in self.images:
+                return httpx.Response(200, json={"Id": self.images[name], "RepoTags": [name]})
+            return httpx.Response(404, json={"message": f"No such image: {name}"})
+        container = self.containers.get(name)
+        if container is None:
+            return httpx.Response(404, json={"message": f"No such container: {name}"})
+        if request.method == "GET" and operation == "json":
+            return httpx.Response(200, json={
+                "Name": f"/{name}", "RestartCount": 0, "Image": container["image_id"],
+                "Config": {"Labels": container["labels"], "Image": container["image"]},
+                "State": {"Running": container["running"],
+                          "Status": "running" if container["running"] else "exited",
+                          "StartedAt": container["started_at"]},
+            })
+        if request.method == "GET" and operation == "logs":
+            text = b"SIMULATED log line\n"
+            return httpx.Response(200, content=bytes([1, 0, 0, 0]) + len(text).to_bytes(4, "big") + text)
+        if request.method == "POST" and operation == "restart":
+            container["running"] = True
+            container["started_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            if self.on_restart:
+                self.on_restart(name)
+            return httpx.Response(204)
+        if request.method == "POST" and operation == "stop":
+            if not container["running"]:
+                return httpx.Response(304)  # real Docker: "already stopped"
+            container["running"] = False
+            if self.on_stop:
+                self.on_stop(name)
+            return httpx.Response(204)
+        if request.method == "POST" and operation == "start":
+            if container["running"]:
+                return httpx.Response(304)  # real Docker: "already started"
+            container["running"] = True
+            container["started_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            if self.on_start:
+                self.on_start(name)
+            return httpx.Response(204)
+        return httpx.Response(403, text="Forbidden by the (fake) socket proxy")
+
+    def client(self) -> DockerClient:
+        http = httpx.AsyncClient(base_url="http://docker.test", transport=httpx.MockTransport(self))
+        return DockerClient(http)
+
+
+# --- SIMULATED demo-app versions, for the Phase 5 deployment tests -------------
+
+
+class FakeDemoApps:
+    """Pretend demo-app versions answering GET http://127.0.0.1:<port>/health.
+
+    A version answers only while its (fake) container is running, exactly like
+    the real one. Its answer depends on the sets below, which a test changes:
+      broken     answers 503 (default: v3-broken, like the real SIMULATED FAULT)
+      hanging    never answers (to test the verification time limit)
+    """
+
+    def __init__(self, docker: FakeDocker):
+        from app.deployment.versions import VERSIONS
+
+        self.docker = docker
+        self.by_port = {v.port: v for v in VERSIONS.values()}
+        self.broken: set[str] = {"v3-broken"}
+        self.hanging: set[str] = set()
+        self.requests: list[str] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        version = self.by_port.get(request.url.port)
+        if version is None:
+            raise httpx.ConnectError("nothing listens on that port")
+        self.requests.append(version.version)
+        container = self.docker.containers.get(version.container) or {}
+        if not container.get("running"):
+            raise httpx.ConnectError("connection refused (container not running)")
+        if version.version in self.hanging:
+            await asyncio.sleep(30)
+        if version.version in self.broken:
+            return httpx.Response(503, json={"status": "failing", "version": version.version,
+                                             "error": "SIMULATED FAULT (test)"})
+        return httpx.Response(200, json={"status": "ok", "version": version.version})
+
+    def probe(self):
+        from app.deployment.health import HealthProbe
+
+        return HealthProbe(httpx.AsyncClient(transport=httpx.MockTransport(self)))

@@ -2,12 +2,18 @@ import { useState } from 'react'
 import MonitorPage from './pages/MonitorPage.jsx'
 import OrchestratorPage from './pages/OrchestratorPage.jsx'
 import PredictionsPage from './pages/PredictionsPage.jsx'
+import RemediationPage from './pages/RemediationPage.jsx'
+import DeploymentsPage from './pages/DeploymentsPage.jsx'
+import ReportsPage from './pages/ReportsPage.jsx'
 
 // No router library is needed for a few pages: a tab simply picks which to show.
 const PAGES = [
   ['monitor', 'System monitor', MonitorPage],
   ['orchestrator', 'Orchestrator', OrchestratorPage],
   ['predictions', 'Predictions', PredictionsPage],
+  ['remediation', 'Remediation', RemediationPage],
+  ['deployments', 'Deployments', DeploymentsPage],
+  ['reports', 'Reports', ReportsPage],
 ]
 
 export default function App() {

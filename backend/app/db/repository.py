@@ -1,21 +1,28 @@
 """Every SQL query in one place. Each function takes an open Session.
 
+(The one exception is Phase 6's report figures, in reporting/queries.py, kept
+next to the report so that each number can be traced to its query.)
+
 Rows are returned as plain dicts, so the orchestrator and the API never touch
 ORM objects (which would need an open session to read).
 """
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from .models import (
+    DEPLOYMENT_ACTIVE_STATUSES,
     AgentAction,
+    Deployment,
     Event,
     Incident,
     MetricsSnapshot,
     PredictedIncident,
     Prediction,
+    RemediationAction,
+    Report,
 )
 
 
@@ -33,6 +40,7 @@ def incident_to_dict(row: Incident) -> dict:
         "id": row.id,
         "severity": row.severity,
         "metric": row.metric,
+        "target": row.target,
         "value": row.value,
         "threshold": row.threshold,
         "status": row.status,
@@ -138,8 +146,13 @@ def all_snapshots(session: Session, limit: int = 50_000) -> list[dict]:
 
 
 def all_incidents_for_training(session: Session) -> list[dict]:
-    """Every incident, as the labels for evaluating the model."""
-    rows = session.scalars(select(Incident).order_by(Incident.opened_at))
+    """Every incident, as the labels for evaluating the model.
+
+    A failed deployment (metric "deployment", Phase 5) is left out: it is a
+    bad release, not something the machine's metrics could have predicted.
+    """
+    rows = session.scalars(
+        select(Incident).where(Incident.metric != "deployment").order_by(Incident.opened_at))
     return [incident_to_dict(r) for r in rows]
 
 
@@ -247,3 +260,508 @@ def latest_event(session: Session, source: str, message: str) -> dict | None:
         .limit(1)
     ).first()
     return None if row is None else {"created_at": _iso(row.created_at), "details": row.details}
+
+
+# --- Phase 4: remediation actions ----------------------------------------------
+#
+# Every status change goes through transition(). It is a "compare and set": the
+# UPDATE only matches if the row is STILL in one of the expected statuses. Two
+# clicks on Approve both send the UPDATE, but only the first one matches; the
+# second finds the row already "approved" and changes nothing. That is what
+# makes a double click run the action once, even across two backend processes.
+
+
+def remediation_action_to_dict(row: RemediationAction) -> dict:
+    return {
+        "id": row.id,
+        "source": row.source,
+        "incident_id": row.incident_id,
+        "metric": row.metric,
+        "playbook_id": row.playbook_id,
+        "action": row.action,
+        "target": row.target,
+        "read_only": row.read_only,
+        "reason": row.reason,
+        "risk": row.risk,
+        "expected_effect": row.expected_effect,
+        "attempt": row.attempt,
+        "recover_below": row.recover_below,
+        "dry_run": row.dry_run,
+        "status": row.status,
+        "approver": row.approver,
+        "decision_note": row.decision_note,
+        "proposed_at": _iso(row.proposed_at),
+        "expires_at": _iso(row.expires_at),
+        "decided_at": _iso(row.decided_at),
+        "started_at": _iso(row.started_at),
+        "executed_at": _iso(row.executed_at),
+        "finished_at": _iso(row.finished_at),
+        "metrics_before": row.metrics_before,
+        "metrics_after": row.metrics_after,
+        "result": row.result,
+        "verification": row.verification,
+        "error": row.error,
+    }
+
+
+def audit(session: Session, action_id: int, level: str, message: str, details: dict) -> None:
+    """One line in the events table for every change to an action."""
+    session.add(Event(
+        created_at=datetime.now(timezone.utc), run_id=None, level=level, source="remediate",
+        message=message, details={"action_id": action_id, **details},
+    ))
+
+
+def create_remediation_action(session: Session, fields: dict) -> dict:
+    """Insert a proposal. The partial unique index refuses a second active one
+    for the same incident (raised as DatabaseError code "conflict")."""
+    row = RemediationAction(status="proposed", **fields)
+    session.add(row)
+    session.flush()  # assigns row.id, and runs the unique check now
+    audit(session, row.id, "warning" if not row.read_only else "info",
+          f"Proposed {row.action} on {row.target} (#{row.id}, risk {row.risk}).",
+          {"to": "proposed", "reason": row.reason, "dry_run": row.dry_run})
+    return remediation_action_to_dict(row)
+
+
+def get_remediation_action(session: Session, action_id: int) -> dict | None:
+    row = session.get(RemediationAction, action_id)
+    return None if row is None else remediation_action_to_dict(row)
+
+
+def list_remediation_actions(session: Session, status: str | None, limit: int) -> list[dict]:
+    query = select(RemediationAction).order_by(RemediationAction.id.desc()).limit(limit)
+    if status:
+        query = query.where(RemediationAction.status == status)
+    return [remediation_action_to_dict(r) for r in session.scalars(query)]
+
+
+def pending_remediation_actions(session: Session) -> list[dict]:
+    """Proposals waiting for a human, oldest first (the first to expire)."""
+    rows = session.scalars(
+        select(RemediationAction)
+        .where(RemediationAction.status == "proposed", RemediationAction.read_only.is_(False))
+        .order_by(RemediationAction.expires_at)
+    )
+    return [remediation_action_to_dict(r) for r in rows]
+
+
+def remediation_history(session: Session, keys: list[tuple[str, int]]) -> list[dict]:
+    """Every action ever made for these (source, incident_id) pairs."""
+    if not keys:
+        return []
+    ids = {incident_id for _, incident_id in keys}
+    rows = session.scalars(
+        select(RemediationAction)
+        .where(RemediationAction.incident_id.in_(ids))
+        .order_by(RemediationAction.id)
+    )
+    wanted = set(keys)
+    return [remediation_action_to_dict(r) for r in rows if (r.source, r.incident_id) in wanted]
+
+
+def last_action_end_by_target(session: Session) -> dict[str, str]:
+    """For the cooldown: when the newest finished action on each target ended."""
+    rows = session.execute(
+        select(RemediationAction.target, func.max(RemediationAction.finished_at))
+        .where(RemediationAction.finished_at.is_not(None))
+        .group_by(RemediationAction.target)
+    )
+    return {target: _iso(ended) for target, ended in rows}
+
+
+def active_target_actions(session: Session) -> dict[str, int]:
+    """Targets that already have an active disruptive action: target -> action id."""
+    rows = session.execute(
+        select(RemediationAction.target, RemediationAction.id).where(
+            RemediationAction.status.in_(("proposed", "approved", "running")),
+            RemediationAction.read_only.is_(False),
+        )
+    )
+    return {target: action_id for target, action_id in rows}
+
+
+def transition(
+    session: Session,
+    action_id: int,
+    expected: tuple[str, ...],
+    new_status: str,
+    *,
+    not_expired_at: datetime | None = None,
+    audit_message: str | None = None,
+    audit_level: str = "info",
+    **fields,
+) -> dict | None:
+    """Move an action to `new_status`, but ONLY if it is in `expected` now.
+
+    Returns the updated row, or None when the row was not in an expected status
+    (someone else got there first). `not_expired_at` adds "and it has not
+    expired yet", so an approval can never land on an expired proposal.
+    """
+    query = (
+        update(RemediationAction)
+        .where(RemediationAction.id == action_id, RemediationAction.status.in_(expected))
+        .values(status=new_status, **fields)
+    )
+    if not_expired_at is not None:
+        query = query.where(RemediationAction.expires_at > not_expired_at)
+    if session.execute(query).rowcount != 1:
+        return None
+    row = session.get(RemediationAction, action_id)
+    session.refresh(row)
+    audit(session, action_id, audit_level,
+          audit_message or f"Action #{action_id} ({row.action} on {row.target}) is now {new_status}.",
+          {"to": new_status, "from": list(expected),
+           **{k: v for k, v in fields.items() if k in ("approver", "decision_note", "error")}})
+    return remediation_action_to_dict(row)
+
+
+def update_remediation_fields(session: Session, action_id: int, **fields) -> None:
+    """Save extra details (metrics, results) without changing the status."""
+    session.execute(
+        update(RemediationAction).where(RemediationAction.id == action_id).values(**fields)
+    )
+
+
+def overdue_proposals(session: Session, now: datetime) -> list[int]:
+    rows = session.scalars(
+        select(RemediationAction.id).where(
+            RemediationAction.status == "proposed", RemediationAction.expires_at <= now
+        )
+    )
+    return list(rows)
+
+
+def unfinished_actions(session: Session) -> list[int]:
+    """Approved or running: work that must be carried on (e.g. after a restart)."""
+    rows = session.scalars(
+        select(RemediationAction.id)
+        .where(RemediationAction.status.in_(("approved", "running")))
+        .order_by(RemediationAction.id)
+    )
+    return list(rows)
+
+
+def resolve_incident(session: Session, incident_id: int, value: float, note: str) -> bool:
+    """Close an incident because a VERIFIED fix brought its metric back."""
+    row = session.get(Incident, incident_id)
+    if row is None or row.status != "open":
+        return False
+    row.value, row.status, row.resolved_at = value, "resolved", datetime.now(timezone.utc)
+    session.add(Event(
+        created_at=row.resolved_at, run_id=None, level="info", source="remediate",
+        message=note, details={"incident_id": incident_id, "value": value},
+    ))
+    return True
+
+
+# --- Phase 5: deployments --------------------------------------------------------
+#
+# Same compare-and-set idea as the remediation actions above: every status
+# change is an UPDATE ... WHERE status IN (expected), so only one caller can
+# make each move, and every move writes one audit line to the events table.
+
+
+def deployment_to_dict(row: Deployment) -> dict:
+    return {
+        "id": row.id,
+        "app": row.app,
+        "kind": row.kind,
+        "from_version": row.from_version,
+        "to_version": row.to_version,
+        "status": row.status,
+        "requested_by": row.requested_by,
+        "reason": row.reason,
+        "approver": row.approver,
+        "decision_note": row.decision_note,
+        "prechecks": row.prechecks,
+        "health_results": row.health_results or [],
+        "metrics": row.metrics,
+        "rollback_reason": row.rollback_reason,
+        "error": row.error,
+        "incident_id": row.incident_id,
+        "requested_at": _iso(row.requested_at),
+        "expires_at": _iso(row.expires_at),
+        "decided_at": _iso(row.decided_at),
+        "deploy_started_at": _iso(row.deploy_started_at),
+        "verify_started_at": _iso(row.verify_started_at),
+        "rollback_started_at": _iso(row.rollback_started_at),
+        "finished_at": _iso(row.finished_at),
+    }
+
+
+def deploy_audit(session: Session, deployment_id: int | None, level: str, message: str,
+                 details: dict) -> None:
+    """One line in the events table (source "deploy") for every change."""
+    session.add(Event(
+        created_at=datetime.now(timezone.utc), run_id=None, level=level, source="deploy",
+        message=message, details={"deployment_id": deployment_id, **details},
+    ))
+
+
+def create_deployment(session: Session, fields: dict) -> dict:
+    """Insert a request. The partial unique index refuses a second active one
+    for the same app (raised as DatabaseError code "conflict")."""
+    row = Deployment(status="requested", **fields)
+    session.add(row)
+    session.flush()  # assigns row.id, and runs the unique check now
+    what = "Rollback" if row.kind == "rollback" else "Deployment"
+    deploy_audit(session, row.id, "warning",
+                 f"{what} #{row.id} requested by {row.requested_by}: "
+                 f"{row.from_version or 'nothing'} -> {row.to_version}. Awaiting approval.",
+                 {"to": "requested", "reason": row.reason})
+    return deployment_to_dict(row)
+
+
+def get_deployment(session: Session, deployment_id: int) -> dict | None:
+    row = session.get(Deployment, deployment_id)
+    return None if row is None else deployment_to_dict(row)
+
+
+def list_deployments(session: Session, limit: int) -> list[dict]:
+    rows = session.scalars(select(Deployment).order_by(Deployment.id.desc()).limit(limit))
+    return [deployment_to_dict(r) for r in rows]
+
+
+def active_deployment(session: Session, app: str) -> dict | None:
+    """The one deployment of `app` that is still in progress, if any."""
+    row = session.scalars(
+        select(Deployment)
+        .where(Deployment.app == app, Deployment.status.in_(DEPLOYMENT_ACTIVE_STATUSES))
+        .order_by(Deployment.id.desc()).limit(1)
+    ).first()
+    return None if row is None else deployment_to_dict(row)
+
+
+def last_finished_deployment(session: Session, app: str) -> dict | None:
+    """The newest deployment that ended (any outcome): what happened last."""
+    row = session.scalars(
+        select(Deployment)
+        .where(Deployment.app == app, Deployment.status.in_(("succeeded", "rolled_back", "failed")))
+        .order_by(Deployment.id.desc()).limit(1)
+    ).first()
+    return None if row is None else deployment_to_dict(row)
+
+
+def last_success_to(session: Session, app: str, version: str) -> dict | None:
+    """The newest SUCCESSFUL deployment that made `version` live.
+
+    Its from_version is what was live before, i.e. what a rollback goes back to.
+    """
+    row = session.scalars(
+        select(Deployment)
+        .where(Deployment.app == app, Deployment.status == "succeeded",
+               Deployment.to_version == version)
+        .order_by(Deployment.id.desc()).limit(1)
+    ).first()
+    return None if row is None else deployment_to_dict(row)
+
+
+def deployment_transition(
+    session: Session,
+    deployment_id: int,
+    expected: tuple[str, ...],
+    new_status: str,
+    *,
+    not_expired_at: datetime | None = None,
+    audit_message: str | None = None,
+    audit_level: str = "info",
+    **fields,
+) -> dict | None:
+    """Move a deployment to `new_status`, but ONLY if it is in `expected` now.
+
+    Returns the updated row, or None if someone else got there first.
+    """
+    query = (
+        update(Deployment)
+        .where(Deployment.id == deployment_id, Deployment.status.in_(expected))
+        .values(status=new_status, **fields)
+    )
+    if not_expired_at is not None:
+        query = query.where(Deployment.expires_at > not_expired_at)
+    if session.execute(query).rowcount != 1:
+        return None
+    row = session.get(Deployment, deployment_id)
+    session.refresh(row)
+    deploy_audit(session, deployment_id, audit_level,
+                 audit_message or f"Deployment #{deployment_id} is now {new_status}.",
+                 {"to": new_status, "from": list(expected),
+                  **{k: v for k, v in fields.items()
+                     if k in ("approver", "decision_note", "error", "rollback_reason")}})
+    return deployment_to_dict(row)
+
+
+def update_deployment_fields(session: Session, deployment_id: int, **fields) -> None:
+    """Save details (metrics, errors) without changing the status."""
+    session.execute(update(Deployment).where(Deployment.id == deployment_id).values(**fields))
+
+
+def append_health_result(session: Session, deployment_id: int, result: dict) -> None:
+    """Add one health check to the row as soon as it happens, so the dashboard
+    timeline shows each check live rather than all at the end."""
+    row = session.get(Deployment, deployment_id)
+    if row is not None:
+        # A new list (not .append) so SQLAlchemy notices the JSON changed.
+        row.health_results = [*(row.health_results or []), result]
+
+
+def overdue_deployments(session: Session, now: datetime) -> list[int]:
+    rows = session.scalars(
+        select(Deployment.id).where(Deployment.status == "requested", Deployment.expires_at <= now)
+    )
+    return list(rows)
+
+
+def unfinished_deployments(session: Session) -> list[int]:
+    """Approved or mid-way: work that must be carried on (e.g. after a restart)."""
+    rows = session.scalars(
+        select(Deployment.id)
+        .where(Deployment.status.in_(("approved", "deploying", "verifying", "rolling_back")))
+        .order_by(Deployment.id)
+    )
+    return list(rows)
+
+
+def active_remediation_on(session: Session, targets: frozenset[str] | set[str]) -> list[dict]:
+    """Remediation actions that are proposed, approved or running on these containers."""
+    rows = session.scalars(
+        select(RemediationAction).where(
+            RemediationAction.status.in_(("proposed", "approved", "running")),
+            RemediationAction.target.in_(list(targets)),
+        )
+    )
+    return [remediation_action_to_dict(r) for r in rows]
+
+
+def open_deployment_incident(session: Session, target: str, passed_percent: float,
+                             note: str) -> int:
+    """A CRITICAL incident for a rollback that failed: the app may be down.
+
+    value = percent of the rollback's health checks that passed; threshold =
+    100, since every one must pass. It is never closed by the metric rules;
+    a later deployment that passes its checks closes it.
+    """
+    now = datetime.now(timezone.utc)
+    row = Incident(severity="critical", metric="deployment", target=target,
+                   value=passed_percent, threshold=100.0, status="open", opened_at=now)
+    session.add(row)
+    session.flush()
+    session.add(Event(created_at=now, run_id=None, level="error", source="deploy",
+                      message=f"Critical incident #{row.id} opened: {note}",
+                      details={"incident_id": row.id, "target": target}))
+    return row.id
+
+
+def resolve_open_incidents(session: Session, note: str, *, target: str | None = None,
+                           metric: str | None = None) -> list[int]:
+    """Close open incidents for a container (and/or of one metric), with a reason."""
+    query = select(Incident).where(Incident.status == "open")
+    if target is not None:
+        query = query.where(Incident.target == target)
+    if metric is not None:
+        query = query.where(Incident.metric == metric)
+    now, closed = datetime.now(timezone.utc), []
+    for row in session.scalars(query):
+        row.status, row.resolved_at = "resolved", now
+        closed.append(row.id)
+        session.add(Event(created_at=now, run_id=None, level="info", source="deploy",
+                          message=f"Incident #{row.id} ({row.metric} on {row.target}) resolved: "
+                                  f"{note}", details={"incident_id": row.id}))
+    return closed
+
+
+# --- Phase 6: reports -------------------------------------------------------
+# The reporting service passes `now` in, so every time on a report row comes
+# from ONE clock (the service's), which the tests can set.
+
+
+def report_to_dict(row: Report, with_data: bool = True) -> dict:
+    out = {
+        "id": row.id, "type": row.report_type, "title": row.title, "status": row.status,
+        "period_start": _iso(row.period_start), "period_end": _iso(row.period_end),
+        "timezone": row.timezone, "incident_id": row.incident_id, "trigger": row.trigger,
+        "requested_by": row.requested_by, "summary": row.summary, "dedup_key": row.dedup_key,
+        "created_at": _iso(row.created_at), "finished_at": _iso(row.finished_at),
+        "error": row.error,
+    }
+    if with_data:
+        out["data"] = row.data
+    return out
+
+
+def create_report(session: Session, fields: dict, now: datetime) -> dict:
+    """Insert a report in status 'generating'. A duplicate dedup_key is refused
+    by the unique index, which Database.run turns into DatabaseError('conflict')."""
+    row = Report(status="generating", created_at=now, **fields)
+    session.add(row)
+    session.flush()
+    return report_to_dict(row)
+
+
+def get_report(session: Session, report_id: int, with_data: bool = True) -> dict | None:
+    row = session.get(Report, report_id)
+    return None if row is None else report_to_dict(row, with_data)
+
+
+def get_report_by_key(session: Session, key: str) -> dict | None:
+    row = session.scalars(select(Report).where(Report.dedup_key == key)).first()
+    return None if row is None else report_to_dict(row)
+
+
+def list_reports(session: Session, report_type: str | None, limit: int) -> list[dict]:
+    query = select(Report).order_by(Report.id.desc()).limit(limit)
+    if report_type:
+        query = query.where(Report.report_type == report_type)
+    return [report_to_dict(r, with_data=False) for r in session.scalars(query)]
+
+
+def restart_report(session: Session, report_id: int, trigger: str,
+                   requested_by: str | None, now: datetime) -> bool:
+    """Claim a FAILED report for another attempt. Compare-and-set: only one wins."""
+    result = session.execute(
+        update(Report).where(Report.id == report_id, Report.status == "failed")
+        .values(status="generating", error=None, finished_at=None, trigger=trigger,
+                requested_by=requested_by, created_at=now))
+    return result.rowcount == 1
+
+
+def finish_report(session: Session, report_id: int, status: str, now: datetime, *,
+                  title: str = "", summary: str = "", data: dict | None = None,
+                  error: str | None = None) -> dict:
+    row = session.get(Report, report_id)
+    row.status, row.finished_at, row.error = status, now, error
+    if title:
+        row.title = title
+    if status == "ready":
+        row.summary, row.data = summary, data
+    return report_to_dict(row)
+
+
+def resolved_incidents_without_report(session: Session, since: datetime, until: datetime,
+                                      retry_before: datetime, limit: int = 20) -> list[int]:
+    """Incidents resolved between `since` and `until` that still need a report.
+
+    An incident is skipped if it has a report that is ready or generating, or
+    one that FAILED after `retry_before` (it is retried later, not every tick).
+    """
+    reported = select(Report.incident_id).where(
+        Report.report_type == "incident", Report.incident_id.is_not(None),
+        or_(Report.status != "failed", Report.finished_at >= retry_before))
+    return list(session.scalars(
+        select(Incident.id).where(Incident.status == "resolved", Incident.resolved_at >= since,
+                                  Incident.resolved_at <= until, Incident.id.not_in(reported))
+        .order_by(Incident.id).limit(limit)))
+
+
+def fail_stale_reports(session: Session, older_than: datetime, now: datetime) -> int:
+    """A report still 'generating' long after it started was cut off by a restart."""
+    result = session.execute(
+        update(Report).where(Report.status == "generating", Report.created_at < older_than)
+        .values(status="failed", finished_at=now,
+                error="The backend stopped while this report was being generated. "
+                      "It is generated again on the next attempt."))
+    return result.rowcount
+
+
+def count_generating(session: Session) -> int:
+    return session.scalar(select(func.count(Report.id)).where(Report.status == "generating")) or 0

@@ -22,3 +22,11 @@ LIMITS: dict[str, tuple[float, float]] = {
 
 # Names used by the Monitoring Agent for the same metrics.
 METRIC_FIELDS = {"cpu": "cpu_percent", "memory": "memory_percent", "disk": "disk_percent"}
+
+# Phase 4: per-container limits, in percent of the CONTAINER'S OWN CPU limit
+# (100% = the container uses all the CPU it is allowed, e.g. 0.5 of a core).
+# Only containers that export the synagents_container_* metrics are measured;
+# today that is the demo-app. The matching alert is in alerts.yml.
+CONTAINER_LIMITS: dict[str, tuple[float, float]] = {
+    "container_cpu": (70.0, 85.0),
+}

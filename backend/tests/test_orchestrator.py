@@ -41,12 +41,13 @@ def test_critical_cpu_opens_an_incident_and_routes_to_remediation(orchestrator, 
     assert record["path"] == ["monitor", "analyze", "predict", "route", "remediate", "log"]
     [incident] = rows(db, Incident)
     assert (incident.metric, incident.severity, incident.status) == ("cpu", "critical", "open")
-    # Two agents ran: the real predictive agent, then the remediation stub.
+    # Two agents ran: the real predictive agent, then (Phase 4) the real
+    # Remediation Agent. The incident has no database id until this run's log
+    # step saves it, so nothing can be proposed for it yet.
     actions = {a.agent_name: a for a in rows(db, AgentAction)}
     assert actions["predict"].status == "completed"
-    # The stub must say plainly that it did nothing.
-    assert actions["remediate"].status == "not_implemented"
-    assert "Phase 4" in actions["remediate"].details["note"]
+    assert actions["remediate"].status == "completed"
+    assert actions["remediate"].details["proposed"] == []
 
 
 def test_predict_runs_on_every_cycle(orchestrator, prometheus):
@@ -61,7 +62,9 @@ def test_manual_intent_routes_to_deploy(orchestrator, db):
     record = run(orchestrator, intent="deploy")
     assert record["path"][4] == "deploy"
     actions = {a.agent_name: a.status for a in rows(db, AgentAction)}
-    assert actions == {"predict": "completed", "deploy": "not_implemented"}
+    # Phase 5: deploy is a real agent. With no version requested it only says so.
+    assert actions == {"predict": "completed", "deploy": "completed"}
+    assert record["deployment"]["requested"] is False
 
 
 def test_repeated_critical_runs_keep_one_incident_then_resolve_it(orchestrator, prometheus, db):
@@ -117,8 +120,15 @@ def test_graph_description_comes_from_langgraph(orchestrator):
     assert {"monitor", "analyze", "route", "predict", "remediate", "deploy", "report", "log"} <= ids
     conditional = {e["target"] for e in graph["edges"] if e["conditional"]}
     assert conditional == {"remediate", "deploy", "report"}
-    stub = next(n for n in graph["nodes"] if n["id"] == "remediate")
-    assert stub["implemented"] is False and "Phase 4" in stub["description"]
+    # Phase 4 turned the remediate stub into a real agent, Phase 5 the deploy
+    # stub, and Phase 6 the last one, report.
+    remediate = next(n for n in graph["nodes"] if n["id"] == "remediate")
+    assert remediate["implemented"] is True and remediate["phase"] == 4
+    deploy = next(n for n in graph["nodes"] if n["id"] == "deploy")
+    assert deploy["implemented"] is True and deploy["phase"] == 5
+    report = next(n for n in graph["nodes"] if n["id"] == "report")
+    assert report["implemented"] is True and report["phase"] == 6
+    assert all(n["implemented"] for n in graph["nodes"] if "implemented" in n)  # no stubs left
     # Phase 3 turned the predict stub into a real agent.
     predict = next(n for n in graph["nodes"] if n["id"] == "predict")
     assert predict["implemented"] is True and predict["phase"] == 3

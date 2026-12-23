@@ -1,0 +1,114 @@
+# SynAgents Orchestrator - remediation playbook (Phase 4)
+#
+# One rule per known problem. For each open incident or high-risk prediction,
+# the Remediation Agent takes the FIRST rule that matches. If none matches, it
+# proposes nothing and says the incident is left for a human.
+#
+# The file is re-read on every run, so a change applies within seconds.
+# The backend refuses the whole file (and proposes nothing) if any rule:
+#   - names an action that is not on the allowlist (backend/app/remediation/actions.py):
+#       restart_container, stop_container, clean_temp_files, collect_diagnostics
+#   - gives an action a lower risk than its built-in minimum
+# Whether an action needs human approval is NOT set here: every action except
+# the read-only collect_diagnostics always needs it.
+#
+# Fields:
+#   when.source        incident (a limit was crossed) | predicted (a forecast)
+#   when.metric        cpu | memory | disk | container_cpu | network | load (or a list)
+#   when.min_severity  incidents only: warning | critical
+#   when.min_risk      predictions only: 0-100
+#   target             incident_target | busiest_container | demo-temp-folder
+#   verify.recovered_below
+#                      after the action, the metric must be below this number,
+#                      re-read from Prometheus, or the action is marked FAILED
+#   reason / expected_effect
+#                      plain English shown to the approver. Placeholders:
+#                      {target} {metric} {value} {severity} {risk}
+#                      {recover_below} {verify_wait}
+
+rules:
+  - id: restart-overloaded-container
+    description: A labelled container is using almost all of its CPU limit.
+    when:
+      source: incident
+      metric: container_cpu
+      min_severity: critical
+    action: restart_container
+    target: incident_target
+    risk: medium
+    reason: >-
+      Container {target} is using {value}% of its CPU limit (critical). The usual
+      cause is a stuck task inside it, and a restart clears that.
+    expected_effect: >-
+      {target} is unavailable for a few seconds while it restarts. Within
+      {verify_wait} seconds its CPU use should fall below {recover_below}%.
+    verify:
+      recovered_below: 70
+
+  - id: diagnose-host-cpu
+    description: The whole machine's CPU is critical. Look before touching anything.
+    when:
+      source: incident
+      metric: cpu
+      min_severity: critical
+    action: collect_diagnostics
+    target: busiest_container
+    risk: none
+    reason: >-
+      Host CPU is at {value}%. {target} is the busiest labelled container, so its
+      state and recent logs are collected for a human to read.
+    expected_effect: Nothing changes. Read-only, so it runs without approval.
+
+  - id: diagnose-predicted-cpu
+    description: A CPU or load problem is forecast. Collect evidence early.
+    when:
+      source: predicted
+      metric: [cpu, load]
+      min_risk: 70
+    action: collect_diagnostics
+    target: busiest_container
+    risk: none
+    reason: >-
+      The predictive agent gives {metric} a risk of {risk}/100. Collecting the state
+      of {target}, the busiest labelled container, before anything fails.
+    expected_effect: Nothing changes. Read-only, so it runs without approval.
+
+  - id: clean-demo-temp-folder
+    description: Disk is critical. Empty the one folder the agent is allowed to clean.
+    when:
+      source: incident
+      metric: disk
+      min_severity: critical
+    action: clean_temp_files
+    target: demo-temp-folder
+    risk: low
+    reason: >-
+      Disk is at {value}%. The demo temp folder holds throw-away files only, so
+      emptying it is safe. It is small, so it may NOT free enough space.
+    expected_effect: >-
+      The files in the demo temp folder are deleted. Success needs disk use below
+      {recover_below}% afterwards; otherwise the action is marked failed and
+      escalated to a human.
+    verify:
+      recovered_below: 80
+
+  # Memory incidents have NO rule on purpose: the agent cannot tell which
+  # process to blame, so it says "no playbook matches" and leaves it to a human.
+
+  # The last resort. Disabled: stopping takes the service DOWN, and the
+  # incident then stays open for a human (a stop contains a problem, it does
+  # not fix it). Enable it only if you would rather lose the demo-app than
+  # the host's CPU. Rules above it match first.
+  - id: stop-runaway-container
+    enabled: false
+    description: Stop a container that is hogging its CPU limit.
+    when:
+      source: incident
+      metric: container_cpu
+      min_severity: critical
+    action: stop_container
+    target: incident_target
+    risk: high
+    reason: Container {target} is at {value}% of its CPU limit.
+    expected_effect: >-
+      {target} stops and stays stopped until a human starts it again.

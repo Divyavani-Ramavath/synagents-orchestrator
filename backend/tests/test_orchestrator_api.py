@@ -20,7 +20,7 @@ def test_run_endpoint_runs_the_graph_and_saves_rows(prometheus):
     [incident] = client.get("/api/incidents").json()["incidents"]
     assert incident["metric"] == "cpu" and incident["status"] == "open"
     actions = {a["agent_name"]: a["status"] for a in client.get("/api/agent-actions").json()["actions"]}
-    assert actions == {"predict": "completed", "remediate": "not_implemented"}
+    assert actions == {"predict": "completed", "remediate": "completed"}  # real since Phase 4
 
 
 def test_run_accepts_an_intent_and_rejects_unknown_ones():

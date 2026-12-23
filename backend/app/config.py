@@ -77,3 +77,70 @@ RETRAIN_ENABLED = _bool("RETRAIN_ENABLED", True)
 # "normal" from a few minutes of data and then reporting confident nonsense.
 MIN_TRAINING_MINUTES = _int("MIN_TRAINING_MINUTES", 60)
 MIN_TRAINING_ROWS = _int("MIN_TRAINING_ROWS", 50)
+
+# --- Remediation Agent (Phase 4) ---------------------------------------------
+# The backend talks to Docker ONLY through the restricted socket proxy started
+# by docker-compose.yml. It never opens the Docker socket itself.
+DOCKER_PROXY_PORT = _int("DOCKER_PROXY_PORT", 2375)
+DOCKER_PROXY_URL = os.getenv("DOCKER_PROXY_URL", f"http://127.0.0.1:{DOCKER_PROXY_PORT}")
+
+# The rule-based playbook. A relative path is read from the backend folder.
+PLAYBOOK_PATH = Path(os.getenv("PLAYBOOK_PATH", "playbooks.yml"))
+if not PLAYBOOK_PATH.is_absolute():
+    PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / PLAYBOOK_PATH
+
+# The ONE folder clean_temp_files may empty. A relative path is read from the
+# project root. The demo-app container sees the same folder as /scratch.
+DEMO_TEMP_DIR = Path(os.getenv("DEMO_TEMP_DIR", "demo/scratch"))
+if not DEMO_TEMP_DIR.is_absolute():
+    DEMO_TEMP_DIR = Path(__file__).resolve().parents[2] / DEMO_TEMP_DIR
+
+# Approve/Reject need this token in the X-Approver-Token header. While it is
+# empty, approvals are switched off (the API says so) and nothing disruptive runs.
+APPROVER_TOKEN = os.getenv("APPROVER_TOKEN", "").strip()
+
+# true = show what WOULD happen, change nothing. Every such row is labelled.
+REMEDIATION_DRY_RUN = _bool("REMEDIATION_DRY_RUN", False)
+
+# A proposal that nobody answers expires after this many minutes.
+APPROVAL_TIMEOUT_MINUTES = _int("APPROVAL_TIMEOUT_MINUTES", 15)
+# Wait this long after an action before re-reading the metric from Prometheus.
+VERIFY_WAIT_SECONDS = _int("VERIFY_WAIT_SECONDS", 30)
+# An action that has not finished after this many seconds is stopped and failed.
+ACTION_TIMEOUT_SECONDS = _int("ACTION_TIMEOUT_SECONDS", 60)
+# No new action on the same target for this long after the previous one ended.
+REMEDIATION_COOLDOWN_SECONDS = _int("REMEDIATION_COOLDOWN_SECONDS", 120)
+# After this many failed attempts on one incident, stop and escalate to a human.
+REMEDIATION_MAX_ATTEMPTS = _int("REMEDIATION_MAX_ATTEMPTS", 2)
+
+# --- Deployment Agent (Phase 5) ----------------------------------------------
+# Approvals reuse APPROVER_TOKEN and APPROVAL_TIMEOUT_MINUTES from Phase 4.
+#
+# Each demo-app version has its own container, created (stopped) by Docker
+# Compose, and its own port on 127.0.0.1. v1 keeps the Phase 4 port.
+DEMO_APP_PORT = _int("DEMO_APP_PORT", 8088)  # v1
+DEMO_V2_PORT = _int("DEMO_V2_PORT", 8089)
+DEMO_V3_PORT = _int("DEMO_V3_PORT", 8090)
+
+# A deployment is refused while the Predictive Agent's overall risk score
+# (0-100) is at or above this number.
+DEPLOY_MAX_RISK = float(os.getenv("DEPLOY_MAX_RISK", "60"))
+# How many /health checks IN A ROW the new version must pass, and how far apart.
+DEPLOY_HEALTH_CHECKS = _int("DEPLOY_HEALTH_CHECKS", 5)
+DEPLOY_HEALTH_INTERVAL_SECONDS = float(os.getenv("DEPLOY_HEALTH_INTERVAL_SECONDS", "3"))
+# The whole verification (start-up, health checks, Prometheus) must finish in
+# this time, or it counts as a failure and the deployment is rolled back.
+DEPLOY_VERIFY_TIMEOUT_SECONDS = _int("DEPLOY_VERIFY_TIMEOUT_SECONDS", 120)
+
+# --- Reporting Agent (Phase 6) ------------------------------------------------
+# Reports show times, and cut "a day", in this time zone. The database itself
+# always stores UTC. Any IANA name works: UTC, Asia/Kolkata, Europe/London ...
+REPORT_TIMEZONE = os.getenv("REPORT_TIMEZONE", "UTC").strip() or "UTC"
+# The daily summary of YESTERDAY is made once the local clock passes this time.
+REPORT_DAILY_ENABLED = _bool("REPORT_DAILY_ENABLED", True)
+REPORT_DAILY_AT = os.getenv("REPORT_DAILY_AT", "00:05").strip()
+# An incident report is made automatically when an incident is resolved.
+REPORT_INCIDENT_AUTO = _bool("REPORT_INCIDENT_AUTO", True)
+# A predicted failure counts as "followed by a real incident" if one opens on
+# the same metric within this many minutes.
+REPORT_PREDICTION_WINDOW_MINUTES = _int("REPORT_PREDICTION_WINDOW_MINUTES", 60)

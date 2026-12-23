@@ -68,3 +68,24 @@ def current_queries() -> dict[str, str]:
         # 1-minute load average: how many tasks wanted a CPU core, on average.
         "load_1m": f"max(node_load1{{{JOB}}})",
     }
+
+
+# --- Phase 4: containers ---------------------------------------------------------
+# The demo-app reads its OWN cgroup (the kernel's per-container accounting) and
+# exports two numbers. Prometheus adds the label container="<name>" from
+# prometheus.yml. CPU percent = CPU seconds used per second / cores allowed.
+# The 15s window is short on purpose: 30s after a restart it contains only
+# readings from AFTER the restart, so verification sees the new state.
+def container_cpu(container: str | None = None) -> str:
+    where = f'{{container="{container}"}}' if container else ""
+    return (
+        f"100 * rate(synagents_container_cpu_usage_seconds_total{where}[15s])"
+        f" / synagents_container_cpu_limit_cores{where}"
+    )
+
+
+# --- Phase 5: is a deployed version really being scraped? ------------------------
+# 1 = Prometheus's last scrape of that container's /metrics worked, 0 = it
+# failed, no result = Prometheus does not know the target (see prometheus.yml).
+def container_up(container: str) -> str:
+    return f'up{{job="containers", container="{container}"}}'

@@ -6,9 +6,29 @@ A multi-agent system for IT operations.
 - **Phase 2** adds the **orchestrator**: a LangGraph program that reads those
   metrics every 15 seconds, opens and closes incidents, decides which agent
   should handle the situation, and stores everything in PostgreSQL.
-- **Phase 3** (this version) adds the **Predictive Failure Agent**: a real
+- **Phase 3** adds the **Predictive Failure Agent**: a real
   machine-learning agent that scores the risk of a failure *before* it happens,
   trained with scikit-learn on the history stored in PostgreSQL.
+- **Phase 4** adds the **Remediation Agent with human approval**:
+  it proposes a fix from a rule-based playbook, waits for a person to approve
+  it, runs it through a locked-down Docker proxy, then re-reads the real metric
+  in Prometheus to check that the fix worked. Jump to
+  [Remediation](#remediation-agent-phase-4) or the
+  [Phase 4 demo](#phase-4-demo-incident---approval---restart---recovery).
+- **Phase 5** adds the **Deployment Agent**: it deploys a new
+  version of the demo app after a human approves it, starts it *next to* the
+  old one, checks its `/health` five times in a row and its real metrics in
+  Prometheus, and **rolls back by itself** if anything fails. Jump to
+  [Deployment](#deployment-agent-phase-5), the
+  [Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback) or the
+  [review questions](#phase-5-review-questions).
+- **Phase 6** (this version) adds the **Reporting Agent**: it turns the data
+  in PostgreSQL into incident reports, daily summaries and custom-range
+  reports, with plain-English recommendations, downloadable as **PDF (with
+  charts) and CSV**. Every number comes from a database query. With it, **no
+  agent stubs are left**. Jump to [Reporting](#reporting-agent-phase-6), the
+  [Phase 6 demo](#phase-6-demo-incident---report---pdf) or the
+  [review questions](#phase-6-review-questions).
 
 Phase 3 reports its own accuracy honestly, including when that accuracy is
 poor, and refuses to train at all when there is too little data. See
@@ -25,19 +45,32 @@ model measured on a real machine, and why.
 | PostgreSQL storage | **Real**. Every row on the dashboard comes from the database |
 | Predictive agent: anomaly detection, trend forecasting, risk scores | **Real** (Phase 3). Trained on this machine's own stored history |
 | Model accuracy figures | **Real and measured**, on readings the model never saw. Shown as "not measured" when they cannot be worked out |
-| Remediation agent | **Stub. Not implemented - Phase 4** |
-| Deployment agent | **Stub. Not implemented - Phase 5** |
-| Reporting agent | **Stub. Not implemented - Phase 6** |
+| Remediation agent: playbook, approval, execution, verification | **Real** (Phase 4). Acts only on containers labelled `synagents.remediable=true` |
+| Before/after metrics of an action | **Real**, re-read from Prometheus. "Succeeded" is only ever shown after that check |
+| Dry-run mode (`REMEDIATION_DRY_RUN=true`) | Every check is real, nothing is changed. Rows are labelled **DRY RUN** and end as `dry_run`, never `succeeded` |
+| Deployment agent: pre-checks, approval, deploy, verification, rollback | **Real** (Phase 5). Deploys only the allowlisted demo-app versions |
+| Health checks and metrics of a deployment | **Real**: HTTP calls to the new version's `/health`, and Prometheus. "Succeeded" is only ever shown after them |
+| `v3-broken` demo version | **SIMULATED FAULT**: built broken on purpose. Its `/health` really answers 503, so the failure and the rollback are real |
+| Reporting agent: incident, daily and custom reports, PDF and CSV | **Real** (Phase 6). Every number is a database query; an empty period says "No data for this period" |
+| Recommendations in reports | **Real but rule-based**: fixed rules in plain English, each showing the data it looked at. Not machine learning |
 
-A stub only records "I was called". It does **not** restart, fix, deploy or
-report anything. Its rows in the activity log carry the status
-`not_implemented`, and the dashboard shows them as "stub".
+Since Phase 6 **every node of the graph is real**: there are no stubs left.
+(Until then a stub only recorded "I was called", with the status
+`not_implemented`.)
 
-The application contains no simulated data. Made-up numbers exist in exactly
-two places, both labelled:
+Reports **label simulated data** wherever it appears: incidents on the demo
+app (its SIMULATED FAULT button), deployments of `v3-broken` (SIMULATED
+FAULT), and dry-run remediation actions (DRY RUN).
 
-- [backend/tests/fakes.py](backend/tests/fakes.py) - stand-ins so the tests run
-  without Docker.
+The application contains no simulated data. Simulated things exist in exactly
+three places, all labelled:
+
+- [backend/tests/fakes.py](backend/tests/fakes.py) - stand-ins (Prometheus,
+  Docker, the database) so the tests run without Docker.
+- [demo/app/](demo/app/app.py) - the demo-app's **SIMULATED FAULT** button. The
+  fault is artificial; the CPU load it causes, the metrics, the restart and the
+  recovery are all real. Also the **`v3-broken`** version (Phase 5), built with
+  a deliberate bug so that a deployment has something real to roll back.
 - [scripts/demo-load.ps1](scripts/demo-load.ps1) - **SIMULATED LOAD**. It makes
   the machine genuinely busy so a prediction has something to predict. The
   *work* is artificial; every measurement taken of it is real.
@@ -65,10 +98,27 @@ two places, both labelled:
                             |   +-> Predictive    (REAL) <-+--------+  incidents         |
                             |   |     reads history, scores|  reads |  predictions       |
                             |   |     risk, saves forecasts|        |  predicted_incidents
-                            |   +-> Remediation   (stub)   |        |  agent_actions     |
-                            |   +-> Deployment    (stub)   |        |  events            |
-                            |   +-> Reporting     (stub)   |        +--------------------+
-                            +---------------+--------------+
+                            |   +-> Remediation   (REAL) --+------->|  agent_actions     |
+                            |   |   proposes; approval     |        |  events            |
+                            |   |   workflows paused here -+------->|  remediation_actions
+                            |   +-> Deployment    (REAL) --+------->|  deployments       |
+                            |   |   pre-checks; deployment |        |  checkpoints (LangGraph)
+                            |   |   workflows paused here  |        |  reports (Phase 6) |
+                            |   +-> Reporting     (REAL) --+------->+--------------------+
+                            |       reads all tables, writes reports -> PDF / CSV
+                            +----+----------+---------+----+
+                                 | HTTP     |         | GET /health (Phase 5)
+                                 v          |         v
+                       +--------------------+   +-------------------------------+
+                       | socket-proxy :2375 |-->| demo-v1 :8088  demo-v2 :8089  |
+                       | allows ONLY: read  |   | demo-v3-broken :8090          |
+                       | containers+images, |   | one container per version,    |
+                       | logs, start,       |   | SIMULATED FAULT button,       |---> scraped by
+                       | restart, stop      |   | /metrics = its own CPU        |     Prometheus
+                       +--------------------+   +-------------------------------+
+                         | /var/run/docker.sock (only this container sees it)
+                         v
+                       Docker Engine
                                             | joblib
                                             v
                                backend/models/predictive.joblib
@@ -80,7 +130,8 @@ two places, both labelled:
                             | React      :5173 |
                             +------------------+
 
-  In Docker:      Node Exporter, Prometheus, Grafana, PostgreSQL
+  In Docker:      Node Exporter, Prometheus, Grafana, PostgreSQL, socket-proxy,
+                  and (profile "demo") demo-v1, demo-v2, demo-v3-broken
   Outside Docker: FastAPI (with the orchestrator inside it), React
   Arrows between services point from the one that asks to the one that answers.
   The orchestrator is not a separate service: it is a background task inside
@@ -105,10 +156,12 @@ predict      The Predictive Failure Agent scores the risk of a failure that has
   |          Runs on EVERY cycle, not only when something is wrong.
 route        Chooses the next agent and writes down the reason.
   |
-  +--- critical incident open ----> remediate  (stub, Phase 4)
-  +--- predicted failure open ----> remediate  (stub, Phase 4)
-  +--- manual request         ----> deploy / report (stubs, Phases 5/6)
-  +--- warning, all normal, or monitoring failed ---> report (stub, Phase 6)
+  +--- critical incident open ----> remediate  (REAL, Phase 4: proposes a fix)
+  +--- predicted failure open ----> remediate  (REAL, Phase 4)
+  +--- manual request         ----> deploy (REAL, Phase 5: pre-checks a deployment)
+  |                                   or report (REAL, Phase 6)
+  +--- warning, all normal, or monitoring failed ---> report (REAL, Phase 6:
+  |                                   makes every report that is due)
   |
 log          Saves the snapshot, incident changes, risk scores, predicted
   |          incidents, agent actions and events to PostgreSQL in ONE
@@ -127,7 +180,9 @@ first match wins):
 2. Any active incident is **critical**: route to `remediate`.
 3. Any **predicted failure** is open: route to `remediate`, to act before it
    happens.
-4. A manual run asked for `deploy` or `report`: go there.
+4. A manual run asked for `deploy` or `report`: go there. (Since Phase 5,
+   every deployment request is such a run: see
+   [The flow](#the-flow-1) of the Deployment Agent.)
 5. Any active incident is a **warning**: route to `report`.
 6. Otherwise everything is normal: route to `report`.
 
@@ -141,6 +196,7 @@ deploy is not allowed to go ahead while something is on fire or about to be.
 | CPU | 70 | 85 |
 | Memory | 80 | 90 |
 | Disk | 80 | 90 |
+| Container CPU (Phase 4), in percent of **the container's own** CPU limit | 70 | 85 |
 
 The critical limits equal the Prometheus alert rules. Prometheus waits 2-5
 minutes before alerting, while the orchestrator reacts on the first reading.
@@ -160,7 +216,12 @@ missing reading never resolves an incident.
 | Running the graph on a schedule or on demand, saving results | [service.py](backend/app/orchestrator/service.py) |
 | The real Predictive Failure Agent (Phase 3) | [agents/predictive_agent.py](backend/app/agents/predictive_agent.py) |
 | The machine learning behind it | [app/ml/](backend/app/ml/) |
-| Remaining stub agents | [agents/stubs.py](backend/app/agents/stubs.py) |
+| The real Remediation Agent (Phase 4) | [agents/remediation_agent.py](backend/app/agents/remediation_agent.py) |
+| The approval workflow: `interrupt()` and the PostgreSQL checkpointer | [remediation/workflow.py](backend/app/remediation/workflow.py), [remediation/checkpointer.py](backend/app/remediation/checkpointer.py) |
+| The real Deployment Agent (Phase 5) | [agents/deployment_agent.py](backend/app/agents/deployment_agent.py) |
+| Its workflow: approval, deploy, verify, rollback | [deployment/workflow.py](backend/app/deployment/workflow.py), [deployment/service.py](backend/app/deployment/service.py) |
+| The real Reporting Agent (Phase 6) | [agents/reporting_agent.py](backend/app/agents/reporting_agent.py) |
+| Its machinery: periods, SQL, recommendations, PDF/CSV, scheduling | [app/reporting/](backend/app/reporting/) |
 
 The Phase 1 Monitoring Agent is used as it was: `MonitoringAgent.run(state)`
 already returned a state update, so `monitor` only wraps it.
@@ -170,22 +231,465 @@ API answers `409 run_in_progress`. If PostgreSQL is down, the run **fails
 visibly** (status `failed`, the node it stopped after, and a fix hint). It is
 not silently skipped.
 
+## Remediation Agent (Phase 4)
+
+The Remediation Agent proposes a fix, waits for a person, runs the fix, then
+checks the real metric to see if it worked. It never runs a free-form
+command, never acts on anything but a labelled container or one fixed folder,
+and never says "succeeded" without re-reading Prometheus.
+
+### The flow
+
+```text
+  orchestrator run (every 15 s)                      one approval workflow per action
+  ------------------------------                     (its own LangGraph, its own thread)
+  monitor -> analyze -> predict -> route
+                                     |
+                               remediate node
+                                 |  for each open incident / predicted incident:
+                                 |    playbooks.yml rule?  no  -> "left for a human"
+                                 |    already active, rejected, cooling down,
+                                 |    or 2 attempts failed?  -> wait / escalate
+                                 |    target allowed? (label + protected list)
+                                 v
+                    INSERT remediation_actions (status = proposed)  --------+
+                                 |                                          |
+                               log -> END   (the run is finished;           v
+                                             it never waits for a human)  await_approval
+                                                                            |  read-only? -> approved automatically
+                                                                            |  disruptive? -> interrupt()
+                                                                            |    PAUSED. State saved in PostgreSQL.
+   Dashboard: Approve / Reject  ---- POST /api/remediation/{id}/approve --->|    (survives a backend restart)
+   (token from .env, confirmation)    compare-and-set proposed -> approved  |
+                                      then resume the workflow              v
+                                                                          execute
+                                                                            |  compare-and-set approved -> running
+                                                                            |  metrics_before <- Prometheus
+                                                                            |  socket-proxy -> Docker (timeout 60 s)
+                                                                            v
+                                                                          verify
+                                                                            |  wait 30 s, metrics_after <- Prometheus
+                                                                            |  Docker: running again? started after the action?
+                                                                            |  metric below the playbook's limit?
+                                                                            v
+                                                          succeeded (incident resolved) | failed (incident stays open;
+                                                                                          after 2 attempts: ESCALATED)
+```
+
+Every 10 seconds a ticker also expires proposals older than 15 minutes and
+carries on any work that was approved or running when the backend stopped.
+
+### The status of an action
+
+```text
+proposed --> approved --> running --> succeeded   (verified in Prometheus)
+   |                         |    --> failed      (error, timeout, or verification failed)
+   |                         +-----> dry_run      (DRY RUN: nothing changed; NOT a success)
+   +--> rejected   a human said no            -- never runs
+   +--> expired    no answer in 15 minutes    -- never runs
+```
+
+Each move is a **compare-and-set** in SQL: `UPDATE ... SET status='approved'
+WHERE id=? AND status='proposed' AND expires_at > now()`. If two clicks arrive,
+both send it, the first one changes one row and the second changes none, so
+the second gets `409 not_pending` and nothing runs twice. Every move also
+writes a line to `events`, so the full history of an action can be read back.
+
+### Safety rules
+
+1. **Allowlist only.** Four actions exist: `restart_container`,
+   `stop_container`, `clean_temp_files`, `collect_diagnostics`
+   ([actions.py](backend/app/remediation/actions.py)). There is no shell and no
+   "run this command" action anywhere. A playbook naming anything else is
+   refused as a whole, and the name is checked again just before execution.
+2. **Only labelled containers.** A container must carry
+   `synagents.remediable=true`. In this project only the demo-app versions
+   do. The label is read from Docker every time, just before acting.
+3. **Protected parts are never touched**, labelled or not: anything whose
+   name, Compose service or image contains `postgres`, `prometheus`, `backend`,
+   `socket-proxy`, `orchestrator`, `grafana` or `node-exporter`.
+4. **No Docker socket in the backend.** The backend talks to a
+   [socket proxy](https://github.com/linuxserver/docker-socket-proxy) on
+   `127.0.0.1:2375`. The proxy is the only container that sees the socket, and
+   it forwards only: read container details, read logs, restart, stop (and,
+   since Phase 5, start, and read image details).
+   Create, exec, delete, pull and the rest are refused with HTTP 403 by the
+   proxy itself. It sits on its own Docker network, so no container (not even
+   the demo-app) can reach it.
+5. **Approval for everything disruptive.** Only `collect_diagnostics` (it only
+   reads) runs by itself. Whether an action needs approval is decided in code
+   from the action, never from the playbook.
+6. **Approver token.** Approve and Reject need the `X-Approver-Token` header
+   to match `APPROVER_TOKEN` in `.env` (compared in constant time). While the
+   token is empty, approvals are switched off and say so.
+7. **Expiry.** A proposal expires after 15 minutes. An expired or rejected
+   action can never run: the workflow re-reads the row after it resumes and
+   only goes on if the row says `approved`.
+8. **One at a time.** At most one active action per incident (a partial
+   unique index in the database enforces it even if two runs raced) and one
+   disruptive action per container at a time.
+9. **Limits on trying.** A 60 s timeout per action, a 120 s cooldown between
+   actions on the same container, and at most 2 attempts per incident. After
+   that the agent stops, logs `ESCALATED to a human`, and lists the incident
+   under "Left for a human".
+10. **A restart in the middle is never repeated.** If the backend dies while an
+    action is `running` and the Docker call had not returned, the action is
+    marked `failed` ("not known whether it happened, check by hand"), not run
+    again.
+11. **Dry run.** `REMEDIATION_DRY_RUN=true` runs every check but changes
+    nothing; such rows are labelled DRY RUN everywhere.
+12. **`clean_temp_files`** deletes plain files directly inside one fixed folder
+    (`DEMO_TEMP_DIR`, default `demo/scratch`). Sub-folders and links are
+    skipped, never followed.
+
+### The playbook
+
+[backend/playbooks.yml](backend/playbooks.yml) is read again on every run.
+First matching rule wins:
+
+| Problem | Action | Approval | Verified by |
+|---|---|---|---|
+| Container CPU critical (>= 85% of its own limit) | `restart_container` on that container, risk medium | Yes | Running again, started after the action, and CPU < 70% after 30 s |
+| Host CPU critical | `collect_diagnostics` on the busiest labelled container | No (read-only) | - (nothing changed, nothing resolved) |
+| CPU or load **predicted** at risk >= 70 | `collect_diagnostics` | No | - |
+| Disk critical | `clean_temp_files`, risk low | Yes | Old files gone, and disk < 80% (likely to FAIL: the folder is small, which is the honest result) |
+| Memory critical | **none on purpose**: "No playbook rule matches... Left for a human" | - | - |
+| `stop-runaway-container` | `stop_container`, risk high, **shipped disabled** | Yes | Container stopped. The incident stays open: a stop contains a problem, it does not fix it |
+
+### Verification
+
+After a disruptive action the workflow waits `VERIFY_WAIT_SECONDS` (30), then
+re-reads the **same metric that opened the incident** from Prometheus and asks
+Docker for the container's state again. It is `succeeded` only if every check
+passes; the checks and their numbers are saved in `verification`. A missing
+reading (Prometheus down, container not scraped) is a **failure**, never a
+recovery. The incident is resolved only by a verified success with the metric
+back under its warning limit, and the resolution is logged as
+"resolved by remediation #N (verified in Prometheus)".
+
+### Why the approval is a separate graph
+
+The main graph runs every 15 seconds and must not stop for a human. So the
+`remediate` node only writes a proposal and returns. Each proposal gets its own
+small LangGraph ([workflow.py](backend/app/remediation/workflow.py)) with
+thread id `remediation-<id>`, compiled with the **PostgreSQL checkpointer**.
+`interrupt()` pauses that thread and LangGraph saves it in the `checkpoints`
+tables; Approve resumes it with `Command(resume=...)`. Ten approvals can be
+pending while monitoring carries on.
+
+The checkpointer is LangGraph's `PostgresSaver` run in a worker thread
+([checkpointer.py](backend/app/remediation/checkpointer.py)), because the
+async version needs psycopg's async mode, which does not work with the event
+loop uvicorn uses on Windows.
+
+## Deployment Agent (Phase 5)
+
+The Deployment Agent deploys a new version of the **demo app**, and nothing
+else. It never touches PostgreSQL, Prometheus, Grafana, the socket proxy, the
+backend or itself: the only things it can start or stop are the three
+containers in the allowlist in
+[deployment/versions.py](backend/app/deployment/versions.py).
+
+| Version | Image | Container | Port | What it is |
+|---|---|---|---|---|
+| `v1` | `synagents-demo-app:v1` | `synagents-demo-v1` | 8088 | The stable version (the same app as Phase 4) |
+| `v2` | `synagents-demo-app:v2` | `synagents-demo-v2` | 8089 | A healthy update: a version banner and a `/version` endpoint |
+| `v3-broken` | `synagents-demo-app:v3-broken` | `synagents-demo-v3-broken` | 8090 | **SIMULATED FAULT**: built broken on purpose. Its `/health` really answers 503, so the agent's failure detection and rollback are tested for real |
+
+All three are built from the same [demo/app/](demo/app/Dockerfile) with a
+different `APP_VERSION` (and, for v3, `SIMULATED_FAULT=broken-health`) build
+argument. Anything not in the table is refused with "not on the allowlist".
+
+### The flow
+
+```text
+ Deployments tab: pick a version, "Request deployment"   (needs the approver token)
+        |
+        v
+ orchestrator run (intent = deploy):  monitor -> analyze -> predict -> route
+        |                                                               |
+        |   route picks REMEDIATE instead (critical incident / predicted failure)
+        |   -> BLOCKED: "the orchestrator routed to the Deployment Agent" fails
+        v
+ Deployment Agent: 11 PRE-CHECKS (image exists, no critical incident, risk < limit, ...)
+        |                                        |
+        | all pass                               | any fails
+        v                                        v
+ status REQUESTED  -- deployment workflow      BLOCKED: 409 with every failed
+ pauses in interrupt() (15-minute expiry)      check in plain English, nothing runs
+        |
+        +-- Reject ----------------> REJECTED   (nothing deployed)
+        +-- 15 minutes pass -------> EXPIRED    (nothing deployed)
+        +-- Approve (once only) ---> APPROVED
+                                        |
+                                        v
+                                    DEPLOYING:  start the new container NEXT TO the old one
+                                        |       (old version keeps serving)
+                                        v
+                                    VERIFYING:  1. wait until /health answers at all
+                                        |       2. /health passes 5 times in a row
+                                        |       3. Docker says the container is running
+                                        |       4. Prometheus: up == 1, CPU below 70 %
+                       all passed  /         \  any check fails, or 120 s timeout
+                                  v           v
+                    SUCCEEDED              ROLLING_BACK:  start the previous version,
+               (old version is stopped,         |         stop the new one, then
+                kept for a rollback;            |         VERIFY the previous version too
+                matching incidents closed)      |
+                                      passed /     \ failed
+                                            v       v
+                                    ROLLED_BACK    FAILED + a CRITICAL incident
+                                                   "deployment" is opened for a human
+```
+
+**"Succeeded" is only ever written after all four verification steps pass.**
+Docker's "started" means nothing to the agent on its own.
+
+### The status of a deployment
+
+| Status | Meaning |
+|---|---|
+| `requested` | Passed the pre-checks, waiting for a human. Expires after `APPROVAL_TIMEOUT_MINUTES` (15) |
+| `approved` / `rejected` / `expired` | The human's decision, or no decision in time. Rejected and expired deploy nothing |
+| `deploying` | Starting the new version's container |
+| `verifying` | Health checks and metrics on the new version |
+| `succeeded` | Every check passed; the old version was stopped (not deleted) |
+| `rolling_back` | A check failed: going back to the previous version (one extra status, so the dashboard and a restarted backend can see that a rollback is under way) |
+| `rolled_back` | The previous version is back and passed its own health checks |
+| `failed` | Even the rollback did not pass. A **critical incident** is opened |
+
+The manual **Rollback** button creates a deployment of `kind = rollback` (from
+the live version to the previous one). It goes through the same approval,
+deploy and verification, and if *it* fails, it is rolled back in turn.
+
+### Pre-checks
+
+Every request is checked before anyone is asked to approve it, and the reply
+says in plain English why it was refused
+([deployment/checks.py](backend/app/deployment/checks.py), a pure function).
+
+| Check | Blocks when |
+|---|---|
+| version is allowed | The version is not `v1`, `v2` or `v3-broken` |
+| Docker is reachable | The socket proxy does not answer |
+| image exists | The image was never built (`docker compose --profile demo build`) |
+| container is ready | The container is missing, not labelled `synagents.deployable=true` + its version, or made from an older build |
+| at most one version running | Two versions run at once, so "live" is unclear |
+| not already live | That version is already the live one |
+| Phase 4 demo container is gone | The old `synagents-demo-app` still holds port 8088 |
+| no other deployment in progress | Another deployment is requested, approved, deploying, verifying or rolling back |
+| no remediation on the demo app | A remediation is proposed, approved or running on a demo container |
+| no open critical incident | A critical incident is open (except a failed-deployment incident, which a good deployment fixes) |
+| predicted risk below the limit | This run's overall risk score is at or above `DEPLOY_MAX_RISK` (60), **or there is no score at all**: an unknown risk is not a low risk |
+
+A manual rollback skips the last two: rolling back is how an incident caused
+by a release is fixed. The approval itself re-checks that the container is
+still labelled just before it is started.
+
+### Safety rules
+
+1. **Least privilege.** The socket proxy still has `POST=0`, so the backend
+   **cannot create containers** or pull images. Each version's container is
+   created once, stopped, by you (`docker compose --profile demo up --no-start`).
+   Deploying is only *start* the new one and *stop* the old one. Phase 5 added
+   two permissions to the proxy: `ALLOW_START` and `IMAGES` (read-only, because
+   `POST=0`).
+2. **Allowlist + labels.** Only the three containers above, and only if Docker
+   says they carry `synagents.deployable=true` and the matching
+   `synagents.version`.
+3. **Keep the previous version until the new one passes.** Old and new run
+   side by side during verification (different ports). The old one is stopped
+   only after the new one passed, and is never deleted, so a rollback is just
+   "start it again".
+4. **One deployment at a time**, enforced twice: the pre-check, and a partial
+   unique index in the database (`uq_deployment_one_active_per_app`), so two
+   simultaneous requests can never both be accepted.
+5. **Approve once.** As in Phase 4: `UPDATE ... WHERE status = 'requested'`.
+   Only the first click changes the row; the second answers 409 and deploys
+   nothing.
+6. **Remediation and deployment do not fight.** While a deployment is active,
+   the Remediation Agent proposes nothing disruptive on the demo containers
+   ("waits until it has finished"); while a remediation is active, deployments
+   are blocked.
+7. **Every status change is in the audit trail** (`events`, `source = deploy`),
+   including blocked requests and who asked for them.
+
+### How it stays safe after a backend restart
+
+The paused approval is a LangGraph checkpoint in PostgreSQL, so a pending
+request survives a restart and can still be approved. Every step first checks
+the status in the database with a compare-and-set, and a ticker (every 10 s)
+finds unfinished deployments:
+
+| The backend stopped while the deployment was | After the restart |
+|---|---|
+| `requested` | Still pending, same countdown |
+| `approved` (not started yet) | Carried on: deployed and verified normally |
+| `deploying` or `verifying` | **Rolled back**: "The backend stopped while this deployment was in progress, so the new version was never fully verified. Rolling back to be safe." |
+| `rolling_back` | The rollback is finished and verified |
+
+A half-done deployment is never reported as succeeded and never silently
+repeated.
+
+## Reporting Agent (Phase 6)
+
+The Reporting Agent turns the data already in PostgreSQL into reports a person
+can read, print or open in Excel. It **only reads** the other tables and writes
+its own `reports` table, so it can never change what it reports on.
+
+**The rule behind every report:** a number comes from a database query, or it
+is not shown. A section with nothing in it says **"No data for this period"**
+instead of 0, and anything that came from a simulation is labelled
+**SIMULATED**.
+
+### The flow
+
+```text
+                   TRIGGERS                                  ONE CODE PATH
+  incident resolved ---------+
+  (REPORT_INCIDENT_AUTO)      |                      ReportingService.request()
+                              |                         |
+  daily, after REPORT_DAILY_AT+--> generate_due() ----->|  1. work out the period
+  (REPORT_DAILY_ENABLED)      |    called by the graph's |     (time zone aware)
+                              |    "report" node AND a   |  2. CLAIM it: insert a row with
+                              |    60-second ticker      |     a UNIQUE dedup_key
+  on demand: Reports page ----+----------------------->  |     (already there? return it:
+  POST /api/reports                                      |      duplicate = true)
+                                                         |  3. run the SQL queries
+                                                         |     (reporting/queries.py)
+                                                         |  4. build sections, find gaps,
+                                                         |     match predictions to incidents
+                                                         |  5. rule-based recommendations
+                                                         |  6. save: status ready + data JSON
+                                                         |     (or failed + the error)
+                                                         v
+                                              reports table (PostgreSQL)
+                                                         |
+                       GET /api/reports/{id}/download?format=pdf|csv
+                                                         v
+                              PDF with charts (reportlab)   CSV (opens in Excel)
+```
+
+The PDF and the CSV are drawn from the **saved** data, so a download months
+later shows exactly the numbers the report was made with.
+
+### The three report types
+
+| Type | Period | Contents |
+|---|---|---|
+| **Incident report** | From detection to recovery of one incident | Timeline: prediction (if one came first) -> detection (with the value at that moment) -> fix proposed -> approved / rejected / expired -> action carried out -> verification -> recovery. Durations, the prediction's lead time, the metric during the incident with a chart, and whether the same problem happened 3+ times in 24 h |
+| **Daily summary** | One calendar day in `REPORT_TIMEZONE` (23 or 25 hours on a daylight-saving day) | Everything below |
+| **Custom range** | Any range up to 31 days | Everything below |
+
+A daily or custom report contains:
+
+- **Metrics:** average and peak CPU, memory, disk and network, with the time
+  of each peak and the number of readings (SQL `AVG`, `MAX`, `COUNT`; a missing
+  reading is `NULL` and is skipped, never counted as 0).
+- **Monitoring gaps:** every stretch with no reading for longer than 3 poll
+  intervals (45 s by default), including the start and end of the period, and
+  the coverage in percent. Failed monitoring runs and their most common error.
+- **Incidents** by severity, resolved / still open, **mean time to resolve**
+  (average of resolved_at - opened_at).
+- **Predictions** made, and how many were **followed by a real incident** on the
+  same metric within `REPORT_PREDICTION_WINDOW_MINUTES` (60); incidents that
+  came with no warning; average and peak risk.
+- **Remediation actions:** approved, rejected, expired, succeeded, failed, dry runs.
+- **Deployments and rollbacks:** deployments, automatic rollbacks (a deployment
+  ending `rolled_back`), manual rollbacks, blocked requests.
+- **Recommendations** (below), and a chart of CPU and memory over the period.
+
+A period that is not over yet (e.g. "today") is marked **PARTIAL** and is never
+treated as a duplicate, so asking again later gives fresh numbers.
+
+### Recommendations: fixed rules, each with its evidence
+
+Every recommendation is one rule in
+[reporting/recommendations.py](backend/app/reporting/recommendations.py). It
+carries an `evidence` object with exactly the numbers the rule looked at, shown
+under "Data behind this" on the page and in the PDF.
+
+| Rule | Fires when | Says (shortened) |
+|---|---|---|
+| `monitoring-gaps` | Coverage below 95% | Readings are missing for X min; check the backend and Prometheus were running |
+| `cpu-peak`, `memory-peak`, `disk-peak` | Peak at or above the critical limit | The metric reached X%, over its critical limit |
+| `slow-resolution` | Mean time to resolve over 30 min | Incidents took X on average to resolve |
+| `still-open` | Incidents still open at the end | X incident(s) are still open |
+| `approvals-expired` | Any proposal expired | Nobody answered X proposal(s) in time |
+| `fixes-rejected` | 2 or more rejected | Review the playbook for those cases |
+| `fixes-failed` | Any action failed verification | X fix(es) did not work |
+| `deployments-undone` | Any rollback | X deployment(s) were rolled back |
+| `deployments-blocked` | 3 or more blocked requests | Deployments were repeatedly refused by pre-checks |
+| `predictions-unconfirmed` | 3+ predictions, none followed by an incident | The forecasts may be too sensitive |
+| `incidents-unpredicted` | Host incidents with no warning | Sudden spikes cannot be forecast from a trend |
+| `all-clear` | None of the above | Nothing needed attention |
+
+Incident reports add: `no-fix-proposed`, `approval-expired`, `fix-rejected`,
+`fix-failed`, `recurring` (3+ in 24 h), and `predicted-in-advance` /
+`not-predicted`.
+
+### Duplicates
+
+A finished period has a key such as `daily:2026-12-21T00:00:00+00:00/...`, and
+a resolved incident `incident:8`. The `reports.dedup_key` column is
+**UNIQUE**, so PostgreSQL itself refuses a second row, even from two requests
+in the same millisecond. Asking again returns the existing report with
+`duplicate: true` (HTTP 200 instead of 201). A **failed** report may be retried:
+a compare-and-set update (`failed -> generating`) lets exactly one retry run.
+
+### A failed report never stops anything else
+
+- Reporting only reads; it holds no lock the other agents need.
+- The graph's `report` node catches **every** error: the run is saved as usual,
+  with a failed agent call and a warning note.
+- An error while building is saved on the report row (`status = failed`,
+  `error = ...`). A report stuck in `generating` (the backend died mid-way) is
+  marked failed after 5 minutes. The ticker retries the daily report 10 minutes
+  after a failure.
+- If PostgreSQL is down, the API answers `503 database_unreachable`; monitoring
+  carries on exactly as in Phase 2.
+
+### Reports API
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/reports?type=daily&limit=50` | Reports newest first (without data), how many are generating, the settings and when the next daily report is due |
+| `POST /api/reports` | Generates one. Body: `{"type": "daily", "date": "2026-12-21"}`, `{"type": "custom", "start": "2026-12-22T08:00", "end": "2026-12-22T12:00"}` or `{"type": "incident", "incident_id": 8}`; optional `requested_by`. **201** new, **200** duplicate. No token: a report only reads |
+| `GET /api/reports/{id}` | One report with all its data |
+| `GET /api/reports/{id}/download?format=pdf` | The PDF (or `format=csv`) |
+
+A time without a zone (`2026-12-22T08:00`) is read in `REPORT_TIMEZONE`; one
+with a zone (`...Z`, `+05:30`) is used as given.
+
+### The Reports page
+
+**Generate a report** (type, day or range, incident), the **saved reports**
+list with status badges and PDF/CSV buttons, a **preview** of the selected
+report (summary, SIMULATED notes, every section, the incident timeline, a
+chart, and the recommendations with their evidence), and the agent graph,
+where the **Reporting** box pulses while a report is being generated.
+
 ## Database tables
 
 Created automatically by the backend the first time it connects (SQLAlchemy
 `create_all`), so there is no SQL to run. The data lives in the Docker volume
 `postgres-data` and survives restarts. Alembic migrations were not used: new
-tables are created automatically, and no existing column has had to change. If
-a later phase needs to alter a column, add Alembic then.
+tables are created automatically. Phase 4 added one column to an existing
+table (`incidents.target`); `Database.ensure_schema` adds it with one
+`ALTER TABLE` when it finds a Phase 3 database, so nothing has to be reset.
 
 | Table | Columns |
 |---|---|
 | `metrics_snapshots` | timestamp, cpu, memory, disk (percent), network (bytes/s received + sent), load (1-minute average) |
-| `incidents` | id, severity (`warning`/`critical`), metric, value, threshold, status (`open`/`resolved`), opened_at, resolved_at |
+| `incidents` | id, severity (`warning`/`critical`), metric, **target** (container name for `container_cpu`, else NULL; Phase 4), value, threshold, status (`open`/`resolved`), opened_at, resolved_at |
 | `predictions` | id, created_at, run_id, metric, risk (0-100), predicted_time_to_failure (seconds), model_version, driver, reason. **One row per metric per run** |
 | `predicted_incidents` | id, metric, severity, risk, reason, predicted_time_to_failure, model_version, status (`open`/`resolved`), opened_at, resolved_at |
-| `agent_actions` | id, agent_name, action, details (JSON), status (`not_implemented` for stubs), created_at |
-| `events` | id, created_at, run_id, level, source, message, details (JSON) |
+| `agent_actions` | id, agent_name, action, details (JSON), status (`completed`/`failed`; `not_implemented` was used by stubs until Phase 6), created_at |
+| `events` | id, created_at, run_id, level, source, message, details (JSON). Since Phase 4 also one row per remediation status change (`source = remediate`), and since Phase 5 per deployment status change or blocked request (`source = deploy`) |
+| `deployments` (Phase 5) | id, app, kind (`deploy`/`rollback`), from_version, to_version, status, requested_by, reason, approver, decision_note, prechecks (JSON), health_results (JSON, one entry per health check), metrics (JSON), rollback_reason, error, incident_id, requested_at, expires_at, decided_at, deploy_started_at, verify_started_at, rollback_started_at, finished_at. A partial unique index allows **one active deployment per app**. Rows are never deleted |
+| `remediation_actions` (Phase 4) | id, source (`incident`/`predicted`), incident_id, metric, playbook_id, action, target, read_only, reason, risk, expected_effect, attempt, recover_below, dry_run, status, approver, decision_note, proposed_at, expires_at, decided_at, started_at, executed_at, finished_at, metrics_before, metrics_after (JSON), result (JSON), verification (JSON), error. **Rows are never deleted: this is the audit trail** |
+| `reports` (Phase 6) | id, **type** (`incident`/`daily`/`custom`), period_start, period_end, timezone, incident_id, trigger (`incident_resolved`/`schedule`/`manual`), requested_by, **status** (`generating`/`ready`/`failed`), title, **summary**, **data** (JSON: every section, the series for the charts, the recommendations), dedup_key (**UNIQUE**: prevents duplicates), **created_at**, finished_at, **error** |
+| `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow (remediation and deployment) |
 
 A missing reading is stored as `NULL`, never as 0. No snapshot is written when
 monitoring failed, and no prediction row either.
@@ -222,17 +726,26 @@ Copy-Item .env.example .env
 ```
 
 Every setting has a default, so this step is only needed to change a port,
-a password or the poll interval. See [Configuration](#configuration).
+a password or the poll interval, **and to set `APPROVER_TOKEN`**, without which
+remediation proposals can be seen but not approved. See [Configuration](#configuration).
 
-**1. Docker services (Prometheus, Grafana, Node Exporter, PostgreSQL)**
+**1. Docker services (Prometheus, Grafana, Node Exporter, PostgreSQL, socket proxy) and the demo-app versions**
 
 ```powershell
-docker compose up -d
+docker compose up -d --build --remove-orphans
+docker compose --profile demo build
+docker compose --profile demo up --no-start
 docker compose ps
 ```
 
-All four should be running, and `postgres` should say `healthy`. Open
-<http://localhost:9090/targets>: both targets should be **UP**.
+The first line starts the five services (`postgres` should say `healthy`);
+`--remove-orphans` removes Phase 4's `synagents-demo-app` container if you have
+one. The next two build the three demo-app versions and create their
+containers **stopped**: the Deployment Agent starts them (see
+[Deployment](#deployment-agent-phase-5)). **No demo-app runs until you deploy
+v1** from the Deployments tab (step 2 of the
+[Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback)), so the
+Prometheus target `containers` shows the stopped versions as DOWN until then.
 
 **2. Backend**
 
@@ -260,7 +773,9 @@ npm.cmd run dev
 
 | Page | Address |
 |---|---|
-| Dashboard (tabs: System monitor, Orchestrator, Predictions) | <http://localhost:5173> |
+| Dashboard (tabs: System monitor, Orchestrator, Predictions, Remediation, Deployments) | <http://localhost:5173> |
+| demo-app v1 (SIMULATED FAULT button), once deployed | <http://localhost:8088> |
+| demo-app v2 / v3-broken, while running | <http://localhost:8089> / <http://localhost:8090> |
 | API documentation | <http://localhost:8000/docs> |
 | Prometheus | <http://localhost:9090> |
 | Grafana | <http://localhost:3000>, login `admin` / `admin`, folder **SynAgents** |
@@ -286,6 +801,194 @@ because Postgres only reads them when it creates a new volume.
 The trained model lives outside the database, in `backend/models/`. Deleting
 that file simply means there is no model until the next training run; nothing
 else breaks.
+
+## Phase 4 demo: incident -> approval -> restart -> recovery
+
+For Windows 10/11 with Docker Desktop, in PowerShell from the project folder.
+Allow about 5 minutes.
+
+**1. Set an approver token** (once). In `.env` (copy `.env.example` first):
+
+```powershell
+.\backend\.venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(24))"
+# paste the output after APPROVER_TOKEN= in .env
+```
+
+**2. Start everything**, as in [Setup](#setup) step 1, then the backend and
+the dashboard (restart the backend if it was running, so it reads the token).
+Since Phase 5 the demo-app is deployed, not just started: on the
+**Deployments** tab deploy **v1** and approve it (step 2 of the
+[Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback)). Open
+<http://localhost:9090/targets>: `node`, `prometheus` and the
+`synagents-demo-v1` entry of `containers` should be **UP**.
+
+**3. Cause the SIMULATED FAULT.** Open <http://localhost:8088> and press
+**SIMULATED FAULT: start CPU load**. (Or: `Invoke-RestMethod -Method Post http://localhost:8088/fault/start`.)
+The load is real but fenced in: the container may use half a CPU core.
+
+**4. Watch it happen** on the dashboard, **Remediation** tab:
+
+| After | What you see |
+|---|---|
+| ~15-30 s | Orchestrator tab: an incident `container_cpu (synagents-demo-v1)`, critical |
+| one run later | Remediation tab: **Pending approvals** shows `restart_container on synagents-demo-v1`, the reason, risk *medium*, the expected effect and a 15-minute countdown. The agent graph shows "1 awaiting approval" under Remediation |
+| | Nothing has been restarted. Monitoring runs carry on every 15 s |
+
+**5. Approve.** Press **Approve**, enter your name and the token, confirm.
+The status goes `approved -> running`; the demo-app restarts (its page reloads
+with "normal"), and about 30 s later the row becomes **succeeded** with
+*Before ~100%* and *After a few %*, and the incident is **resolved**.
+
+**Variations worth showing:**
+
+- **Reject** instead: the row becomes `rejected`, nothing restarts, and the
+  incident appears under "Left for a human". Stop the fault by hand on the
+  demo-app page.
+- **Failed verification**: start the fault, approve, then press the fault
+  button again straight after the restart. Verification sees the CPU still
+  high: `failed`, incident open. After the cooldown a second attempt is
+  proposed; if that fails too it is **ESCALATED** and the agent stops.
+- **Survives a restart**: with a proposal pending, stop the backend (Ctrl+C)
+  and start it again. The proposal is still there, and Approve resumes the
+  same paused workflow from PostgreSQL.
+- **Dry run**: set `REMEDIATION_DRY_RUN=true`, restart the backend. Proposals
+  and rows say DRY RUN, Approve shows what would happen, nothing restarts,
+  and the row ends as `dry_run`.
+- **Docker unavailable**: `docker compose stop socket-proxy`. The agent says
+  "Docker is unavailable ... nothing is proposed"; an approved action fails
+  with "Cannot reach Docker".
+- **Check the proxy for yourself**: `curl.exe -X POST http://127.0.0.1:2375/containers/create`
+  answers **403**: the proxy refuses anything that is not on its list.
+
+The fault also stops by itself after 10 minutes.
+
+## Phase 5 demo: deploy -> verify -> automatic rollback
+
+For Windows 10/11 with Docker Desktop, in PowerShell from the project folder.
+Allow about 10 minutes. Needs `APPROVER_TOKEN` in `.env` (step 1 of the
+[Phase 4 demo](#phase-4-demo-incident---approval---restart---recovery)).
+
+**1. Build the three versions and create their containers, stopped** (once,
+and again after you change [demo/app/](demo/app/app.py)):
+
+```powershell
+docker compose up -d --build --remove-orphans     # the stack; also removes Phase 4's synagents-demo-app
+docker compose --profile demo build               # images synagents-demo-app:v1, :v2, :v3-broken
+docker compose --profile demo up --no-start       # containers synagents-demo-v1/-v2/-v3-broken, STOPPED
+docker compose --profile demo ps -a               # three demo containers, "Created"
+docker images synagents-demo-app                  # three tags
+```
+
+Start (or restart) the backend and the dashboard as in [Setup](#setup), and
+open the **Deployments** tab. Enter your name and the token once; the tab
+remembers them until it is closed.
+
+**2. First deployment: v1.** Nothing is live yet. Pick **v1**, press
+**Request deployment**. The pre-checks pass, the timeline shows *Requested*
+and a countdown. Press **Approve**. Within about 30 s the timeline goes
+*Deploying -> Verifying* (five health checks appear as PASS) -> **Succeeded**.
+<http://localhost:8088> shows the demo app, version v1.
+
+**3. A healthy update: v2.** Pick **v2**, request, approve. While it verifies,
+both <http://localhost:8088> (v1) and <http://localhost:8089> (v2) answer:
+the old version keeps running until the new one passes. Then v1 is stopped,
+"Current version" says **v2**, and "Previous version" says v1.
+
+**4. A broken update: v3-broken (SIMULATED FAULT).** Pick **v3-broken**
+(badge "SIMULATED FAULT"), request, approve. The timeline shows *Verifying*,
+the first health check **FAIL** (`HTTP 503 ... SIMULATED FAULT`), then
+*Rolling back*, v2's own health checks **PASS**, and the end status
+**rolled_back**. v2 never stopped serving. History shows
+"v3-broken: failed check 1 · v2 after rollback: 5/5 passed".
+
+**5. Manual rollback.** Press **Roll back to v1** under "Current version",
+then approve it. It is verified like any deployment.
+
+**Variations worth showing:**
+
+- **Blocked pre-checks**: request the live version again ("already the live
+  version"), or run [scripts/demo-load.ps1](scripts/demo-load.ps1) first so the
+  risk score rises above 60 or a critical incident opens: the request is refused
+  and every reason is listed. Nothing is saved as a request.
+- **Reject** and **expiry**: reject a request, or leave one for 15 minutes:
+  `rejected` / `expired`, nothing started.
+- **Double click**: approve the same request twice (e.g. from two browser
+  tabs): the second answers `not_pending`, it deploys once.
+- **Backend restart during verification**: approve v2, and while the timeline
+  says *Verifying*, stop the backend (Ctrl+C) and start it again. Within 10 s
+  it rolls back, with the reason "The backend stopped while this deployment
+  was in progress ...".
+- **Failed rollback** is hard to cause by hand on purpose (the previous
+  version would have to break during the few seconds of the rollback), so it
+  is shown by the test `test_failed_rollback_opens_a_critical_incident`: the
+  deployment ends as `failed` and a critical incident `deployment` opens.
+- **Docker unavailable**: `docker compose stop socket-proxy`, then request a
+  deployment: refused with "Cannot reach Docker through the socket proxy". `docker compose start socket-proxy` to fix.
+- **Check it for yourself**:
+  `docker ps --filter label=synagents.deployable=true` shows exactly one
+  version running, and
+  `curl.exe http://localhost:8090/health` (while v3 runs) answers 503.
+
+## Phase 6 demo: incident -> report -> PDF
+
+For Windows 10/11 with Docker Desktop, in PowerShell from the project folder.
+Allow about 10 minutes.
+
+**1. Install the two new packages** (once): `reportlab` draws the PDF and
+`tzdata` gives Windows the time-zone database.
+
+```powershell
+cd backend
+.venv\Scripts\pip install -r requirements.txt
+cd ..
+```
+
+**2. Choose the time zone** (optional) in `.env`, e.g. `REPORT_TIMEZONE=Asia/Kolkata`.
+Leave the other `REPORT_*` settings as they are.
+
+**3. Start everything** as usual: `docker compose up -d`, then the backend
+(`cd backend; .venv\Scripts\python -m app`) and the dashboard
+(`cd frontend; npm run dev`). Open http://localhost:5173 and the **Reports** tab.
+On the first start the agent already makes an incident report for each
+incident resolved in the last 24 hours, and yesterday's daily summary.
+
+**4. Make an incident happen**, as in the earlier demos:
+
+```powershell
+.\scripts\demo-load.ps1 -Seconds 120      # SIMULATED LOAD; the readings are real
+```
+
+About a minute after the load ends the incident resolves, and within a minute
+an **incident report** appears in the list by itself (trigger "Incident
+resolved"). Click **View**: the timeline shows detection with the real value,
+any prediction before it, and recovery.
+
+**5. Generate a daily summary** for today with the form: it is marked
+**PARTIAL**, because the day is not over. Then a **custom range** of the last
+hour.
+
+**6. Show duplicate prevention:** generate yesterday's daily summary twice. The
+second time says "already exists, so it was not made again", and no new row
+appears.
+
+**7. Download** the PDF (tables, CPU/memory chart, remediation and deployment
+bar charts, recommendations with their evidence) and the CSV (opens in Excel).
+
+**8. Show that numbers are real:** compare the CSV with SQL, e.g. for 21 December:
+
+```powershell
+docker compose exec postgres psql -U synagents -d synagents -c "SELECT count(*), round(avg(cpu)::numeric,2), max(cpu) FROM metrics_snapshots WHERE timestamp >= '2026-12-21' AND timestamp < '2026-12-22';"
+```
+
+(Use the period's UTC start and end if `REPORT_TIMEZONE` is not UTC: the
+report's `period_start` and `period_end` are in the list.) Measured on the
+development machine: 393 readings, average 28.41%, peak 99.77%, the same as the
+report.
+
+**9. Show that a failure stops nothing:** `docker compose stop postgres`. The
+Reports page shows "database unreachable" (503) and makes nothing up; the
+monitor page keeps showing live metrics. `docker compose start postgres` and it
+recovers. Do **not** use `docker compose down -v`, which deletes the data.
 
 ## How the prediction works, in simple words
 
@@ -545,7 +1248,7 @@ Predictions page. What to expect, measured on a 14-core Docker VM:
 | ~30s | CPU climbs (the reading is a 30-second average, so it lags) |
 | ~40s | the risk score rises and a predicted failure opens, once three runs agree |
 | ~60s | CPU passes 85% and a **real** incident opens as well |
-| | the orchestrator routes to remediation (still a Phase 4 stub) |
+| | the orchestrator routes to remediation; host CPU is critical, so the playbook collects read-only diagnostics (no restart: the load is not in a labelled container) |
 | ~1 min after it ends | both close again |
 
 If a load container is ever left behind, find it with `docker ps` and stop it
@@ -555,8 +1258,9 @@ with `docker stop <id>`.
 
 - **Agent graph**: the real graph, read from LangGraph. The boxes and arrows
   of the **last run** are highlighted (thick blue, with a tick on visited
-  nodes) and the path is also written as text underneath. Dashed boxes are
-  stubs. Dashed arrows are the conditional choices made by `route`.
+  nodes) and the path is also written as text underneath. Every box is a
+  real agent (no stubs since Phase 6). The Deploy box pulses while a deployment
+  is running, and the Reporting box while a report is being generated. Dashed arrows are the conditional choices made by `route`.
 - **Run orchestrator now**: runs the graph once and refreshes the tables.
 - **Last run**: the route chosen and why, the metrics seen, and the number of
   active incidents and pending actions. After a backend restart this is
@@ -591,6 +1295,17 @@ seconds a **critical** incident opens and the path becomes
 | `GET /api/predicted-incidents?status=open&limit=100` | Predicted failures, kept apart from real incidents |
 | `GET /api/model/info` | Model version, when it was trained, how many samples, the measured scores, and the last training attempt |
 | `POST /api/predict/train` | Trains now. 200 with the new model's details, or **422** with the real numbers if there is too little data |
+| `GET /api/remediation/actions?status=&limit=100` | Every remediation action, newest first, with before/after metrics and verification (Phase 4) |
+| `GET /api/remediation/pending` | Proposals waiting for a human with `seconds_left`, incidents "left for a human", and the settings (dry run, approvals enabled) |
+| `POST /api/remediation/{id}/approve` | Header `X-Approver-Token`, body `{"approver": "name", "note": "optional"}`. Runs the action after replying, then verifies it |
+| `POST /api/remediation/{id}/reject` | Same header and body. The action will never run |
+| `GET /api/deployments/versions` | The allowlisted versions (image built? container exists? running? live?), the live and previous version, the active deployment with `seconds_left`, the last one, and the settings (Phase 5) |
+| `GET /api/deployments?limit=50` | Deployment history, newest first, with pre-checks and every health result |
+| `GET /api/deployments/{id}` | One deployment |
+| `POST /api/deployments` | Header `X-Approver-Token`, body `{"version": "v2", "requested_by": "name", "reason": "optional"}`. Runs the orchestrator with this request; 200 = awaits approval, **409 `deployment_blocked`** lists each failed pre-check |
+| `POST /api/deployments/rollback` | Same header, body `{"requested_by": "name", "reason": "optional"}`. Creates a rollback request to the previous version, which also needs approval |
+| `POST /api/deployments/{id}/approve` | Same header, body `{"approver": "name", "note": "optional"}`. Deploys and verifies after replying |
+| `POST /api/deployments/{id}/reject` | Same header and body. Nothing is deployed |
 
 A missing reading is `null`, never `0`. Every error has the same format:
 
@@ -616,7 +1331,20 @@ A missing reading is `null`, never `0`. Every error has the same format:
 | `training_in_progress` | 409 | A training run is already going (the 6-hourly one, or another click) |
 | `not_enough_training_data` | 422 | Fewer than 50 usable readings, or less than 60 minutes of them. The reply carries the counts |
 | `no_variation_in_training_data` | 422 | Every feature is identical in every reading, so the model would learn nothing |
-| `invalid_request` | 422 | Bad value, for example an unknown `range` |
+| `invalid_request` | 422 | Bad value, for example an unknown `range`, or no `approver` name |
+| `missing_approver_token` | 401 | Approve/reject without the `X-Approver-Token` header |
+| `invalid_approver_token` | 403 | The token does not match `APPROVER_TOKEN` |
+| `approvals_disabled` | 503 | `APPROVER_TOKEN` is empty in `.env` |
+| `action_not_found` | 404 | No remediation action with that id |
+| `deployment_not_found` | 404 | No deployment with that id |
+| `deployment_blocked` | 409 | A deployment pre-check failed. `reasons` says why in plain English, `checks` lists every check |
+| `invalid_report_request` | 422 | A report request that cannot be made: end before start, a range over 31 days, a period that has not started, a missing date or incident id |
+| `report_not_found` | 404 | No report with that id |
+| `incident_not_found` | 404 | An incident report was asked for an incident that does not exist |
+| `report_not_ready` | 409 | Download of a report that is still generating, or that failed (its `error` says why) |
+| `not_pending` | 409 | Already approved, rejected, running or finished: e.g. the second click on Approve. Nothing runs |
+| `approval_expired` | 410 | The 15 minutes are over. It did not run |
+| `conflict` | 503 | The database refused a duplicate row (a second active action for one incident) |
 
 If Prometheus is down, `POST /api/orchestrator/run` still answers 200: the run
 completed, and its `monitoring_error` field explains why there are no numbers.
@@ -647,6 +1375,25 @@ read it. Real environment variables win over the file.
 | `RETRAIN_INTERVAL_HOURS` | 6 | How often the model retrains by itself |
 | `MIN_TRAINING_MINUTES` | 60 | Shortest history that may be trained on |
 | `MIN_TRAINING_ROWS` | 50 | Fewest usable readings that may be trained on |
+| `APPROVER_TOKEN` | *(empty = approvals off)* | Required in the `X-Approver-Token` header to approve or reject (Phase 4) |
+| `REMEDIATION_DRY_RUN` | false | `true` = check everything, change nothing; rows labelled DRY RUN |
+| `DOCKER_PROXY_PORT` | 2375 | The socket proxy on this computer (Docker, and the backend) |
+| `DEMO_APP_PORT` | 8088 | demo-app v1's page |
+| `DEMO_V2_PORT` / `DEMO_V3_PORT` | 8089 / 8090 | demo-app v2 and v3-broken (Phase 5) |
+| `DEPLOY_MAX_RISK` | 60 | A deployment is blocked when the predicted risk is at or above this (0-100) |
+| `DEPLOY_HEALTH_CHECKS` | 5 | Health checks in a row a new version must pass |
+| `DEPLOY_HEALTH_INTERVAL_SECONDS` | 3 | Gap between two health checks |
+| `DEPLOY_VERIFY_TIMEOUT_SECONDS` | 120 | Verification (or a rollback) taking longer counts as failed |
+| `APPROVAL_TIMEOUT_MINUTES` | 15 | A proposal or deployment request expires after this |
+| `VERIFY_WAIT_SECONDS` | 30 | Wait before re-reading the metric |
+| `ACTION_TIMEOUT_SECONDS` | 60 | An action running longer is failed |
+| `REMEDIATION_COOLDOWN_SECONDS` | 120 | Gap between two actions on one container |
+| `REMEDIATION_MAX_ATTEMPTS` | 2 | Failed attempts per incident before escalating to a human |
+| `REPORT_TIMEZONE` | UTC | Time zone of report days and times (IANA name, e.g. `Asia/Kolkata`) (Phase 6) |
+| `REPORT_DAILY_ENABLED` | true | Make yesterday's daily summary automatically |
+| `REPORT_DAILY_AT` | 00:05 | ...after this time of day (HH:MM, in `REPORT_TIMEZONE`) |
+| `REPORT_INCIDENT_AUTO` | true | Make an incident report when an incident is resolved |
+| `REPORT_PREDICTION_WINDOW_MINUTES` | 60 | A prediction "came true" if an incident on the same metric opened within this time |
 
 The default password is for local development only. The database port is bound
 to `127.0.0.1`, so other computers cannot reach it.
@@ -655,8 +1402,9 @@ The two training minimums are deliberately low so the project can be
 demonstrated in one sitting. They are a floor, not a recommendation: see
 [Limitations](#limitations-read-this-before-quoting-the-accuracy).
 
-Advanced: `PROMETHEUS_URL`, `PROMETHEUS_TIMEOUT_SECONDS`, `DATABASE_URL` and
-`POSTGRES_HOST` override the values built from the settings above.
+Advanced: `PROMETHEUS_URL`, `PROMETHEUS_TIMEOUT_SECONDS`, `DATABASE_URL`,
+`POSTGRES_HOST`, `DOCKER_PROXY_URL`, `PLAYBOOK_PATH` and `DEMO_TEMP_DIR`
+override the values built from the settings above.
 
 ## Which machine is being measured?
 
@@ -733,7 +1481,7 @@ real connection to a closed port to prove the "database down" messages.
 | File | What it covers |
 |---|---|
 | `test_rules.py` | Limits, incident opening / updating / resolving, every routing rule, including "critical beats a manual request" and "missing data never resolves" |
-| `test_orchestrator.py` | The whole graph: path taken for each route, rows saved, stubs labelled, Prometheus down, database down, overlapping runs |
+| `test_orchestrator.py` | The whole graph: path taken for each route, rows saved, every node real (no stubs), Prometheus down, database down, overlapping runs |
 | `test_orchestrator_api.py` | The Phase 2 endpoints and their error codes |
 | `test_features.py` | Feature engineering: missing readings dropped not filled, gaps breaking the series, a mostly-missing metric dropped, warm-up rows counted |
 | `test_forecast.py` | The fitted line, the predicted crossing time, and every case where a forecast is refused (scattered, flat, falling, too far away) |
@@ -741,6 +1489,19 @@ real connection to a closed port to prove the "database down" messages.
 | `test_trainer.py` | Labelling, the time-based split, real evaluation, and each "not enough data" refusal including the flat-data one |
 | `test_predictive_api.py` | The prediction endpoints, training, the 422 refusal with its counts, and training while the database is down |
 | `test_api.py` | The Phase 1 endpoints |
+| `test_remediation_rules.py` | Playbook selection, a playbook with a non-allowlisted action refused, risk floors, allowlist and label blocking, protected containers, path-like names, the temp-folder rules, dry run, every `decide()` rule (duplicates, rejected, 2 attempts, cooldown), the Phase 3 database upgrade, and the PostgreSQL checkpointer wrapper |
+| `test_deployment_checks.py` | Every pre-check on its own (allowlist, image, labels, older build, two running, already live, Phase 4 container, other deployment, remediation, critical incident, risk limit and unknown risk), and the health probe (wrong version, bad JSON, 503) |
+| `test_deployment_flow.py` | End to end with a fake Docker and fake demo apps: success, first deployment, failed health check with rollback, failed rollback with incident, timeout, Prometheus not scraping, manual rollback, rejection, expiry, double approval, every blocked pre-check, simultaneous deployments, remediation waiting, Docker unavailable before and during, and restarts at each stage |
+| `test_deployment_api.py` | The deployment endpoints, the token on all four POSTs, 409 with reasons, and the graph's real deploy node |
+| `test_reporting_calculations.py` | Every number of a report against a hand-made dataset whose answers are worked out in [report_data.py](backend/tests/report_data.py): averages, peaks and their times, gaps and coverage, incidents by severity, MTTR, predictions followed, remediation and deployment counts, the incident timeline, each recommendation rule, and empty periods ("No data for this period") |
+| `test_reporting_periods.py` | Days in UTC, India (+05:30) and London on both daylight-saving days (23 and 25 hours), custom ranges with and without a zone, partial periods, refused periods, and the daily schedule |
+| `test_reporting_service.py` | Duplicates (asked twice, at the same instant, and the database's own unique index), retry of a failed report, stale reports, PostgreSQL down, the graph node never raising, the ticker surviving errors, automatic incident and daily reports, and a failing report not stopping monitoring |
+| `test_reporting_api.py` | The report endpoints and their error codes, 503 on every one with the database down, PDF and CSV downloads (numbers, time-zone offsets, sections, charts, empty periods) |
+| `test_remediation_flow.py` | End to end with a fake Docker: proposal pauses the workflow, monitoring not blocked, approve -> verified success -> incident resolved, double approval runs once, reject, expiry, resuming after a restart (pending and approved), an action interrupted mid-run is not repeated, failed verification and escalation, Docker unavailable (proposing and executing), Prometheus down while verifying, timeout, dry run, read-only auto-run, and every API error code |
+
+With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
+`requirements-dev.txt`). Phase 6 result: **343 passed**, 92% of the backend
+code covered.
 
 The accuracy figures in the tests are **never asserted to be good**. The tests
 check that a figure is measured honestly or reported as not measured; what the
@@ -750,7 +1511,8 @@ number turns out to be is a property of the data, not of the code.
 
 ```text
 .env.example                      The one settings file (copy to .env)
-docker-compose.yml                Prometheus, Node Exporter, Grafana, PostgreSQL
+docker-compose.yml                Prometheus, Node Exporter, Grafana, PostgreSQL, socket-proxy,
+                                  and demo-v1 / demo-v2 / demo-v3-broken (profile "demo")
 backend/
   app/
     __main__.py                   `python -m app`: starts the API on BACKEND_PORT
@@ -760,7 +1522,30 @@ backend/
     agents/
       monitoring/                 Phase 1 Monitoring Agent (real)
       predictive_agent.py         Phase 3 Predictive Failure Agent (real)
-      stubs.py                    Remediation, Deployment, Reporting (stubs)
+      remediation_agent.py        Phase 4 Remediation Agent (real): decides and proposes
+      deployment_agent.py         Phase 5 Deployment Agent (real): the graph's deploy node
+      reporting_agent.py          Phase 6 Reporting Agent (real): the graph's report node
+    deployment/                   Phase 5 machinery
+      versions.py                 The ALLOWLIST of versions, images, containers, ports
+      checks.py                   The pre-checks (pure function, plain-English reasons)
+      health.py                   One /health check of a version
+      workflow.py                 The deployment LangGraph (interrupt, deploy, verify, rollback)
+      service.py                  Request, approve, reject, expire, deploy, verify, roll back, recover
+    reporting/                    Phase 6 machinery
+      periods.py                  Which time span a report covers, in which time zone
+      queries.py                  The SQL behind every number in a report
+      builder.py                  Puts the query results together into one report
+      recommendations.py          The plain-English rules, each with its evidence
+      export.py                   The same report as CSV, or as a PDF with charts
+      service.py                  Generate without duplicates, schedule, retry, recover
+    remediation/                  Phase 4 machinery
+      actions.py                  The ALLOWLIST and the target safety checks
+      docker_client.py            Tiny Docker API client (socket proxy only)
+      playbook.py                 Loads and validates playbooks.yml
+      probes.py                   Reads one metric for before/after
+      workflow.py                 The approval LangGraph (interrupt, execute, verify)
+      checkpointer.py             PostgreSQL checkpointer for paused workflows
+      service.py                  Approve, reject, expire, recover, execute, verify
     ml/
       features.py                 Readings -> 20 features, with the honesty rules
       forecast.py                 The fitted trend line and time-to-limit
@@ -773,16 +1558,24 @@ backend/
       graph.py                    The LangGraph: nodes and edges
       service.py                  Scheduler, retraining, saving to the database
     db/
-      models.py                   The six tables
+      models.py                   The nine tables (reports added in Phase 6)
       database.py                 Connection, automatic table creation, errors
       repository.py               All SQL queries
   models/                         The trained model (not in git; made by training)
+  playbooks.yml                   The remediation rules (Phase 4)
   tests/
 frontend/src/
   App.jsx                         Tabs
-  pages/                          MonitorPage, OrchestratorPage, PredictionsPage
-  components/                     AgentGraph, RiskGauge, ForecastChart, ...
+  pages/                          MonitorPage, OrchestratorPage, PredictionsPage, RemediationPage,
+                                  DeploymentsPage, ReportsPage
+  components/                     AgentGraph, PendingApprovals, ActionHistory, RiskGauge,
+                                  DeploymentTimeline, DeploymentHistory, ApproverForm,
+                                  ReportForm, ReportList, ReportPreview, ...
 monitoring/                       Prometheus and Grafana configuration
+demo/
+  app/                            The demo-app (SIMULATED FAULT button, /metrics, /health);
+                                  built as v1, v2 and v3-broken (SIMULATED FAULT)
+  scratch/                        The one folder clean_temp_files may empty
 scripts/
   demo-load.ps1                   SIMULATED LOAD, for a live demonstration
 ```
@@ -811,6 +1604,20 @@ scripts/
 | The Predictions page says no model is trained | Expected until an hour of history exists. Press **Retrain model**; if it refuses, the message gives the real counts |
 | Training is refused although the stack ran all day | The orchestrator only stores a snapshot while it is running, and a sleeping laptop stores nothing. Check `GET /api/model/info` - `last_attempt` shows the usable rows and the span |
 | `pip install` of scikit-learn takes a long time or fails | It is a large wheel. Retry on a faster network; on an unusual Python version there may be no wheel and it would have to compile, so use Python 3.11-3.13 |
+| Remediation tab: "Approvals are switched off" | Set `APPROVER_TOKEN` in `.env` and restart the backend |
+| Approve answers `invalid_approver_token` | The token typed in the dashboard differs from `.env`. It is remembered per browser tab; close the tab to type it again |
+| "Docker is unavailable ... socket proxy at http://127.0.0.1:2375" | `docker compose up -d socket-proxy`, then `docker compose logs socket-proxy`. If port 2375 is taken (Docker Desktop's "Expose daemon on tcp://localhost:2375" setting), set `DOCKER_PROXY_PORT=2376` in `.env` and restart Docker services and the backend |
+| Target `containers` is DOWN in Prometheus | Normal for versions that are not deployed (they are stopped). For the live one: `docker compose logs demo-v1` (or `demo-v2`) |
+| The fault does not open an incident | Check <http://localhost:8088/metrics> shows `synagents_container_cpu_usage_seconds_total`. If it is missing, the container cannot read its cgroup (unusual on Docker Desktop); `docker compose logs demo-v1` says why |
+| Deployment blocked: "There is no local image called ..." | `docker compose --profile demo build` |
+| Deployment blocked: "container ... does not exist" | `docker compose --profile demo up --no-start` |
+| Deployment blocked: "made from an OLDER build" | You rebuilt the image: `docker compose --profile demo up --no-start --force-recreate` (then deploy again; the recreated containers are stopped) |
+| Deployment blocked: "synagents-demo-app is still running" | Phase 4's container: `docker compose up -d --remove-orphans` |
+| Deployment blocked: "There is no current risk score" | Wait for the next orchestrator run (15 s), or check Prometheus is up |
+| Deployment blocked: "2 versions are running" | Someone started one by hand: `docker stop synagents-demo-v3-broken` (the one that should not run) |
+| Deployment fails: "Ports are not available" for 8089/8090 | Pick free ports in `.env` (`DEMO_V2_PORT`, `DEMO_V3_PORT`), run `docker compose --profile demo up --no-start --force-recreate`, restart the backend |
+| Docker answers 403 on start | The socket proxy is from before Phase 5: `docker compose up -d socket-proxy` (it needs `ALLOW_START=1`) |
+| A proposal is "Blocked by a safety rule" | The target lacks `synagents.remediable=true` or is a protected part of the system. This is by design |
 | The demo script says it cannot pull `stress-ng` | It falls back to busybox CPU loops by itself. For memory load too, pre-pull it once with `docker pull colinianking/stress-ng:latest` |
 
 **Fallback if Prometheus cannot reach Node Exporter:** in `docker-compose.yml`,
@@ -819,21 +1626,282 @@ replace `network_mode: host` with `networks: [monitoring]` under
 `docker compose up -d`. CPU, memory, disk and uptime stay correct, but the
 network card then shows only the traffic of the Node Exporter container.
 
+## Phase 4 limitations
+
+- **One backend process.** The compare-and-set makes double clicks safe in the
+  database, but "this action's workflow is being driven right now" is kept in
+  memory. Running two backends at once is not supported.
+- **One shared approver token**, not user accounts. The approver's name is
+  typed in and recorded, but not proven. Fine on one machine; a real system
+  would use proper logins.
+- **The proxy's `ALLOW_RESTARTS` also allows `kill`.** The backend never sends
+  it (there is no kill action), but the proxy alone would not stop it.
+- **The socket proxy mounts the Docker socket `:ro`.** That stops the file
+  being replaced, not API writes: the proxy's rules are what limit the API.
+- **Container metrics come from the demo-app itself** (its own cgroup), not
+  cAdvisor. cAdvisor needs the raw Docker socket and on Docker Desktop often
+  cannot see container names, which would undo rule 4 above. The kernel
+  counter it reads is the same one cAdvisor uses.
+- **Verification is one reading after 30 s.** A fault that comes back later is
+  caught by the normal monitoring, which opens a new incident.
+- **A new incident is handled one run (15 s) after it opens**, because it gets
+  its database id only when the run is saved, and the audit trail needs it.
+
+## Phase 5 limitations
+
+- **The containers must be created by hand** (one command), because the proxy
+  does not allow the backend to create them. This is deliberate (see the
+  review questions).
+- **A tiny race between the two agents**: a remediation proposed in the same
+  instant as a deployment request could pass each other's check. The
+  remediation then still needs a human's approval, who can see the deployment.
+- **The proxy's `ALLOW_START` allows starting any existing container.** The
+  backend only ever starts the three allowlisted, labelled ones; the proxy
+  alone would not stop it.
+- **Verification is five health checks and two Prometheus readings**, not real
+  user traffic. A fault that only shows up later is caught by normal monitoring.
+- **One backend process**, as in Phase 4.
+
+## Phase 6 limitations
+
+- **Container CPU is not stored per reading**, so an incident report on the
+  demo app shows its timeline and the incident's own values, and says "No data
+  for this period" for the metric chart instead of drawing one.
+- **Host CPU load from `scripts/demo-load.ps1` cannot be told apart** from
+  real work in the stored readings, so host incidents are not labelled
+  SIMULATED (the report says so in a note). Demo-app incidents and `v3-broken`
+  deployments are labelled.
+- **Recommendations are fixed rules**, not learned. They are easy to check,
+  but they only notice what a rule was written for.
+- **A prediction "followed by an incident"** only means an incident on the same
+  metric opened within the window; it does not prove the prediction caused or
+  foresaw it.
+- **Reports are made by one backend process.** Two backends would not make
+  duplicates (the unique index stops that), but both would try.
+- **Custom ranges are limited to 31 days**, to keep a report quick to build.
+- **The daily schedule is checked every minute**: a daily report arrives up to
+  a minute after `REPORT_DAILY_AT`, or when the backend next starts if it was off.
+
+## Likely review questions
+
+**Why not let the agent run any command the playbook says?**
+Because then a typo, or anyone who can edit one YAML file, could run anything
+on the machine. The playbook can only *choose* from four actions written in
+code; the code checks the target each time.
+
+**How do you prevent a double click from restarting twice?**
+`UPDATE ... WHERE status = 'proposed'` is atomic in PostgreSQL. Only the first
+request changes the row; the second sees zero rows changed and answers 409.
+Execution does the same with `approved -> running`. Tested in
+`test_double_approval_runs_the_action_only_once` and `test_api_approve_twice_runs_once`.
+
+**What does `interrupt()` actually do?**
+It stops the LangGraph workflow in the middle of a node and saves its state
+through the checkpointer (PostgreSQL here). Later, `Command(resume=...)` on the
+same `thread_id` continues it. LangGraph runs the paused node again from its
+start, which is why that node re-reads the decision from the database.
+
+**Why doesn't the main graph wait for approval?**
+It runs every 15 s and must keep monitoring. Waiting there would freeze it for
+up to 15 minutes. Each action gets its own small workflow thread instead.
+
+**What happens if the backend crashes?**
+Pending approvals are rows plus paused checkpoints in PostgreSQL, so they are
+still there and can be approved. An approved action that had not started is
+carried on by the ticker. An action that was half-way through the Docker call
+is marked failed, "not known whether it happened", and is never repeated
+blindly. Tests: `..._survives_a_backend_restart`, `..._just_before_a_crash_...`,
+`..._interrupted_mid_run_is_failed_not_repeated`.
+
+**How do you know the fix worked?**
+We don't trust Docker's "OK". After 30 s we re-read the same metric from
+Prometheus and check that Docker shows the container restarted after the
+action. Only then: `succeeded`, and only then is the incident resolved. If
+Prometheus cannot be read, it is a failure.
+
+**What if the fix doesn't work?**
+The action is `failed`, the incident stays open. After a 120 s cooldown the
+agent may try once more; after 2 failed attempts it logs `ESCALATED` and lists
+the incident under "Left for a human".
+
+**Why a socket proxy instead of mounting the Docker socket?**
+Access to the Docker socket is equivalent to root on the host: it can start a
+privileged container. The proxy forwards only four kinds of API call; anything
+else gets 403 from the proxy, whatever bug the backend has.
+
+**Is the fault real?**
+The *reason* for the load is simulated (a button), the load is real: a busy
+loop, fenced to half a core and 128 MB by Docker. The metrics, the restart and
+the recovery are all real. That is why it is labelled SIMULATED FAULT.
+
+**What does dry run prove?**
+That the agent would pick the right action and target and that every safety
+check passes, without changing anything. It ends as `dry_run`, not
+`succeeded`, because nothing was fixed.
+
+**Why is memory left to a human?**
+There is no safe, general automatic fix: the agent cannot tell which process
+to blame. Saying "no playbook matches" is better than guessing.
+
+**How is this tested without Docker?**
+A fake Docker (`FakeDocker` in `tests/fakes.py`) answers the same API paths as
+the proxy and records every call, so a test can prove that a blocked or
+rejected action never reached Docker. The real `DockerClient` code is used.
+
+## Phase 5 review questions
+
+**Why must a human approve a deployment?**
+A deployment changes what users get. The agent checks everything it can
+measure first; the decision to ship stays with a person. The approval reuses
+Phase 4's machinery: LangGraph `interrupt()`, a 15-minute expiry, and the
+approver token.
+
+**How do you know a deployment worked?**
+Not from Docker's "started". The new version must answer `/health` with
+`status: ok` **and its own version number** five times in a row, Docker must
+show it running, and Prometheus must really scrape it (`up == 1`) with CPU
+below the 70 % warning limit. Only then is the row `succeeded`. Test:
+`test_success_starts_new_verifies_then_stops_old`.
+
+**Why check the version number in `/health`?**
+So that an old container still answering on that port cannot pass as the new
+version.
+
+**What happens when the new version is broken?**
+Verification fails (or does not finish within 120 s), the agent starts the
+previous version again, stops the broken one, and checks the previous version's
+health too. Only then: `rolled_back`. Test:
+`test_failed_health_check_rolls_back_automatically`; in the demo, `v3-broken`.
+
+**Is v3-broken a fake failure?**
+The *bug* is deliberate (a build flag makes `/health` answer 503), which is
+why it is labelled SIMULATED FAULT. The HTTP call, the 503, the detection and
+the rollback are all real.
+
+**And if the rollback fails too?**
+The deployment ends as `failed`, the error says what failed, and a
+**critical incident** (`metric = deployment`) is opened so a human sees it.
+The next verified deployment or rollback closes it. Test:
+`test_failed_rollback_opens_a_critical_incident`.
+
+**Why are the containers created by hand instead of by the agent?**
+Least privilege. Creating containers through the Docker API is as powerful as
+root on the host (a container can mount the whole disk). With `POST=0` on the
+proxy, the backend can only start and stop the three containers you created,
+so even a bug cannot run a new image. The cost is one extra command at setup.
+
+**Why keep the old version running during verification?**
+So users are never left with nothing: if the new one fails, the old one is
+still serving, and a rollback is instant. It is stopped only after the new
+one passed, and never deleted.
+
+**What stops two deployments at the same time?**
+The pre-check, and underneath it a partial unique index: the database itself
+refuses a second active deployment for the app. Test:
+`test_simultaneous_requests_only_one_wins`,
+`test_the_database_refuses_a_second_active_deployment`.
+
+**Why block when there is no risk score?**
+Unknown is not the same as low. If monitoring or prediction failed, the agent
+does not know whether the system is healthy, so it does not deploy.
+
+**What if the backend restarts during a deployment?**
+A pending request is still there (checkpoint in PostgreSQL). An approved one is
+carried on. One cut off while deploying or verifying is **rolled back**, because
+it was never fully verified; a cut-off rollback is finished. Tests:
+`test_a_deployment_cut_off_by_a_restart_is_rolled_back`,
+`test_a_rollback_cut_off_by_a_restart_is_finished`.
+
+**Why does a deployment go through the orchestrator graph?**
+So the router can say no: if a critical incident or predicted failure sends
+the run to Remediation, the deploy request is blocked with that reason. The
+deploy node in the graph is then a real agent, visible on the dashboard.
+
+**What if the Remediation Agent wants to restart the container mid-deploy?**
+It waits: no disruptive proposal on a demo container while a deployment is
+active, and no deployment while a remediation is active. Test:
+`test_remediation_waits_while_a_deployment_is_active`.
+
+**How is this tested without Docker?**
+`FakeDocker` answers the proxy's API (including start and image inspect) and
+`FakeDemoApps` answers `/health` like the real v1/v2/v3-broken, so tests run in
+seconds and still use the real client, checks and workflow code.
+
+## Phase 6 review questions
+
+**Where does each number in a report come from?**
+From one SQL query in [reporting/queries.py](backend/app/reporting/queries.py):
+averages and peaks are SQL `AVG` and `MAX`, counts are `COUNT ... GROUP BY`.
+Python only puts the results together. `test_reporting_calculations.py` checks
+every number against a dataset whose answers were worked out by hand, and in
+the live demo the CSV matched a `psql` query exactly.
+
+**What happens when there is no data?**
+The section says "No data for this period", never 0. A missing reading is
+`NULL` in the database, and SQL's `AVG` skips it, so it cannot pull an average
+down. Missing readings show up as **monitoring gaps** instead.
+
+**How do you prevent duplicate reports?**
+Each finished period or resolved incident has a key, and the `dedup_key` column
+is UNIQUE, so the database refuses a second copy, even from two requests at the
+same instant (tested). Asking again returns the existing report. Only an
+unfinished (PARTIAL) period has no key, because its numbers still change.
+
+**Why the daily report for yesterday, not today?**
+Today is not over, so its numbers would change. The scheduled report is made
+once the day is complete (after `REPORT_DAILY_AT`). Today can still be asked for
+on demand; it is marked PARTIAL.
+
+**How are time zones handled?**
+Everything is stored in UTC. A "day" is midnight to midnight in
+`REPORT_TIMEZONE`, converted to UTC with Python's `zoneinfo`. A day in India
+starts at 18:30 UTC the day before, and a daylight-saving day in London is 23
+or 25 hours: all tested.
+
+**Can a broken report stop monitoring?**
+No. Reporting only reads, the graph node catches every error and the run is
+saved as usual, and the error is stored on the report row. A test makes report
+building crash on purpose and checks that monitoring still saves its snapshot.
+
+**What happens if PostgreSQL goes down while a report is being made?**
+The report cannot be saved anywhere, so the API answers `503
+database_unreachable`. A report left in `generating` is marked failed after 5
+minutes and can be retried. Nothing is made up.
+
+**How do you know a prediction "came true"?**
+A prediction counts as followed by an incident when a real incident on the
+**same metric** opened within 60 minutes after it (configurable). Incidents with
+no prediction before them are counted too, so the report shows both kinds of
+miss.
+
+**Why rule-based recommendations instead of AI-written text?**
+So every sentence can be checked: each rule is a few lines of code, and its
+evidence is printed next to it. A language model could write fluent text that
+is not supported by the data.
+
+**Why are PDF and CSV made from the saved data and not re-queried?**
+So a downloaded report always matches what was shown, even after old rows are
+trimmed or more data arrives.
+
+**How is simulated data labelled?**
+Incidents on the demo app (SIMULATED FAULT button), `v3-broken` deployments
+(SIMULATED FAULT) and dry-run actions are counted and named in a SIMULATED
+section, on the page, in the PDF and in the CSV.
+
 ## Roadmap
 
 | Phase | Agent | Status |
 |---|---|---|
 | 1 | Monitoring | Done |
 | 2 | Orchestrator core, PostgreSQL | Done |
-| 3 | Predictive | Done (this version) |
-| 4 | Remediation | Not implemented |
-| 5 | Deployment | Not implemented |
-| 6 | Reporting | Not implemented |
+| 3 | Predictive | Done |
+| 4 | Remediation, with human approval | Done |
+| 5 | Deployment, with approval, verification and rollback | Done |
+| 6 | Reporting: incident, daily and custom reports, PDF and CSV | Done (this version) |
 
-To build a phase, replace its stub in [agents/stubs.py](backend/app/agents/stubs.py)
-with a real agent that has the same `run(state)` method - which is exactly what
-Phase 3 did to the predictive stub. The graph, the routing and the database
-already support it.
+Every agent is now real. Each phase replaced a stub with a real agent that has
+the same `run(state)` method, so the graph, the routing and the database never
+had to be rebuilt; Phase 6 removed the last one, and `agents/stubs.py` with it.
 
 ## Screenshots
 
@@ -849,4 +1917,13 @@ delete this sentence and remove the comment markers around the images below.
 ![Model info, with the measured scores](docs/screenshots/model-info.png)
 ![Training refused, with the real counts](docs/screenshots/not-enough-data.png)
 ![Dashboard with the database stopped](docs/screenshots/database-down.png)
+![Pending approval with countdown](docs/screenshots/pending-approval.png)
+![Action history with before/after metrics](docs/screenshots/action-history.png)
+![Deployments tab: version picker and current version](docs/screenshots/deployments.png)
+![Reports tab: generate form, list and preview](docs/screenshots/reports.png)
+![Incident report timeline](docs/screenshots/incident-report.png)
+![Daily summary PDF with charts](docs/screenshots/report-pdf.png)
+![Deployment timeline during verification](docs/screenshots/deploy-timeline.png)
+![v3-broken rolled back automatically](docs/screenshots/rollback.png)
+![Deployment blocked by the pre-checks](docs/screenshots/deploy-blocked.png)
 -->

@@ -1,18 +1,27 @@
 """FastAPI application: a thin web layer over the agents, orchestrator and database."""
 
+import hmac
 from contextlib import asynccontextmanager
 from datetime import timedelta
+import datetime as dt
 from typing import Annotated, Literal
 
 import httpx
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
 
 from . import config
 from .db import Database, DatabaseError
 from .db import repository
+from .deployment.service import (
+    DeploymentBlocked,
+    DeploymentError,
+    DeploymentNotFound,
+    DeploymentService,
+)
+from .deployment.service import build_from_config as build_deployment
 from .agents.monitoring import MonitoringAgent, MonitoringError, PrometheusClient
 from .agents.monitoring.agent import HistoryRange
 from .agents.monitoring.models import (
@@ -25,6 +34,11 @@ from .ml.model_store import ModelStore
 from .ml.trainer import NotEnoughData
 from .orchestrator import OrchestratorService
 from .orchestrator.service import RunInProgress, TrainingInProgress
+from .remediation.checkpointer import make_checkpointer
+from .remediation.service import RemediationError, RemediationService, build_from_config
+from .reporting import export
+from .reporting.service import ReportError, ReportingService
+from .reporting.service import build_from_config as build_reporting
 
 
 @asynccontextmanager
@@ -39,6 +53,18 @@ async def lifespan(app: FastAPI):
         app.state.agent = MonitoringAgent(PrometheusClient(http))
         app.state.db = Database(config.DATABASE_URL)
         app.state.store = ModelStore(config.MODEL_PATH)
+        # Phase 4: paused approvals are stored by LangGraph in PostgreSQL.
+        app.state.remediation = build_from_config(
+            app.state.db, app.state.agent.prometheus,
+            checkpointer=make_checkpointer(config.DATABASE_URL),
+        )
+        # Phase 5: paused deployment approvals are stored the same way.
+        app.state.deployment = build_deployment(
+            app.state.db, app.state.agent.prometheus,
+            checkpointer=make_checkpointer(config.DATABASE_URL),
+        )
+        # Phase 6: reports are made from the same database.
+        app.state.reporting = build_reporting(app.state.db)
         app.state.orchestrator = OrchestratorService(
             app.state.agent,
             app.state.db,
@@ -48,6 +74,9 @@ async def lifespan(app: FastAPI):
             retrain_enabled=config.RETRAIN_ENABLED,
             min_training_minutes=config.MIN_TRAINING_MINUTES,
             min_training_rows=config.MIN_TRAINING_ROWS,
+            remediation=app.state.remediation,
+            deployment=app.state.deployment,
+            reporting=app.state.reporting,
         )
         # The backend starts even if PostgreSQL is down. The orchestrator then
         # reports the failure on every run, and recovers once the database is up.
@@ -57,7 +86,7 @@ async def lifespan(app: FastAPI):
         app.state.db.close()
 
 
-app = FastAPI(title="SynAgents Orchestrator API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="SynAgents Orchestrator API", version="0.6.0", lifespan=lifespan)
 
 
 def get_agent(request: Request) -> MonitoringAgent:
@@ -72,9 +101,35 @@ def get_orchestrator(request: Request) -> OrchestratorService:
     return request.app.state.orchestrator
 
 
+def get_approver_token() -> str:
+    """Read at request time (and overridable), so tests can set their own."""
+    return config.APPROVER_TOKEN
+
+
 Agent = Annotated[MonitoringAgent, Depends(get_agent)]
 Db = Annotated[Database, Depends(get_db)]
 Orchestrator = Annotated[OrchestratorService, Depends(get_orchestrator)]
+
+
+def get_remediation(orchestrator: Orchestrator) -> RemediationService:
+    return orchestrator.remediation
+
+
+Remediation = Annotated[RemediationService, Depends(get_remediation)]
+
+
+def get_deployment(orchestrator: Orchestrator) -> DeploymentService:
+    return orchestrator.deployment
+
+
+Deployments = Annotated[DeploymentService, Depends(get_deployment)]
+
+
+def get_reporting(orchestrator: Orchestrator) -> ReportingService:
+    return orchestrator.reporting
+
+
+Reports = Annotated[ReportingService, Depends(get_reporting)]
 
 # HTTP status for each error code. Anything not listed is 503 (unavailable).
 ERROR_STATUS = {"prometheus_bad_response": 502, "prometheus_timeout": 504}
@@ -115,6 +170,21 @@ async def training_in_progress(_: Request, err: TrainingInProgress) -> JSONRespo
 async def not_enough_data(_: Request, err: NotEnoughData) -> JSONResponse:
     """Refusing to train is a normal answer, not a crash. It returns the facts."""
     return JSONResponse(status_code=422, content={"error": err.to_dict()})
+
+
+@app.exception_handler(RemediationError)
+async def remediation_error(_: Request, err: RemediationError) -> JSONResponse:
+    return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
+
+
+@app.exception_handler(DeploymentError)
+async def deployment_error(_: Request, err: DeploymentError) -> JSONResponse:
+    return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
+
+
+@app.exception_handler(ReportError)
+async def report_error(_: Request, err: ReportError) -> JSONResponse:
+    return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
 
 
 @app.exception_handler(RequestValidationError)
@@ -273,3 +343,251 @@ async def train_model(orchestrator: Orchestrator) -> dict:
     is and how much is needed, when there is too little to learn from.
     """
     return await orchestrator.train("manual")
+
+
+# --- Remediation Agent (Phase 4) ------------------------------------------------
+
+
+@app.get("/api/remediation/actions")
+async def remediation_actions(
+    db: Db,
+    status: Literal["proposed", "approved", "rejected", "expired", "running",
+                    "succeeded", "failed", "dry_run"] | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict:
+    """Every proposed action, newest first, with before/after metrics. The audit trail."""
+    rows = await db.run(lambda s: repository.list_remediation_actions(s, status, limit))
+    return {"actions": rows}
+
+
+@app.get("/api/remediation/pending")
+async def remediation_pending(orchestrator: Orchestrator, approver_token: Annotated[
+        str, Depends(get_approver_token)]) -> dict:
+    """Proposals waiting for a human, plus incidents the agent left for a human."""
+    service = orchestrator.remediation
+    return {
+        "pending": await service.pending(),
+        "left_for_human": orchestrator.remediation_agent.left_for_human,
+        "settings": {
+            "dry_run": service.settings.dry_run,
+            "approval_minutes": service.settings.approval_minutes,
+            "verify_wait_seconds": service.settings.verify_wait_seconds,
+            "max_attempts": service.settings.max_attempts,
+            "cooldown_seconds": service.settings.cooldown_seconds,
+            # The dashboard shows why Approve cannot work, instead of failing later.
+            "approvals_enabled": bool(approver_token),
+        },
+    }
+
+
+class Decision(BaseModel):
+    """Body of approve / reject. The name is saved in the audit trail."""
+
+    approver: str = Field(min_length=1, max_length=64)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class _AuthError(RemediationError):
+    def __init__(self, code: str, status: int, message: str, hint: str):
+        super().__init__(message, hint)
+        self.code, self.status = code, status
+
+
+def require_approver(
+    expected: Annotated[str, Depends(get_approver_token)],
+    x_approver_token: Annotated[str | None, Header()] = None,
+) -> None:
+    """Only someone who knows APPROVER_TOKEN (from .env) may approve or reject."""
+    if not expected:
+        raise _AuthError("approvals_disabled", 503,
+                         "Approvals are switched off: APPROVER_TOKEN is not set in .env.",
+                         "Set APPROVER_TOKEN to a long random string in .env and restart the "
+                         "backend. Until then no disruptive action can run.")
+    if not x_approver_token:
+        raise _AuthError("missing_approver_token", 401,
+                         "Approving or rejecting needs the approver token.",
+                         "Send it in the X-Approver-Token header (the dashboard asks for it).")
+    # compare_digest takes the same time for any wrong token, so the token
+    # cannot be guessed one character at a time by timing the answers.
+    if not hmac.compare_digest(x_approver_token.encode(), expected.encode()):
+        raise _AuthError("invalid_approver_token", 403, "The approver token is wrong.",
+                         "Use the APPROVER_TOKEN value from the project's .env file.")
+
+
+@app.post("/api/remediation/{action_id}/approve", dependencies=[Depends(require_approver)])
+async def approve_action(action_id: int, body: Decision, remediation: Remediation,
+                         background: BackgroundTasks) -> dict:
+    """Approve once. A second click answers 409 and runs nothing.
+
+    The action runs AFTER this reply is sent (it takes about 30 seconds with
+    verification); watch its status in GET /api/remediation/actions.
+    """
+    row = await remediation.approve(action_id, body.approver, body.note)
+    background.add_task(remediation.drive, action_id)
+    return {"action": row, "message": f"Approved. #{action_id} will run now and then be verified."}
+
+
+@app.post("/api/remediation/{action_id}/reject", dependencies=[Depends(require_approver)])
+async def reject_action(action_id: int, body: Decision, remediation: Remediation,
+                        background: BackgroundTasks) -> dict:
+    row = await remediation.reject(action_id, body.approver, body.note)
+    background.add_task(remediation.drive, action_id)  # lets the paused workflow end cleanly
+    return {"action": row, "message": f"Rejected. #{action_id} will not run."}
+
+
+# --- Deployment Agent (Phase 5) -------------------------------------------------
+#
+# Every endpoint that CHANGES something needs the approver token, like Phase 4.
+# The flow: POST /api/deployments (pre-checks, request saved) -> a human
+# approves -> the new version is started, verified, and rolled back if it fails.
+
+
+@app.get("/api/deployments/versions")
+async def deployment_versions(deployments: Deployments, approver_token: Annotated[
+        str, Depends(get_approver_token)]) -> dict:
+    """The allowlisted versions, which one is live, and the deployment in progress."""
+    return {**await deployments.overview(), "approvals_enabled": bool(approver_token)}
+
+
+@app.get("/api/deployments")
+async def list_deployments(db: Db, limit: Annotated[int, Query(ge=1, le=500)] = 50) -> dict:
+    """Every deployment and rollback, newest first. The deployment audit trail."""
+    return {"deployments": await db.run(lambda s: repository.list_deployments(s, limit))}
+
+
+@app.get("/api/deployments/{deployment_id}")
+async def get_deployment_row(deployment_id: int, deployments: Deployments) -> dict:
+    row = await deployments.load(deployment_id)
+    if row is None:
+        raise DeploymentNotFound(f"There is no deployment #{deployment_id}.",
+                                 "See GET /api/deployments for the list.")
+    return {"deployment": row}
+
+
+class DeployRequest(BaseModel):
+    """Body of POST /api/deployments. Only the version is chosen by the caller;
+    the image and container come from the allowlist."""
+
+    version: str = Field(min_length=1, max_length=32)
+    requested_by: str = Field(min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=500)
+
+
+class RollbackRequest(BaseModel):
+    requested_by: str = Field(min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=500)
+
+
+@app.post("/api/deployments", dependencies=[Depends(require_approver)])
+async def request_deployment(body: DeployRequest, orchestrator: Orchestrator) -> dict:
+    """Run the orchestrator with this request. 409 `deployment_blocked` lists every
+    failed pre-check in plain English; otherwise the request awaits approval."""
+    result = await orchestrator.request_deployment(body.version, body.requested_by, body.reason)
+    row = result["deployment"]
+    return {**result, "message": f"Deployment #{row['id']} ({row['from_version'] or 'nothing'} "
+                                 f"-> {row['to_version']}) passed the pre-checks and awaits "
+                                 "approval."}
+
+
+@app.post("/api/deployments/rollback", dependencies=[Depends(require_approver)])
+async def request_rollback(body: RollbackRequest, deployments: Deployments) -> dict:
+    """The manual Rollback button. It creates a rollback REQUEST, which needs approval
+    like any deployment, then is verified (and itself rolled back if it fails)."""
+    result = await deployments.request_rollback(body.requested_by, body.reason)
+    if not result["accepted"]:
+        raise DeploymentBlocked("Rollback refused by the pre-checks.",
+                                "Each failed check below says what to fix.",
+                                checks=result["checks"])
+    row = result["deployment"]
+    return {**result, "message": f"Rollback #{row['id']} ({row['from_version']} -> "
+                                 f"{row['to_version']}) awaits approval."}
+
+
+@app.post("/api/deployments/{deployment_id}/approve", dependencies=[Depends(require_approver)])
+async def approve_deployment(deployment_id: int, body: Decision, deployments: Deployments,
+                             background: BackgroundTasks) -> dict:
+    """Approve once. A second click answers 409 and deploys nothing.
+
+    The deployment runs AFTER this reply (start-up, 5 health checks and
+    Prometheus take about 30 seconds); watch it in GET /api/deployments/versions.
+    """
+    row = await deployments.approve(deployment_id, body.approver, body.note)
+    background.add_task(deployments.drive, deployment_id)
+    return {"deployment": row,
+            "message": f"Approved. #{deployment_id} is being deployed and verified now."}
+
+
+@app.post("/api/deployments/{deployment_id}/reject", dependencies=[Depends(require_approver)])
+async def reject_deployment(deployment_id: int, body: Decision, deployments: Deployments,
+                            background: BackgroundTasks) -> dict:
+    row = await deployments.reject(deployment_id, body.approver, body.note)
+    background.add_task(deployments.drive, deployment_id)  # lets the paused workflow end
+    return {"deployment": row, "message": f"Rejected. #{deployment_id} will not be deployed."}
+
+
+# --- Reporting Agent (Phase 6) ---------------------------------------------------
+
+
+class ReportRequest(BaseModel):
+    """What POST /api/reports accepts. Which fields are needed depends on `type`.
+
+    daily:    `date` (YYYY-MM-DD, a local day in REPORT_TIMEZONE); default yesterday
+    custom:   `start` and `end`; a time without a zone is read in REPORT_TIMEZONE
+    incident: `incident_id`
+    """
+
+    type: Literal["incident", "daily", "custom"]
+    date: dt.date | None = None
+    start: dt.datetime | None = None
+    end: dt.datetime | None = None
+    incident_id: int | None = Field(default=None, ge=1)
+    requested_by: str | None = Field(default=None, max_length=64)
+
+
+@app.get("/api/reports")
+async def list_reports(
+    reports: Reports,
+    type: Literal["incident", "daily", "custom"] | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> dict:
+    """Reports, newest first, without their data; plus the schedule settings."""
+    return await reports.overview(type, limit)
+
+
+@app.post("/api/reports")
+async def generate_report(body: ReportRequest, reports: Reports) -> JSONResponse:
+    """Generate a report now and return it. 201 = new; 200 = it already existed.
+
+    Reports only READ the system, so no approver token is needed.
+    """
+    result = await reports.request(body.type, day=body.date, start=body.start, end=body.end,
+                                   incident_id=body.incident_id, trigger="manual",
+                                   requested_by=body.requested_by)
+    row = result["report"]
+    if result["duplicate"]:
+        message = f"Report #{row['id']} for this period already exists, so it was not made again."
+    elif row["status"] == "failed":
+        message = f"Report #{row['id']} failed: {row['error']}"
+    else:
+        message = f"Report #{row['id']} is ready."
+    return JSONResponse(status_code=200 if result["duplicate"] else 201,
+                        content={**result, "message": message})
+
+
+@app.get("/api/reports/{report_id}")
+async def get_report(report_id: int, reports: Reports) -> dict:
+    return {"report": await reports.get(report_id)}
+
+
+@app.get("/api/reports/{report_id}/download")
+async def download_report(report_id: int, reports: Reports,
+                          format: Literal["pdf", "csv"] = "pdf") -> Response:
+    """The stored report as a file. Drawn from its saved data: no new queries."""
+    row = await reports.ready(report_id)
+    name = f"synagents-report-{report_id}-{row['type']}.{format}"
+    if format == "pdf":
+        body, media = export.to_pdf(row), "application/pdf"
+    else:
+        body, media = export.to_csv(row), "text/csv; charset=utf-8"
+    return Response(body, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})

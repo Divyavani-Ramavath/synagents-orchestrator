@@ -8,7 +8,7 @@ A column that can be NULL means "no reading". It is never filled with 0.
 
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, Float, Index, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, Index, Integer, String, Text, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -41,7 +41,11 @@ class Incident(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     severity: Mapped[str] = mapped_column(String(16))  # warning | critical
-    metric: Mapped[str] = mapped_column(String(32))  # cpu | memory | disk
+    metric: Mapped[str] = mapped_column(String(32))  # cpu | memory | disk | container_cpu
+    # Phase 4: which container a container_cpu incident is about. NULL for the
+    # host-wide metrics. (Database.ensure_schema adds this column to a Phase 3
+    # database, because create_all() never changes an existing table.)
+    target: Mapped[str | None] = mapped_column(String(64))
     value: Mapped[float] = mapped_column(Float)  # latest value (percent)
     threshold: Mapped[float] = mapped_column(Float)  # the limit that was crossed
     status: Mapped[str] = mapped_column(String(16), default="open")  # open | resolved
@@ -53,7 +57,7 @@ class Incident(Base):
 
 
 class AgentAction(Base):
-    """Every time the orchestrator calls an agent, including the stubs."""
+    """Every time the orchestrator calls an agent."""
 
     __tablename__ = "agent_actions"
 
@@ -61,7 +65,8 @@ class AgentAction(Base):
     agent_name: Mapped[str] = mapped_column(String(32))
     action: Mapped[str] = mapped_column(String(64))
     details: Mapped[dict] = mapped_column(JSON, default=dict)
-    # completed | failed | not_implemented  (stubs are always not_implemented)
+    # completed | failed | not_implemented  (the last one only on rows saved by
+    # the stub agents of Phases 2-5; no stubs are left since Phase 6)
     status: Mapped[str] = mapped_column(String(24))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
@@ -140,3 +145,195 @@ class Event(Base):
     source: Mapped[str] = mapped_column(String(32))  # node name, e.g. "analyze"
     message: Mapped[str] = mapped_column(Text)
     details: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+# Statuses in which an action still "owns" its incident. At most ONE action per
+# incident may be in one of these at a time; a partial unique index (below)
+# makes the database itself refuse a duplicate, even if two runs raced.
+ACTIVE_STATUSES = ("proposed", "approved", "running")
+
+
+class RemediationAction(Base):
+    """One proposed fix, from proposal to verified outcome (Phase 4).
+
+    Status flow (the only allowed moves, enforced in repository.py):
+
+        proposed -> approved -> running -> succeeded | failed | dry_run
+                 -> rejected                  (a human said no; never runs)
+                 -> expired                   (nobody answered in time; never runs)
+
+    `dry_run` is the end state when REMEDIATION_DRY_RUN=true: the action was
+    approved and shown, but nothing was changed, so it is NOT called a success.
+
+    Every column below is kept for good: rows are never deleted, so this table
+    is the audit trail. Each status change also writes an Event row.
+    """
+
+    __tablename__ = "remediation_actions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # What the action is for. source = "incident" (incidents table) or
+    # "predicted" (predicted_incidents table); incident_id is that row's id.
+    source: Mapped[str] = mapped_column(String(16))
+    incident_id: Mapped[int] = mapped_column(Integer, index=True)
+    metric: Mapped[str] = mapped_column(String(32))
+    playbook_id: Mapped[str] = mapped_column(String(64))
+
+    action: Mapped[str] = mapped_column(String(32))  # one of actions.ALLOWLIST
+    target: Mapped[str] = mapped_column(String(128))  # container name or folder
+    read_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    reason: Mapped[str] = mapped_column(Text)
+    risk: Mapped[str] = mapped_column(String(16))  # none | low | medium | high
+    expected_effect: Mapped[str] = mapped_column(Text, default="")
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    # Verification passes only if the metric is below this afterwards. NULL =
+    # the action has no metric to check (read-only, or stop_container).
+    recover_below: Mapped[float | None] = mapped_column(Float)
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    status: Mapped[str] = mapped_column(String(16), default="proposed", index=True)
+    approver: Mapped[str | None] = mapped_column(String(64))  # who decided
+    decision_note: Mapped[str | None] = mapped_column(Text)
+
+    proposed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set the moment the Docker call (or file deletion) returned. If the backend
+    # dies while status is "running", this tells recovery whether it happened.
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # {"metric", "value", "at"} read from Prometheus before and after.
+    metrics_before: Mapped[dict | None] = mapped_column(JSON)
+    metrics_after: Mapped[dict | None] = mapped_column(JSON)
+    # What the action reported (diagnostics, files deleted, dry-run text).
+    result: Mapped[dict | None] = mapped_column(JSON)
+    # What verification checked and found, in words and numbers.
+    verification: Mapped[dict | None] = mapped_column(JSON)
+    error: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        Index(
+            "uq_remediation_one_active_per_incident",
+            "source", "incident_id",
+            unique=True,
+            postgresql_where=text("status IN ('proposed', 'approved', 'running')"),
+            sqlite_where=text("status IN ('proposed', 'approved', 'running')"),
+        ),
+    )
+
+
+# Statuses in which a deployment is still "in progress". At most ONE
+# deployment per app may be in one of these at a time (partial unique index
+# below), so two clicks, two browser tabs or two backends can never deploy at
+# the same time: the database itself refuses the second one.
+DEPLOYMENT_ACTIVE_STATUSES = ("requested", "approved", "deploying", "verifying", "rolling_back")
+
+
+class Deployment(Base):
+    """One request to deploy (or roll back) the demo app (Phase 5).
+
+    Status flow (the only allowed moves, enforced in repository.py):
+
+        requested -> approved -> deploying -> verifying -> succeeded
+                  -> rejected                    |  any check fails or times out
+                  -> expired                     v
+                                            rolling_back -> rolled_back  (previous version verified)
+                                                         -> failed       (rollback did not work:
+                                                                          a critical incident is opened)
+
+    `rolling_back` is a short in-between step. It is stored so that, if the
+    backend stops in the middle of a rollback, it knows to finish it.
+
+    kind = "deploy" (a human picked a version) or "rollback" (the manual
+    Rollback button: a deployment of the PREVIOUS version, with the same
+    approval, checks and automatic rollback).
+
+    Rows are never deleted: this table is the deployment audit trail. Each
+    status change also writes an Event row (source "deploy").
+    """
+
+    __tablename__ = "deployments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    app: Mapped[str] = mapped_column(String(32), default="demo-app")
+    kind: Mapped[str] = mapped_column(String(16), default="deploy")  # deploy | rollback
+    # NULL = nothing was running before (the very first deployment).
+    from_version: Mapped[str | None] = mapped_column(String(32))
+    to_version: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), default="requested", index=True)
+
+    requested_by: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text, default="")  # why it was requested
+    approver: Mapped[str | None] = mapped_column(String(64))  # who approved / rejected
+    decision_note: Mapped[str | None] = mapped_column(Text)
+
+    # The pre-deployment checks, each {"check", "passed", "detail"}.
+    prechecks: Mapped[list | None] = mapped_column(JSON)
+    # Every /health check of the new version, and of the old one after a
+    # rollback, as it happened: {"phase", "at", "passed", "detail", ...}.
+    health_results: Mapped[list | None] = mapped_column(JSON)
+    # What Prometheus said about the new container (scraped? CPU?).
+    metrics: Mapped[dict | None] = mapped_column(JSON)
+    rollback_reason: Mapped[str | None] = mapped_column(Text)  # why it was rolled back
+    error: Mapped[str | None] = mapped_column(Text)
+    # The critical incident opened when a rollback failed.
+    incident_id: Mapped[int | None] = mapped_column(Integer)
+
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deploy_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verify_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rollback_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index(
+            "uq_deployment_one_active_per_app",
+            "app",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('requested', 'approved', 'deploying', 'verifying', 'rolling_back')"),
+            sqlite_where=text(
+                "status IN ('requested', 'approved', 'deploying', 'verifying', 'rolling_back')"),
+        ),
+    )
+
+
+class Report(Base):
+    """One generated report (Phase 6). Its numbers are frozen in `data`.
+
+    Status flow:  generating -> ready | failed
+
+    `data` holds every figure the report shows, as read from the database at
+    `created_at`. The PDF and CSV downloads are drawn from `data`, never from
+    new queries, so a download always matches the preview it came from.
+
+    `dedup_key` stops duplicates: it is unique, and it is set only for a period
+    that has ENDED ("daily:<start>/<end>", "incident:<id>"). A period still in
+    progress has no key, because its numbers are still changing.
+    """
+
+    __tablename__ = "reports"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # "type" in the database: incident | daily | custom
+    report_type: Mapped[str] = mapped_column("type", String(16), index=True)
+    period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
+    incident_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    # incident_resolved | schedule | manual
+    trigger: Mapped[str] = mapped_column(String(24))
+    requested_by: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), default="generating", index=True)
+    title: Mapped[str] = mapped_column(Text, default="")
+    summary: Mapped[str] = mapped_column(Text, default="")  # a few plain-English sentences
+    data: Mapped[dict | None] = mapped_column(JSON)
+    dedup_key: Mapped[str | None] = mapped_column(String(160), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error: Mapped[str | None] = mapped_column(Text)

@@ -62,3 +62,120 @@ export const getStoredMetrics = (range, signal) =>
 // Trains on the stored history. Fails with `not_enough_training_data` when
 // there is too little, which the page shows as a normal answer, not a crash.
 export const trainModel = (signal) => getJson('/api/predict/train', signal, 'POST')
+
+// --- Phase 4: remediation (proposals, approvals, history) ----------------------
+
+export const getPendingRemediation = (signal) => getJson('/api/remediation/pending', signal)
+export const getRemediationActions = (signal) =>
+  getJson('/api/remediation/actions?limit=50', signal)
+
+// Approve or reject one proposal. The approver token is typed in by the person
+// approving and sent in a header; it is never built into this code.
+async function decide(id, verb, { approver, note, token }) {
+  let response, body
+  try {
+    response = await fetch(`/api/remediation/${id}/${verb}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Approver-Token': token },
+      body: JSON.stringify({ approver, note: note || null }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    body = await response.json()
+  } catch {
+    throw new ApiError({
+      code: 'backend_unreachable',
+      message: 'Cannot reach the backend API.',
+      hint: 'Nothing was approved or rejected. Check the backend is running, then try again.',
+    })
+  }
+  if (!response.ok) {
+    throw new ApiError(
+      body.error ?? { code: 'unknown', message: `Request failed (HTTP ${response.status}).` },
+    )
+  }
+  return body
+}
+
+export const approveAction = (id, decision) => decide(id, 'approve', decision)
+export const rejectAction = (id, decision) => decide(id, 'reject', decision)
+
+// --- Phase 5: deployments -----------------------------------------------------
+
+export const getDeploymentVersions = (signal) => getJson('/api/deployments/versions', signal)
+export const getDeployments = (signal) => getJson('/api/deployments?limit=50', signal)
+
+// Every deployment change needs the approver token, sent in a header. A
+// refused request (409 deployment_blocked) comes back as an ApiError whose
+// `reasons` and `checks` say exactly which pre-check failed.
+async function postWithToken(path, body, token) {
+  let response, reply
+  try {
+    response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Approver-Token': token },
+      body: JSON.stringify(body),
+      // A request runs one orchestrator cycle first, so allow a little longer.
+      signal: AbortSignal.timeout(30_000),
+    })
+    reply = await response.json()
+  } catch {
+    throw new ApiError({
+      code: 'backend_unreachable',
+      message: 'Cannot reach the backend API.',
+      hint: 'Nothing was changed. Check the backend is running, then try again.',
+    })
+  }
+  if (!response.ok) {
+    const error = new ApiError(
+      reply.error ?? { code: 'unknown', message: `Request failed (HTTP ${response.status}).` },
+    )
+    error.reasons = reply.error?.reasons
+    error.checks = reply.error?.checks
+    throw error
+  }
+  return reply
+}
+
+export const requestDeployment = ({ version, requestedBy, reason, token }) =>
+  postWithToken('/api/deployments', { version, requested_by: requestedBy, reason }, token)
+export const requestRollback = ({ requestedBy, reason, token }) =>
+  postWithToken('/api/deployments/rollback', { requested_by: requestedBy, reason }, token)
+export const approveDeployment = (id, { approver, note, token }) =>
+  postWithToken(`/api/deployments/${id}/approve`, { approver, note: note || null }, token)
+export const rejectDeployment = (id, { approver, note, token }) =>
+  postWithToken(`/api/deployments/${id}/reject`, { approver, note: note || null }, token)
+
+// --- Phase 6: reports ------------------------------------------------------------
+
+export const getReports = (signal) => getJson('/api/reports?limit=50', signal)
+export const getReport = (id, signal) => getJson(`/api/reports/${id}`, signal)
+
+// The browser downloads the file itself, so a plain link is enough.
+export const reportDownloadUrl = (id, format) => `/api/reports/${id}/download?format=${format}`
+
+// Asks for a report. It needs no token: a report only reads data.
+// The reply says `duplicate: true` when the same report already existed.
+export async function generateReport(request) {
+  let response, reply
+  try {
+    response = await fetch('/api/reports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(60_000),
+    })
+    reply = await response.json()
+  } catch {
+    throw new ApiError({
+      code: 'backend_unreachable',
+      message: 'Cannot reach the backend API.',
+      hint: 'No report was made. Check the backend is running, then try again.',
+    })
+  }
+  if (!response.ok) {
+    throw new ApiError(
+      reply.error ?? { code: 'unknown', message: `Request failed (HTTP ${response.status}).` },
+    )
+  }
+  return reply
+}

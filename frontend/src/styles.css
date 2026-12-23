@@ -533,3 +533,524 @@ button.primary:disabled {
   color: var(--text-secondary);
   font-size: 0.9rem;
 }
+
+/* ---- Phase 4: remediation page ---- */
+button.danger {
+  padding: 8px 16px;
+  border: 1px solid var(--critical);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--critical);
+  font: inherit;
+  cursor: pointer;
+}
+button.danger:disabled,
+button.primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.proposals {
+  display: grid;
+  gap: 12px;
+}
+.proposal {
+  border-left: 4px solid var(--warning);
+}
+.proposal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+.proposal-head h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.proposal-target,
+.muted {
+  color: var(--text-secondary);
+  font-weight: normal;
+}
+.proposal-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 14px;
+  margin: 10px 0;
+}
+.proposal-facts dt {
+  color: var(--text-secondary);
+}
+.proposal-facts dd {
+  margin: 0;
+}
+.countdown {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.countdown-low {
+  color: var(--critical);
+  font-weight: 600;
+}
+.confirm {
+  display: grid;
+  gap: 8px;
+  max-width: 32rem;
+  padding: 12px;
+  border: 1px solid var(--axis);
+  border-radius: 8px;
+}
+.confirm p {
+  margin: 0;
+}
+.confirm label {
+  display: grid;
+  gap: 2px;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+.confirm input {
+  padding: 6px 8px;
+  border: 1px solid var(--axis);
+  border-radius: 4px;
+  background: var(--page);
+  color: var(--text-primary);
+  font: inherit;
+}
+.confirm-buttons {
+  display: flex;
+  gap: 8px;
+}
+.dry-run-label {
+  border: 1px dashed var(--warning);
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+.human-list li {
+  margin-bottom: 4px;
+}
+.outcome {
+  max-width: 28rem;
+}
+.details-row pre {
+  margin: 0;
+  max-height: 20rem;
+  overflow: auto;
+  font-size: 0.78rem;
+}
+.node-waiting {
+  font-size: 11px;
+  fill: var(--critical);
+  font-weight: 600;
+}
+/* Status badges. Green only for a VERIFIED success. */
+.badge-succeeded { border-color: var(--good); color: var(--good); }
+.badge-proposed { border-color: var(--warning); }
+.badge-approved,
+.badge-running { border-color: var(--series-1); color: var(--series-1); }
+.badge-rejected,
+.badge-expired { color: var(--text-secondary); }
+.badge-dry_run { border-style: dashed; border-color: var(--warning); margin-left: 6px; }
+.badge-risk-none,
+.badge-risk-low { border-color: var(--good); }
+.badge-risk-medium { border-color: var(--warning); }
+.badge-risk-high { border-color: var(--critical); color: var(--critical); }
+
+/* ---- Phase 5: deployments page ---- */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.table-tall {
+  height: 340px;
+}
+.live-card {
+  display: grid;
+  gap: 10px;
+}
+.live-version {
+  font-size: 1.25rem;
+}
+.reasons {
+  margin: 6px 0 0;
+  padding-left: 1.2rem;
+}
+.reasons li {
+  margin-bottom: 2px;
+}
+.reasons-passed {
+  color: var(--text-secondary);
+}
+
+/* The version picker: one row per allowlisted version. */
+.versions {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+.version {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  align-items: baseline;
+  gap: 2px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--grid);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.version:has(input:disabled) {
+  cursor: default;
+}
+.version-chosen {
+  border-color: var(--series-1);
+  box-shadow: inset 3px 0 0 var(--series-1);
+}
+.version-name {
+  font-weight: 600;
+}
+.version-desc,
+.version-facts {
+  grid-column: 2 / -1;
+}
+.version-facts {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+.version .badge {
+  justify-self: start;
+}
+.badge-live { border-color: var(--good); color: var(--good); }
+.badge-simulated { border-style: dashed; border-color: var(--critical); color: var(--critical); }
+.badge-kind { margin-left: 6px; border-style: dashed; }
+
+/* Deployment statuses. Green only for a VERIFIED success. */
+.badge-requested { border-color: var(--warning); }
+.badge-deploying,
+.badge-verifying,
+.badge-rolling_back { border-color: var(--series-1); color: var(--series-1); }
+.badge-rolled_back { border-color: var(--warning); color: var(--text-primary); }
+
+.deployment {
+  display: grid;
+  gap: 12px;
+  border-left: 4px solid var(--series-1);
+}
+.deployment-succeeded { border-left-color: var(--good); }
+.deployment-requested,
+.deployment-rolled_back { border-left-color: var(--warning); }
+.deployment-failed { border-left-color: var(--critical); }
+.deployment-rejected,
+.deployment-expired { border-left-color: var(--axis); }
+.decision {
+  display: grid;
+  gap: 8px;
+}
+
+/* The live progress timeline. */
+.timeline {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  column-gap: 10px;
+  padding: 0 0 14px;
+}
+/* The line joining one dot to the next. */
+.step:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 6px;
+  top: 16px;
+  bottom: 0;
+  width: 2px;
+  background: var(--grid);
+}
+.step-dot {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border-radius: 50%;
+  border: 2px solid var(--axis);
+  background: var(--surface);
+}
+.step-label {
+  font-weight: 600;
+}
+.step-time {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.step-detail {
+  grid-column: 2 / -1;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+.step-pending .step-label { color: var(--text-secondary); font-weight: normal; }
+.step-done .step-dot { background: var(--series-1); border-color: var(--series-1); }
+.step-good .step-dot { background: var(--good); border-color: var(--good); }
+.step-failed .step-dot { background: var(--critical); border-color: var(--critical); }
+.step-current .step-dot {
+  border-color: var(--series-1);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+@keyframes pulse {
+  50% { box-shadow: 0 0 0 5px var(--meter-track); }
+}
+
+/* Each health check, as it happened. */
+.checks h4 {
+  margin: 0 0 6px;
+  font-size: 0.9rem;
+}
+.checks ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.85rem;
+}
+.checks li {
+  display: grid;
+  grid-template-columns: 3rem 6.5rem 1fr;
+  gap: 8px;
+}
+.check-mark {
+  font-weight: 700;
+  font-size: 0.75rem;
+}
+.check-pass .check-mark { color: var(--good); }
+.check-fail .check-mark { color: var(--critical); }
+.check-step { color: var(--text-secondary); }
+
+/* The deploy node while a deployment is still running after the graph run ended. */
+.node-active rect {
+  stroke: var(--series-1);
+  stroke-width: 3;
+  stroke-dasharray: 6 4;
+  animation: march 1s linear infinite;
+}
+@keyframes march {
+  to { stroke-dashoffset: -20; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .step-current .step-dot,
+  .node-active rect {
+    animation: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .checks li {
+    grid-template-columns: 3rem 1fr;
+  }
+  .check-detail {
+    grid-column: 1 / -1;
+  }
+}
+
+/* ---- Phase 6: reports page ---- */
+.tabs {
+  flex-wrap: wrap; /* six tabs fit on a phone by wrapping */
+}
+.report-form {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+.report-form-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  width: 100%;
+}
+.report-form label {
+  display: grid;
+  gap: 2px;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+.report-form input,
+.report-form select {
+  padding: 6px 8px;
+  border: 1px solid var(--axis);
+  border-radius: 4px;
+  background: var(--page);
+  color: var(--text-primary);
+  font: inherit;
+  max-width: 100%;
+}
+.report-form .note {
+  margin: 0;
+}
+.table-tall {
+  height: auto;
+  max-height: 22rem;
+}
+.row-selected td {
+  background: var(--meter-track);
+}
+.report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+/* A download link that looks like a button. */
+a.button,
+.report-actions button {
+  display: inline-block;
+  padding: 3px 10px;
+  border: 1px solid var(--axis);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.85rem;
+  text-decoration: none;
+  cursor: pointer;
+}
+a.button.primary {
+  border-color: var(--series-1);
+  background: var(--series-1);
+  color: #fff;
+  font-weight: 600;
+}
+.report-preview h3 {
+  margin: 0;
+}
+.report-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.report-header p {
+  margin: 4px 0 0;
+}
+.report-summary {
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.report-simulated {
+  margin: 8px 0;
+  padding: 8px 12px 8px 28px;
+  border: 1px dashed var(--critical);
+  border-radius: 6px;
+  font-size: 0.875rem;
+}
+.report-section {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--grid);
+  overflow-x: auto;
+}
+.report-section h4 {
+  margin: 0 0 8px;
+}
+.report-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin: 0;
+}
+.report-stats dt {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+.report-stats dd {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.report-list {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  font-size: 0.875rem;
+}
+.report-chart {
+  margin: 12px 0 0;
+}
+.report-chart figcaption {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+.report-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.report-timeline li {
+  display: grid;
+  grid-template-columns: 7rem 11rem 1fr;
+  gap: 8px;
+  font-size: 0.875rem;
+}
+.report-timeline time {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.stage {
+  font-weight: 600;
+  text-transform: capitalize;
+}
+.stage-prediction { color: var(--series-2); }
+.stage-detection,
+.stage-open { color: var(--critical); }
+.stage-recovery { color: var(--good); }
+.stage-approval,
+.stage-action,
+.stage-verification { color: var(--series-1); }
+.report-recs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.rec {
+  padding: 8px 10px;
+  border-left: 3px solid var(--axis);
+  background: var(--page);
+  border-radius: 4px;
+}
+.rec-warning { border-left-color: var(--warning); }
+.rec-info { border-left-color: var(--good); }
+.rec details {
+  margin-top: 4px;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+.rec code {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.badge-ready { border-color: var(--good); color: var(--good); }
+.badge-generating { border-color: var(--series-1); color: var(--series-1); }
+.badge-info { border-color: var(--good); }
+
+@media (max-width: 600px) {
+  .report-timeline li {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+}

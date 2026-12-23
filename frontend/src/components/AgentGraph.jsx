@@ -2,18 +2,19 @@
 // (GET /api/orchestrator/graph), so this is the real graph, not a hand-drawn
 // copy. Only the POSITIONS are decided here.
 
-// Centre of each node, in SVG units. Left to right = order of execution.
+// Centre of each node, in SVG units. Left to right = order of execution:
+// monitor -> analyze -> predict -> route -> one of three branches -> log.
 const POSITIONS = {
-  __start__: [40, 152],
-  monitor: [140, 152],
-  analyze: [270, 152],
-  route: [400, 152],
-  predict: [570, 40],
-  remediate: [570, 115],
-  deploy: [570, 190],
-  report: [570, 265],
-  log: [740, 152],
-  __end__: [850, 152],
+  __start__: [30, 152],
+  monitor: [115, 152],
+  analyze: [235, 152],
+  predict: [355, 152],
+  route: [475, 152],
+  remediate: [630, 60],
+  deploy: [630, 152],
+  report: [630, 245],
+  log: [785, 152],
+  __end__: [875, 152],
 }
 const WIDTH = 110
 const HEIGHT = 46
@@ -38,7 +39,11 @@ function Edge({ from, to, walked, conditional }) {
   return <path d={d} className={cls.filter(Boolean).join(' ')} markerEnd="url(#arrow)" />
 }
 
-function Node({ node, visited }) {
+// `note` is a line of live status under a node (e.g. "2 awaiting approval");
+// `active` marks a node whose work is still going on after the run ended
+// (Phase 5: the deploy node while a deployment is being deployed or verified;
+// Phase 6: the report node while a report is being generated).
+function Node({ node, visited, note, active }) {
   const [x, y] = POSITIONS[node.id]
   if (ENDPOINTS.includes(node.id)) {
     return (
@@ -51,10 +56,11 @@ function Node({ node, visited }) {
     )
   }
   const stub = node.implemented === false
-  const cls = ['node', visited && 'node-visited', stub && 'node-stub'].filter(Boolean).join(' ')
+  const cls = ['node', visited && 'node-visited', stub && 'node-stub', active && 'node-active']
+    .filter(Boolean).join(' ')
   return (
     <g className={cls}>
-      <title>{`${node.label}: ${node.description}${visited ? ' (on the last path)' : ''}`}</title>
+      <title>{`${node.label}: ${node.description}${visited ? ' (on the last path)' : ''}${note ? ` (${note})` : ''}`}</title>
       <rect x={x - WIDTH / 2} y={y - HEIGHT / 2} width={WIDTH} height={HEIGHT} rx="8" />
       <text x={x} y={stub ? y - 3 : y + 4} textAnchor="middle" className="node-label">
         {visited ? '\u2713 ' : ''}
@@ -65,11 +71,32 @@ function Node({ node, visited }) {
           Not implemented · Phase {node.phase}
         </text>
       )}
+      {note && (
+        <text x={x} y={y + HEIGHT / 2 + 14} textAnchor="middle" className="node-waiting">
+          {note}
+        </text>
+      )}
     </g>
   )
 }
 
-export default function AgentGraph({ graph, path = [] }) {
+// `waiting` = number of remediation proposals waiting for a human (Phase 4).
+// `deployStatus` = status of the deployment in progress, if any (Phase 5).
+// `reportsGenerating` = number of reports being built right now (Phase 6).
+export default function AgentGraph({ graph, path = [], waiting = 0, deployStatus = null,
+  reportsGenerating = 0 }) {
+  const notes = {
+    remediate: waiting > 0 ? `${waiting} awaiting approval` : null,
+    deploy: deployStatus === 'requested' ? 'awaiting approval'
+      : deployStatus ? `deployment ${deployStatus.replace('_', ' ')}\u2026` : null,
+    report: reportsGenerating > 0
+      ? `${reportsGenerating} report${reportsGenerating > 1 ? 's' : ''} generating\u2026` : null,
+  }
+  // A node stays highlighted while its work goes on after the run has ended.
+  const active = {
+    deploy: ['approved', 'deploying', 'verifying', 'rolling_back'].includes(deployStatus),
+    report: reportsGenerating > 0,
+  }
   const nodes = Object.fromEntries(graph.nodes.map((n) => [n.id, n]))
   const walked = walkedEdges(path)
   const visited = new Set(path)
@@ -90,14 +117,16 @@ export default function AgentGraph({ graph, path = [] }) {
             walked={walked.has(`${e.source}>${e.target}`)} conditional={e.conditional} />
         ))}
         {graph.nodes.map((n) => (
-          <Node key={n.id} node={n} visited={visited.has(n.id)} />
+          <Node key={n.id} node={n} visited={visited.has(n.id)} note={notes[n.id]}
+            active={Boolean(active[n.id])} />
         ))}
       </svg>
       <figcaption>
         {path.length
           ? `Last path: ${path.join(' \u2192 ')}`
           : 'No run yet, so no path is highlighted.'}
-        {' \u00b7 '}Dashed boxes are stubs: they only record that they were called.
+        {deployStatus && ` \u00b7 Deployment ${deployStatus.replace('_', ' ')}.`}
+        {reportsGenerating > 0 && ` \u00b7 Reporting Agent: ${reportsGenerating} generating.`}
       </figcaption>
     </figure>
   )
