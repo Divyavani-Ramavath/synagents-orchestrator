@@ -6,6 +6,7 @@ import {
   getOrchestratorGraph,
   getOrchestratorStatus,
   getPendingRemediation,
+  getReports,
   runOrchestrator,
 } from '../api.js'
 import ActivityLog from '../components/ActivityLog.jsx'
@@ -35,6 +36,7 @@ export default function OrchestratorPage() {
   const actions = usePolling(loadActions, REFRESH_MS)
   const pending = usePolling(getPendingRemediation, REFRESH_MS)
   const deployments = usePolling(getDeploymentVersions, REFRESH_MS)
+  const reports = usePolling(getReports, REFRESH_MS)
 
   async function runNow() {
     setRunning(true)
@@ -78,7 +80,8 @@ export default function OrchestratorPage() {
         {graph.error && <ErrorNote error={graph.error} />}
         {graph.data && <AgentGraph graph={graph.data} path={lastRun?.path}
           waiting={pending.data?.pending.length ?? 0}
-          deployStatus={deployments.data?.active?.status} />}
+          deployStatus={deployments.data?.active?.status}
+          reportsGenerating={reports.data?.generating ?? 0} />}
       </section>
 
       <section aria-labelledby="state-heading">

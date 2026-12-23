@@ -120,13 +120,15 @@ def test_graph_description_comes_from_langgraph(orchestrator):
     assert {"monitor", "analyze", "route", "predict", "remediate", "deploy", "report", "log"} <= ids
     conditional = {e["target"] for e in graph["edges"] if e["conditional"]}
     assert conditional == {"remediate", "deploy", "report"}
-    # Phase 4 turned the remediate stub into a real agent, Phase 5 the deploy stub.
+    # Phase 4 turned the remediate stub into a real agent, Phase 5 the deploy
+    # stub, and Phase 6 the last one, report.
     remediate = next(n for n in graph["nodes"] if n["id"] == "remediate")
     assert remediate["implemented"] is True and remediate["phase"] == 4
     deploy = next(n for n in graph["nodes"] if n["id"] == "deploy")
     assert deploy["implemented"] is True and deploy["phase"] == 5
     report = next(n for n in graph["nodes"] if n["id"] == "report")
-    assert report["implemented"] is False and "Phase 6" in report["description"]
+    assert report["implemented"] is True and report["phase"] == 6
+    assert all(n["implemented"] for n in graph["nodes"] if "implemented" in n)  # no stubs left
     # Phase 3 turned the predict stub into a real agent.
     predict = next(n for n in graph["nodes"] if n["id"] == "predict")
     assert predict["implemented"] is True and predict["phase"] == 3

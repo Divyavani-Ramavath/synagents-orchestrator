@@ -17,7 +17,9 @@
    |                                    deploy is real (Phase 5): it pre-checks a
    |                                    deployment request and starts ITS approval
    |                                    workflow (app/deployment/workflow.py).
-   |                                    report: stub, Phase 6
+   |                                    report is real (Phase 6): it makes the
+   |                                    reports that are due (incident resolved,
+   |                                    daily summary), from PostgreSQL data only.
    +------+--------+----------+
           |
          log          saves everything to PostgreSQL
@@ -33,6 +35,9 @@ wait for a human inside this graph: it records a proposal and returns, so this
 graph still finishes every run in moments while approvals are pending.
 
 Phase 5 replaced the deploy stub with the Deployment Agent, in the same way.
+
+Phase 6 replaced the last stub, report, with the Reporting Agent. No stubs
+are left: every node in this graph is a real agent.
 """
 
 from typing import Any, Awaitable, Callable
@@ -43,7 +48,7 @@ from ..agents.deployment_agent import DeploymentAgent
 from ..agents.monitoring import MonitoringAgent
 from ..agents.predictive_agent import PredictiveAgent
 from ..agents.remediation_agent import RemediationAgent
-from ..agents.stubs import STUBS
+from ..agents.reporting_agent import ReportingAgent
 from . import rules
 from .state import OrchestratorState
 
@@ -71,8 +76,9 @@ NODE_INFO: dict[str, dict[str, Any]] = {
     "deploy": {"label": "Deployment", "implemented": True, "phase": 5,
                "description": ("Pre-checks a requested version; a human approves it; it is "
                                "started, health-checked and rolled back if it fails.")},
-    "report": {"label": "Reporting", "implemented": False, "phase": 6,
-               "description": "Not implemented - Phase 6"},
+    "report": {"label": "Reporting", "implemented": True, "phase": 6,
+               "description": ("Makes incident reports and daily summaries from the data in "
+                               "PostgreSQL; downloadable as PDF and CSV.")},
     "log": {"label": "Log", "implemented": True, "phase": 2,
             "description": "Saves the snapshot, incidents, predictions and events to PostgreSQL."},
 }
@@ -83,6 +89,7 @@ def build_graph(
     predictive: PredictiveAgent,
     remediation: RemediationAgent,
     deployment: DeploymentAgent,
+    reporting: ReportingAgent,
     load_open_incidents: LoadOpenIncidents,
     load_open_predicted: LoadOpenIncidents,
     load_recent_risks: LoadRecentRisks,
@@ -204,7 +211,7 @@ def build_graph(
     graph.add_node("route", route)
     graph.add_node("remediate", remediation.run)
     graph.add_node("deploy", deployment.run)
-    graph.add_node("report", STUBS["report"].run)
+    graph.add_node("report", reporting.run)
     graph.add_node("log", log)
 
     graph.add_edge(START, "monitor")

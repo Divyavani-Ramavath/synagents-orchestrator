@@ -8,6 +8,9 @@ which expires old proposals and carries on approved work after a restart.
 
 Since Phase 5 it does the same for the Deployment service, and turns a
 deployment request from the API into an orchestrator run (request_deployment).
+
+Since Phase 6 it also starts the Reporting service's ticker, which makes the
+reports that are due even when the router is busy sending runs elsewhere.
 """
 
 import asyncio
@@ -23,6 +26,7 @@ from ..agents.deployment_agent import DeploymentAgent
 from ..agents.monitoring import MonitoringAgent
 from ..agents.predictive_agent import PredictiveAgent
 from ..agents.remediation_agent import RemediationAgent
+from ..agents.reporting_agent import ReportingAgent
 from ..db import (
     AgentAction,
     Database,
@@ -39,6 +43,8 @@ from ..deployment.service import DeploymentBlocked, DeploymentService
 from ..deployment.service import build_from_config as build_deployment
 from ..ml.model_store import ModelStore
 from ..remediation.service import RemediationService, build_from_config
+from ..reporting.service import ReportingService
+from ..reporting.service import build_from_config as build_reporting
 from .graph import NODE_INFO, build_graph
 from .state import OrchestratorState
 
@@ -84,6 +90,7 @@ class OrchestratorService:
         min_training_rows: int = 50,
         remediation: RemediationService | None = None,
         deployment: DeploymentService | None = None,
+        reporting: ReportingService | None = None,
     ):
         self._db = db
         self.interval_seconds = interval_seconds
@@ -105,6 +112,9 @@ class OrchestratorService:
         # Phase 5. Same split: the service runs the workflows, the agent is the node.
         self.deployment = deployment or build_deployment(db, monitoring.prometheus)
         self.deployment_agent = DeploymentAgent(self.deployment)
+        # Phase 6. The service makes and stores reports; the agent is the node.
+        self.reporting = reporting or build_reporting(db)
+        self.reporting_agent = ReportingAgent(self.reporting)
 
         self._lock = asyncio.Lock()
         self._training_lock = asyncio.Lock()
@@ -118,6 +128,7 @@ class OrchestratorService:
             self._predictive,
             self.remediation_agent,
             self.deployment_agent,
+            self.reporting_agent,
             self._load_open_incidents,
             self._load_open_predicted,
             self._load_recent_risks,
@@ -216,6 +227,7 @@ class OrchestratorService:
             "monitoring_error": monitoring.get("error"),
             "saved": state.get("saved"),
             "deployment": state.get("deployment"),
+            "reporting": state.get("reporting"),
             # The shared state, as the dashboard shows it.
             "state": {
                 "latest_metrics": monitoring.get("metrics"),
@@ -238,6 +250,7 @@ class OrchestratorService:
         # happen even when the automatic orchestrator runs are switched off.
         self.remediation.start()
         self.deployment.start()
+        self.reporting.start()
         if self.retrain_enabled and self._retrain_task is None:
             self._retrain_task = asyncio.create_task(
                 self._retrain_loop(), name="model-retrainer"
@@ -252,6 +265,7 @@ class OrchestratorService:
                 setattr(self, attribute, None)
         await self.remediation.stop()
         await self.deployment.stop()
+        await self.reporting.stop()
 
     async def _loop(self) -> None:
         while True:
@@ -578,6 +592,7 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
             "pending_actions": state.get("pending_actions", []),
             "remediation": state.get("remediation"),
             "deployment": state.get("deployment"),
+            "reporting": state.get("reporting"),
         },
     ))
     saved["events"] += 1

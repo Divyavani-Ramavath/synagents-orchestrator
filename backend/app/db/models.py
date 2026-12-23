@@ -57,7 +57,7 @@ class Incident(Base):
 
 
 class AgentAction(Base):
-    """Every time the orchestrator calls an agent, including the stubs."""
+    """Every time the orchestrator calls an agent."""
 
     __tablename__ = "agent_actions"
 
@@ -65,7 +65,8 @@ class AgentAction(Base):
     agent_name: Mapped[str] = mapped_column(String(32))
     action: Mapped[str] = mapped_column(String(64))
     details: Mapped[dict] = mapped_column(JSON, default=dict)
-    # completed | failed | not_implemented  (stubs are always not_implemented)
+    # completed | failed | not_implemented  (the last one only on rows saved by
+    # the stub agents of Phases 2-5; no stubs are left since Phase 6)
     status: Mapped[str] = mapped_column(String(24))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
@@ -299,3 +300,40 @@ class Deployment(Base):
                 "status IN ('requested', 'approved', 'deploying', 'verifying', 'rolling_back')"),
         ),
     )
+
+
+class Report(Base):
+    """One generated report (Phase 6). Its numbers are frozen in `data`.
+
+    Status flow:  generating -> ready | failed
+
+    `data` holds every figure the report shows, as read from the database at
+    `created_at`. The PDF and CSV downloads are drawn from `data`, never from
+    new queries, so a download always matches the preview it came from.
+
+    `dedup_key` stops duplicates: it is unique, and it is set only for a period
+    that has ENDED ("daily:<start>/<end>", "incident:<id>"). A period still in
+    progress has no key, because its numbers are still changing.
+    """
+
+    __tablename__ = "reports"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # "type" in the database: incident | daily | custom
+    report_type: Mapped[str] = mapped_column("type", String(16), index=True)
+    period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
+    incident_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    # incident_resolved | schedule | manual
+    trigger: Mapped[str] = mapped_column(String(24))
+    requested_by: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), default="generating", index=True)
+    title: Mapped[str] = mapped_column(Text, default="")
+    summary: Mapped[str] = mapped_column(Text, default="")  # a few plain-English sentences
+    data: Mapped[dict | None] = mapped_column(JSON)
+    dedup_key: Mapped[str | None] = mapped_column(String(160), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error: Mapped[str | None] = mapped_column(Text)

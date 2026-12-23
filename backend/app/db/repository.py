@@ -1,12 +1,15 @@
 """Every SQL query in one place. Each function takes an open Session.
 
+(The one exception is Phase 6's report figures, in reporting/queries.py, kept
+next to the report so that each number can be traced to its query.)
+
 Rows are returned as plain dicts, so the orchestrator and the API never touch
 ORM objects (which would need an open session to read).
 """
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from .models import (
@@ -19,6 +22,7 @@ from .models import (
     PredictedIncident,
     Prediction,
     RemediationAction,
+    Report,
 )
 
 
@@ -664,3 +668,100 @@ def resolve_open_incidents(session: Session, note: str, *, target: str | None = 
                           message=f"Incident #{row.id} ({row.metric} on {row.target}) resolved: "
                                   f"{note}", details={"incident_id": row.id}))
     return closed
+
+
+# --- Phase 6: reports -------------------------------------------------------
+# The reporting service passes `now` in, so every time on a report row comes
+# from ONE clock (the service's), which the tests can set.
+
+
+def report_to_dict(row: Report, with_data: bool = True) -> dict:
+    out = {
+        "id": row.id, "type": row.report_type, "title": row.title, "status": row.status,
+        "period_start": _iso(row.period_start), "period_end": _iso(row.period_end),
+        "timezone": row.timezone, "incident_id": row.incident_id, "trigger": row.trigger,
+        "requested_by": row.requested_by, "summary": row.summary, "dedup_key": row.dedup_key,
+        "created_at": _iso(row.created_at), "finished_at": _iso(row.finished_at),
+        "error": row.error,
+    }
+    if with_data:
+        out["data"] = row.data
+    return out
+
+
+def create_report(session: Session, fields: dict, now: datetime) -> dict:
+    """Insert a report in status 'generating'. A duplicate dedup_key is refused
+    by the unique index, which Database.run turns into DatabaseError('conflict')."""
+    row = Report(status="generating", created_at=now, **fields)
+    session.add(row)
+    session.flush()
+    return report_to_dict(row)
+
+
+def get_report(session: Session, report_id: int, with_data: bool = True) -> dict | None:
+    row = session.get(Report, report_id)
+    return None if row is None else report_to_dict(row, with_data)
+
+
+def get_report_by_key(session: Session, key: str) -> dict | None:
+    row = session.scalars(select(Report).where(Report.dedup_key == key)).first()
+    return None if row is None else report_to_dict(row)
+
+
+def list_reports(session: Session, report_type: str | None, limit: int) -> list[dict]:
+    query = select(Report).order_by(Report.id.desc()).limit(limit)
+    if report_type:
+        query = query.where(Report.report_type == report_type)
+    return [report_to_dict(r, with_data=False) for r in session.scalars(query)]
+
+
+def restart_report(session: Session, report_id: int, trigger: str,
+                   requested_by: str | None, now: datetime) -> bool:
+    """Claim a FAILED report for another attempt. Compare-and-set: only one wins."""
+    result = session.execute(
+        update(Report).where(Report.id == report_id, Report.status == "failed")
+        .values(status="generating", error=None, finished_at=None, trigger=trigger,
+                requested_by=requested_by, created_at=now))
+    return result.rowcount == 1
+
+
+def finish_report(session: Session, report_id: int, status: str, now: datetime, *,
+                  title: str = "", summary: str = "", data: dict | None = None,
+                  error: str | None = None) -> dict:
+    row = session.get(Report, report_id)
+    row.status, row.finished_at, row.error = status, now, error
+    if title:
+        row.title = title
+    if status == "ready":
+        row.summary, row.data = summary, data
+    return report_to_dict(row)
+
+
+def resolved_incidents_without_report(session: Session, since: datetime, until: datetime,
+                                      retry_before: datetime, limit: int = 20) -> list[int]:
+    """Incidents resolved between `since` and `until` that still need a report.
+
+    An incident is skipped if it has a report that is ready or generating, or
+    one that FAILED after `retry_before` (it is retried later, not every tick).
+    """
+    reported = select(Report.incident_id).where(
+        Report.report_type == "incident", Report.incident_id.is_not(None),
+        or_(Report.status != "failed", Report.finished_at >= retry_before))
+    return list(session.scalars(
+        select(Incident.id).where(Incident.status == "resolved", Incident.resolved_at >= since,
+                                  Incident.resolved_at <= until, Incident.id.not_in(reported))
+        .order_by(Incident.id).limit(limit)))
+
+
+def fail_stale_reports(session: Session, older_than: datetime, now: datetime) -> int:
+    """A report still 'generating' long after it started was cut off by a restart."""
+    result = session.execute(
+        update(Report).where(Report.status == "generating", Report.created_at < older_than)
+        .values(status="failed", finished_at=now,
+                error="The backend stopped while this report was being generated. "
+                      "It is generated again on the next attempt."))
+    return result.rowcount
+
+
+def count_generating(session: Session) -> int:
+    return session.scalar(select(func.count(Report.id)).where(Report.status == "generating")) or 0

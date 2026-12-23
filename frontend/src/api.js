@@ -144,3 +144,38 @@ export const approveDeployment = (id, { approver, note, token }) =>
   postWithToken(`/api/deployments/${id}/approve`, { approver, note: note || null }, token)
 export const rejectDeployment = (id, { approver, note, token }) =>
   postWithToken(`/api/deployments/${id}/reject`, { approver, note: note || null }, token)
+
+// --- Phase 6: reports ------------------------------------------------------------
+
+export const getReports = (signal) => getJson('/api/reports?limit=50', signal)
+export const getReport = (id, signal) => getJson(`/api/reports/${id}`, signal)
+
+// The browser downloads the file itself, so a plain link is enough.
+export const reportDownloadUrl = (id, format) => `/api/reports/${id}/download?format=${format}`
+
+// Asks for a report. It needs no token: a report only reads data.
+// The reply says `duplicate: true` when the same report already existed.
+export async function generateReport(request) {
+  let response, reply
+  try {
+    response = await fetch('/api/reports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(60_000),
+    })
+    reply = await response.json()
+  } catch {
+    throw new ApiError({
+      code: 'backend_unreachable',
+      message: 'Cannot reach the backend API.',
+      hint: 'No report was made. Check the backend is running, then try again.',
+    })
+  }
+  if (!response.ok) {
+    throw new ApiError(
+      reply.error ?? { code: 'unknown', message: `Request failed (HTTP ${response.status}).` },
+    )
+  }
+  return reply
+}

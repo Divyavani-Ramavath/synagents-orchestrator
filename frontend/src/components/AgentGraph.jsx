@@ -41,7 +41,8 @@ function Edge({ from, to, walked, conditional }) {
 
 // `note` is a line of live status under a node (e.g. "2 awaiting approval");
 // `active` marks a node whose work is still going on after the run ended
-// (Phase 5: the deploy node while a deployment is being deployed or verified).
+// (Phase 5: the deploy node while a deployment is being deployed or verified;
+// Phase 6: the report node while a report is being generated).
 function Node({ node, visited, note, active }) {
   const [x, y] = POSITIONS[node.id]
   if (ENDPOINTS.includes(node.id)) {
@@ -81,13 +82,21 @@ function Node({ node, visited, note, active }) {
 
 // `waiting` = number of remediation proposals waiting for a human (Phase 4).
 // `deployStatus` = status of the deployment in progress, if any (Phase 5).
-export default function AgentGraph({ graph, path = [], waiting = 0, deployStatus = null }) {
+// `reportsGenerating` = number of reports being built right now (Phase 6).
+export default function AgentGraph({ graph, path = [], waiting = 0, deployStatus = null,
+  reportsGenerating = 0 }) {
   const notes = {
     remediate: waiting > 0 ? `${waiting} awaiting approval` : null,
     deploy: deployStatus === 'requested' ? 'awaiting approval'
       : deployStatus ? `deployment ${deployStatus.replace('_', ' ')}\u2026` : null,
+    report: reportsGenerating > 0
+      ? `${reportsGenerating} report${reportsGenerating > 1 ? 's' : ''} generating\u2026` : null,
   }
-  const activeDeploy = ['approved', 'deploying', 'verifying', 'rolling_back'].includes(deployStatus)
+  // A node stays highlighted while its work goes on after the run has ended.
+  const active = {
+    deploy: ['approved', 'deploying', 'verifying', 'rolling_back'].includes(deployStatus),
+    report: reportsGenerating > 0,
+  }
   const nodes = Object.fromEntries(graph.nodes.map((n) => [n.id, n]))
   const walked = walkedEdges(path)
   const visited = new Set(path)
@@ -109,7 +118,7 @@ export default function AgentGraph({ graph, path = [], waiting = 0, deployStatus
         ))}
         {graph.nodes.map((n) => (
           <Node key={n.id} node={n} visited={visited.has(n.id)} note={notes[n.id]}
-            active={n.id === 'deploy' && activeDeploy} />
+            active={Boolean(active[n.id])} />
         ))}
       </svg>
       <figcaption>
@@ -117,7 +126,7 @@ export default function AgentGraph({ graph, path = [], waiting = 0, deployStatus
           ? `Last path: ${path.join(' \u2192 ')}`
           : 'No run yet, so no path is highlighted.'}
         {deployStatus && ` \u00b7 Deployment ${deployStatus.replace('_', ' ')}.`}
-        {' \u00b7 '}Dashed boxes are stubs: they only record that they were called.
+        {reportsGenerating > 0 && ` \u00b7 Reporting Agent: ${reportsGenerating} generating.`}
       </figcaption>
     </figure>
   )

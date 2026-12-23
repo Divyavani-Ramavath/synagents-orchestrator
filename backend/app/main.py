@@ -3,12 +3,13 @@
 import hmac
 from contextlib import asynccontextmanager
 from datetime import timedelta
+import datetime as dt
 from typing import Annotated, Literal
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import config
@@ -35,6 +36,9 @@ from .orchestrator import OrchestratorService
 from .orchestrator.service import RunInProgress, TrainingInProgress
 from .remediation.checkpointer import make_checkpointer
 from .remediation.service import RemediationError, RemediationService, build_from_config
+from .reporting import export
+from .reporting.service import ReportError, ReportingService
+from .reporting.service import build_from_config as build_reporting
 
 
 @asynccontextmanager
@@ -59,6 +63,8 @@ async def lifespan(app: FastAPI):
             app.state.db, app.state.agent.prometheus,
             checkpointer=make_checkpointer(config.DATABASE_URL),
         )
+        # Phase 6: reports are made from the same database.
+        app.state.reporting = build_reporting(app.state.db)
         app.state.orchestrator = OrchestratorService(
             app.state.agent,
             app.state.db,
@@ -70,6 +76,7 @@ async def lifespan(app: FastAPI):
             min_training_rows=config.MIN_TRAINING_ROWS,
             remediation=app.state.remediation,
             deployment=app.state.deployment,
+            reporting=app.state.reporting,
         )
         # The backend starts even if PostgreSQL is down. The orchestrator then
         # reports the failure on every run, and recovers once the database is up.
@@ -79,7 +86,7 @@ async def lifespan(app: FastAPI):
         app.state.db.close()
 
 
-app = FastAPI(title="SynAgents Orchestrator API", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="SynAgents Orchestrator API", version="0.6.0", lifespan=lifespan)
 
 
 def get_agent(request: Request) -> MonitoringAgent:
@@ -116,6 +123,13 @@ def get_deployment(orchestrator: Orchestrator) -> DeploymentService:
 
 
 Deployments = Annotated[DeploymentService, Depends(get_deployment)]
+
+
+def get_reporting(orchestrator: Orchestrator) -> ReportingService:
+    return orchestrator.reporting
+
+
+Reports = Annotated[ReportingService, Depends(get_reporting)]
 
 # HTTP status for each error code. Anything not listed is 503 (unavailable).
 ERROR_STATUS = {"prometheus_bad_response": 502, "prometheus_timeout": 504}
@@ -165,6 +179,11 @@ async def remediation_error(_: Request, err: RemediationError) -> JSONResponse:
 
 @app.exception_handler(DeploymentError)
 async def deployment_error(_: Request, err: DeploymentError) -> JSONResponse:
+    return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
+
+
+@app.exception_handler(ReportError)
+async def report_error(_: Request, err: ReportError) -> JSONResponse:
     return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
 
 
@@ -504,3 +523,71 @@ async def reject_deployment(deployment_id: int, body: Decision, deployments: Dep
     row = await deployments.reject(deployment_id, body.approver, body.note)
     background.add_task(deployments.drive, deployment_id)  # lets the paused workflow end
     return {"deployment": row, "message": f"Rejected. #{deployment_id} will not be deployed."}
+
+
+# --- Reporting Agent (Phase 6) ---------------------------------------------------
+
+
+class ReportRequest(BaseModel):
+    """What POST /api/reports accepts. Which fields are needed depends on `type`.
+
+    daily:    `date` (YYYY-MM-DD, a local day in REPORT_TIMEZONE); default yesterday
+    custom:   `start` and `end`; a time without a zone is read in REPORT_TIMEZONE
+    incident: `incident_id`
+    """
+
+    type: Literal["incident", "daily", "custom"]
+    date: dt.date | None = None
+    start: dt.datetime | None = None
+    end: dt.datetime | None = None
+    incident_id: int | None = Field(default=None, ge=1)
+    requested_by: str | None = Field(default=None, max_length=64)
+
+
+@app.get("/api/reports")
+async def list_reports(
+    reports: Reports,
+    type: Literal["incident", "daily", "custom"] | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> dict:
+    """Reports, newest first, without their data; plus the schedule settings."""
+    return await reports.overview(type, limit)
+
+
+@app.post("/api/reports")
+async def generate_report(body: ReportRequest, reports: Reports) -> JSONResponse:
+    """Generate a report now and return it. 201 = new; 200 = it already existed.
+
+    Reports only READ the system, so no approver token is needed.
+    """
+    result = await reports.request(body.type, day=body.date, start=body.start, end=body.end,
+                                   incident_id=body.incident_id, trigger="manual",
+                                   requested_by=body.requested_by)
+    row = result["report"]
+    if result["duplicate"]:
+        message = f"Report #{row['id']} for this period already exists, so it was not made again."
+    elif row["status"] == "failed":
+        message = f"Report #{row['id']} failed: {row['error']}"
+    else:
+        message = f"Report #{row['id']} is ready."
+    return JSONResponse(status_code=200 if result["duplicate"] else 201,
+                        content={**result, "message": message})
+
+
+@app.get("/api/reports/{report_id}")
+async def get_report(report_id: int, reports: Reports) -> dict:
+    return {"report": await reports.get(report_id)}
+
+
+@app.get("/api/reports/{report_id}/download")
+async def download_report(report_id: int, reports: Reports,
+                          format: Literal["pdf", "csv"] = "pdf") -> Response:
+    """The stored report as a file. Drawn from its saved data: no new queries."""
+    row = await reports.ready(report_id)
+    name = f"synagents-report-{report_id}-{row['type']}.{format}"
+    if format == "pdf":
+        body, media = export.to_pdf(row), "application/pdf"
+    else:
+        body, media = export.to_csv(row), "text/csv; charset=utf-8"
+    return Response(body, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})

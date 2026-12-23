@@ -37,6 +37,8 @@ class OrchestratorState(TypedDict, total=False):
     # Phase 5: what the Deployment Agent decided: accepted (with the new
     # deployment) or refused (with the pre-check reasons).
     deployment: dict[str, Any]
+    # Phase 6: the reports the Reporting Agent made in this run (if any).
+    reporting: dict[str, Any]
 
     # --- lists that grow (see the module comment) ---
     path: Annotated[list[str], operator.add]  # nodes visited, in order

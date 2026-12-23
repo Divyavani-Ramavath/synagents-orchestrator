@@ -16,3 +16,7 @@ numpy==2.5.5
 langgraph-checkpoint-postgres==3.3.0   # stores paused approvals in PostgreSQL
 psycopg-pool==3.3.4
 PyYAML==6.0.5                          # reads playbooks.yml
+
+# Phase 6: the reporting agent
+reportlab==5.2.0                       # PDF reports with charts
+tzdata==2026.6                         # time zones for zoneinfo (Windows has none built in)

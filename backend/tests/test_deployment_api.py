@@ -122,4 +122,4 @@ def test_unknown_deployment_and_bad_input():
 def test_the_graph_shows_deploy_as_implemented():
     nodes = {n["id"]: n for n in client.get("/api/orchestrator/graph").json()["nodes"]}
     assert nodes["deploy"]["implemented"] is True and nodes["deploy"]["phase"] == 5
-    assert nodes["report"]["implemented"] is False  # Reporting is still the Phase 6 stub
+    assert nodes["report"]["implemented"] is True  # Phase 6 made Reporting real

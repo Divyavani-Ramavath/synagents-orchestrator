@@ -131,3 +131,16 @@ DEPLOY_HEALTH_INTERVAL_SECONDS = float(os.getenv("DEPLOY_HEALTH_INTERVAL_SECONDS
 # The whole verification (start-up, health checks, Prometheus) must finish in
 # this time, or it counts as a failure and the deployment is rolled back.
 DEPLOY_VERIFY_TIMEOUT_SECONDS = _int("DEPLOY_VERIFY_TIMEOUT_SECONDS", 120)
+
+# --- Reporting Agent (Phase 6) ------------------------------------------------
+# Reports show times, and cut "a day", in this time zone. The database itself
+# always stores UTC. Any IANA name works: UTC, Asia/Kolkata, Europe/London ...
+REPORT_TIMEZONE = os.getenv("REPORT_TIMEZONE", "UTC").strip() or "UTC"
+# The daily summary of YESTERDAY is made once the local clock passes this time.
+REPORT_DAILY_ENABLED = _bool("REPORT_DAILY_ENABLED", True)
+REPORT_DAILY_AT = os.getenv("REPORT_DAILY_AT", "00:05").strip()
+# An incident report is made automatically when an incident is resolved.
+REPORT_INCIDENT_AUTO = _bool("REPORT_INCIDENT_AUTO", True)
+# A predicted failure counts as "followed by a real incident" if one opens on
+# the same metric within this many minutes.
+REPORT_PREDICTION_WINDOW_MINUTES = _int("REPORT_PREDICTION_WINDOW_MINUTES", 60)

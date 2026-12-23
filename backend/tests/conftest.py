@@ -13,6 +13,7 @@ from app.deployment.service import DeploymentService, DeploySettings
 from app.ml.model_store import ModelStore
 from app.orchestrator import OrchestratorService
 from app.remediation.service import RemediationService, Settings
+from app.reporting.service import ReportingService, ReportSettings
 
 from .fakes import FakeDemoApps, FakeDocker, FakePrometheus, sqlite_db
 
@@ -94,8 +95,21 @@ def deployment(db, prometheus, docker, demo, checkpointer):
     return make_deployment(db, prometheus, docker, demo, checkpointer)
 
 
+def make_reporting(db, clock=None, **settings):
+    """Phase 6. The daily schedule is OFF unless a test turns it on, so the
+    earlier tests do not get a surprise daily report on their first run."""
+    settings = {"daily_enabled": False, **settings}
+    kwargs = {"clock": clock} if clock else {}
+    return ReportingService(db, ReportSettings(**settings), **kwargs)
+
+
 @pytest.fixture
-def orchestrator(prometheus, db, store, remediation, deployment):
+def reporting(db):
+    return make_reporting(db)
+
+
+@pytest.fixture
+def orchestrator(prometheus, db, store, remediation, deployment, reporting):
     return OrchestratorService(
         prometheus.agent(),
         db,
@@ -106,6 +120,7 @@ def orchestrator(prometheus, db, store, remediation, deployment):
         retrain_enabled=False,
         remediation=remediation,
         deployment=deployment,
+        reporting=reporting,
     )
 
 

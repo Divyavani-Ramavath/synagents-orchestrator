@@ -15,13 +15,20 @@ A multi-agent system for IT operations.
   in Prometheus to check that the fix worked. Jump to
   [Remediation](#remediation-agent-phase-4) or the
   [Phase 4 demo](#phase-4-demo-incident---approval---restart---recovery).
-- **Phase 5** (this version) adds the **Deployment Agent**: it deploys a new
+- **Phase 5** adds the **Deployment Agent**: it deploys a new
   version of the demo app after a human approves it, starts it *next to* the
   old one, checks its `/health` five times in a row and its real metrics in
   Prometheus, and **rolls back by itself** if anything fails. Jump to
   [Deployment](#deployment-agent-phase-5), the
   [Phase 5 demo](#phase-5-demo-deploy---verify---automatic-rollback) or the
   [review questions](#phase-5-review-questions).
+- **Phase 6** (this version) adds the **Reporting Agent**: it turns the data
+  in PostgreSQL into incident reports, daily summaries and custom-range
+  reports, with plain-English recommendations, downloadable as **PDF (with
+  charts) and CSV**. Every number comes from a database query. With it, **no
+  agent stubs are left**. Jump to [Reporting](#reporting-agent-phase-6), the
+  [Phase 6 demo](#phase-6-demo-incident---report---pdf) or the
+  [review questions](#phase-6-review-questions).
 
 Phase 3 reports its own accuracy honestly, including when that accuracy is
 poor, and refuses to train at all when there is too little data. See
@@ -44,11 +51,16 @@ model measured on a real machine, and why.
 | Deployment agent: pre-checks, approval, deploy, verification, rollback | **Real** (Phase 5). Deploys only the allowlisted demo-app versions |
 | Health checks and metrics of a deployment | **Real**: HTTP calls to the new version's `/health`, and Prometheus. "Succeeded" is only ever shown after them |
 | `v3-broken` demo version | **SIMULATED FAULT**: built broken on purpose. Its `/health` really answers 503, so the failure and the rollback are real |
-| Reporting agent | **Stub. Not implemented - Phase 6** |
+| Reporting agent: incident, daily and custom reports, PDF and CSV | **Real** (Phase 6). Every number is a database query; an empty period says "No data for this period" |
+| Recommendations in reports | **Real but rule-based**: fixed rules in plain English, each showing the data it looked at. Not machine learning |
 
-A stub only records "I was called". It does **not** deploy or
-report anything. Its rows in the activity log carry the status
-`not_implemented`, and the dashboard shows them as "stub".
+Since Phase 6 **every node of the graph is real**: there are no stubs left.
+(Until then a stub only recorded "I was called", with the status
+`not_implemented`.)
+
+Reports **label simulated data** wherever it appears: incidents on the demo
+app (its SIMULATED FAULT button), deployments of `v3-broken` (SIMULATED
+FAULT), and dry-run remediation actions (DRY RUN).
 
 The application contains no simulated data. Simulated things exist in exactly
 three places, all labelled:
@@ -91,8 +103,9 @@ three places, all labelled:
                             |   |   workflows paused here -+------->|  remediation_actions
                             |   +-> Deployment    (REAL) --+------->|  deployments       |
                             |   |   pre-checks; deployment |        |  checkpoints (LangGraph)
-                            |   |   workflows paused here  |        +--------------------+
-                            |   +-> Reporting     (stub)   |
+                            |   |   workflows paused here  |        |  reports (Phase 6) |
+                            |   +-> Reporting     (REAL) --+------->+--------------------+
+                            |       reads all tables, writes reports -> PDF / CSV
                             +----+----------+---------+----+
                                  | HTTP     |         | GET /health (Phase 5)
                                  v          |         v
@@ -146,8 +159,9 @@ route        Chooses the next agent and writes down the reason.
   +--- critical incident open ----> remediate  (REAL, Phase 4: proposes a fix)
   +--- predicted failure open ----> remediate  (REAL, Phase 4)
   +--- manual request         ----> deploy (REAL, Phase 5: pre-checks a deployment)
-  |                                   or report (stub, Phase 6)
-  +--- warning, all normal, or monitoring failed ---> report (stub, Phase 6)
+  |                                   or report (REAL, Phase 6)
+  +--- warning, all normal, or monitoring failed ---> report (REAL, Phase 6:
+  |                                   makes every report that is due)
   |
 log          Saves the snapshot, incident changes, risk scores, predicted
   |          incidents, agent actions and events to PostgreSQL in ONE
@@ -206,7 +220,8 @@ missing reading never resolves an incident.
 | The approval workflow: `interrupt()` and the PostgreSQL checkpointer | [remediation/workflow.py](backend/app/remediation/workflow.py), [remediation/checkpointer.py](backend/app/remediation/checkpointer.py) |
 | The real Deployment Agent (Phase 5) | [agents/deployment_agent.py](backend/app/agents/deployment_agent.py) |
 | Its workflow: approval, deploy, verify, rollback | [deployment/workflow.py](backend/app/deployment/workflow.py), [deployment/service.py](backend/app/deployment/service.py) |
-| The remaining stub agent (Phase 6) | [agents/stubs.py](backend/app/agents/stubs.py) |
+| The real Reporting Agent (Phase 6) | [agents/reporting_agent.py](backend/app/agents/reporting_agent.py) |
+| Its machinery: periods, SQL, recommendations, PDF/CSV, scheduling | [app/reporting/](backend/app/reporting/) |
 
 The Phase 1 Monitoring Agent is used as it was: `MonitoringAgent.run(state)`
 already returned a state update, so `monitor` only wraps it.
@@ -516,6 +531,144 @@ finds unfinished deployments:
 A half-done deployment is never reported as succeeded and never silently
 repeated.
 
+## Reporting Agent (Phase 6)
+
+The Reporting Agent turns the data already in PostgreSQL into reports a person
+can read, print or open in Excel. It **only reads** the other tables and writes
+its own `reports` table, so it can never change what it reports on.
+
+**The rule behind every report:** a number comes from a database query, or it
+is not shown. A section with nothing in it says **"No data for this period"**
+instead of 0, and anything that came from a simulation is labelled
+**SIMULATED**.
+
+### The flow
+
+```text
+                   TRIGGERS                                  ONE CODE PATH
+  incident resolved ---------+
+  (REPORT_INCIDENT_AUTO)      |                      ReportingService.request()
+                              |                         |
+  daily, after REPORT_DAILY_AT+--> generate_due() ----->|  1. work out the period
+  (REPORT_DAILY_ENABLED)      |    called by the graph's |     (time zone aware)
+                              |    "report" node AND a   |  2. CLAIM it: insert a row with
+                              |    60-second ticker      |     a UNIQUE dedup_key
+  on demand: Reports page ----+----------------------->  |     (already there? return it:
+  POST /api/reports                                      |      duplicate = true)
+                                                         |  3. run the SQL queries
+                                                         |     (reporting/queries.py)
+                                                         |  4. build sections, find gaps,
+                                                         |     match predictions to incidents
+                                                         |  5. rule-based recommendations
+                                                         |  6. save: status ready + data JSON
+                                                         |     (or failed + the error)
+                                                         v
+                                              reports table (PostgreSQL)
+                                                         |
+                       GET /api/reports/{id}/download?format=pdf|csv
+                                                         v
+                              PDF with charts (reportlab)   CSV (opens in Excel)
+```
+
+The PDF and the CSV are drawn from the **saved** data, so a download months
+later shows exactly the numbers the report was made with.
+
+### The three report types
+
+| Type | Period | Contents |
+|---|---|---|
+| **Incident report** | From detection to recovery of one incident | Timeline: prediction (if one came first) -> detection (with the value at that moment) -> fix proposed -> approved / rejected / expired -> action carried out -> verification -> recovery. Durations, the prediction's lead time, the metric during the incident with a chart, and whether the same problem happened 3+ times in 24 h |
+| **Daily summary** | One calendar day in `REPORT_TIMEZONE` (23 or 25 hours on a daylight-saving day) | Everything below |
+| **Custom range** | Any range up to 31 days | Everything below |
+
+A daily or custom report contains:
+
+- **Metrics:** average and peak CPU, memory, disk and network, with the time
+  of each peak and the number of readings (SQL `AVG`, `MAX`, `COUNT`; a missing
+  reading is `NULL` and is skipped, never counted as 0).
+- **Monitoring gaps:** every stretch with no reading for longer than 3 poll
+  intervals (45 s by default), including the start and end of the period, and
+  the coverage in percent. Failed monitoring runs and their most common error.
+- **Incidents** by severity, resolved / still open, **mean time to resolve**
+  (average of resolved_at - opened_at).
+- **Predictions** made, and how many were **followed by a real incident** on the
+  same metric within `REPORT_PREDICTION_WINDOW_MINUTES` (60); incidents that
+  came with no warning; average and peak risk.
+- **Remediation actions:** approved, rejected, expired, succeeded, failed, dry runs.
+- **Deployments and rollbacks:** deployments, automatic rollbacks (a deployment
+  ending `rolled_back`), manual rollbacks, blocked requests.
+- **Recommendations** (below), and a chart of CPU and memory over the period.
+
+A period that is not over yet (e.g. "today") is marked **PARTIAL** and is never
+treated as a duplicate, so asking again later gives fresh numbers.
+
+### Recommendations: fixed rules, each with its evidence
+
+Every recommendation is one rule in
+[reporting/recommendations.py](backend/app/reporting/recommendations.py). It
+carries an `evidence` object with exactly the numbers the rule looked at, shown
+under "Data behind this" on the page and in the PDF.
+
+| Rule | Fires when | Says (shortened) |
+|---|---|---|
+| `monitoring-gaps` | Coverage below 95% | Readings are missing for X min; check the backend and Prometheus were running |
+| `cpu-peak`, `memory-peak`, `disk-peak` | Peak at or above the critical limit | The metric reached X%, over its critical limit |
+| `slow-resolution` | Mean time to resolve over 30 min | Incidents took X on average to resolve |
+| `still-open` | Incidents still open at the end | X incident(s) are still open |
+| `approvals-expired` | Any proposal expired | Nobody answered X proposal(s) in time |
+| `fixes-rejected` | 2 or more rejected | Review the playbook for those cases |
+| `fixes-failed` | Any action failed verification | X fix(es) did not work |
+| `deployments-undone` | Any rollback | X deployment(s) were rolled back |
+| `deployments-blocked` | 3 or more blocked requests | Deployments were repeatedly refused by pre-checks |
+| `predictions-unconfirmed` | 3+ predictions, none followed by an incident | The forecasts may be too sensitive |
+| `incidents-unpredicted` | Host incidents with no warning | Sudden spikes cannot be forecast from a trend |
+| `all-clear` | None of the above | Nothing needed attention |
+
+Incident reports add: `no-fix-proposed`, `approval-expired`, `fix-rejected`,
+`fix-failed`, `recurring` (3+ in 24 h), and `predicted-in-advance` /
+`not-predicted`.
+
+### Duplicates
+
+A finished period has a key such as `daily:2026-12-21T00:00:00+00:00/...`, and
+a resolved incident `incident:8`. The `reports.dedup_key` column is
+**UNIQUE**, so PostgreSQL itself refuses a second row, even from two requests
+in the same millisecond. Asking again returns the existing report with
+`duplicate: true` (HTTP 200 instead of 201). A **failed** report may be retried:
+a compare-and-set update (`failed -> generating`) lets exactly one retry run.
+
+### A failed report never stops anything else
+
+- Reporting only reads; it holds no lock the other agents need.
+- The graph's `report` node catches **every** error: the run is saved as usual,
+  with a failed agent call and a warning note.
+- An error while building is saved on the report row (`status = failed`,
+  `error = ...`). A report stuck in `generating` (the backend died mid-way) is
+  marked failed after 5 minutes. The ticker retries the daily report 10 minutes
+  after a failure.
+- If PostgreSQL is down, the API answers `503 database_unreachable`; monitoring
+  carries on exactly as in Phase 2.
+
+### Reports API
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/reports?type=daily&limit=50` | Reports newest first (without data), how many are generating, the settings and when the next daily report is due |
+| `POST /api/reports` | Generates one. Body: `{"type": "daily", "date": "2026-12-21"}`, `{"type": "custom", "start": "2026-12-22T08:00", "end": "2026-12-22T12:00"}` or `{"type": "incident", "incident_id": 8}`; optional `requested_by`. **201** new, **200** duplicate. No token: a report only reads |
+| `GET /api/reports/{id}` | One report with all its data |
+| `GET /api/reports/{id}/download?format=pdf` | The PDF (or `format=csv`) |
+
+A time without a zone (`2026-12-22T08:00`) is read in `REPORT_TIMEZONE`; one
+with a zone (`...Z`, `+05:30`) is used as given.
+
+### The Reports page
+
+**Generate a report** (type, day or range, incident), the **saved reports**
+list with status badges and PDF/CSV buttons, a **preview** of the selected
+report (summary, SIMULATED notes, every section, the incident timeline, a
+chart, and the recommendations with their evidence), and the agent graph,
+where the **Reporting** box pulses while a report is being generated.
+
 ## Database tables
 
 Created automatically by the backend the first time it connects (SQLAlchemy
@@ -531,10 +684,11 @@ table (`incidents.target`); `Database.ensure_schema` adds it with one
 | `incidents` | id, severity (`warning`/`critical`), metric, **target** (container name for `container_cpu`, else NULL; Phase 4), value, threshold, status (`open`/`resolved`), opened_at, resolved_at |
 | `predictions` | id, created_at, run_id, metric, risk (0-100), predicted_time_to_failure (seconds), model_version, driver, reason. **One row per metric per run** |
 | `predicted_incidents` | id, metric, severity, risk, reason, predicted_time_to_failure, model_version, status (`open`/`resolved`), opened_at, resolved_at |
-| `agent_actions` | id, agent_name, action, details (JSON), status (`not_implemented` for stubs), created_at |
+| `agent_actions` | id, agent_name, action, details (JSON), status (`completed`/`failed`; `not_implemented` was used by stubs until Phase 6), created_at |
 | `events` | id, created_at, run_id, level, source, message, details (JSON). Since Phase 4 also one row per remediation status change (`source = remediate`), and since Phase 5 per deployment status change or blocked request (`source = deploy`) |
 | `deployments` (Phase 5) | id, app, kind (`deploy`/`rollback`), from_version, to_version, status, requested_by, reason, approver, decision_note, prechecks (JSON), health_results (JSON, one entry per health check), metrics (JSON), rollback_reason, error, incident_id, requested_at, expires_at, decided_at, deploy_started_at, verify_started_at, rollback_started_at, finished_at. A partial unique index allows **one active deployment per app**. Rows are never deleted |
 | `remediation_actions` (Phase 4) | id, source (`incident`/`predicted`), incident_id, metric, playbook_id, action, target, read_only, reason, risk, expected_effect, attempt, recover_below, dry_run, status, approver, decision_note, proposed_at, expires_at, decided_at, started_at, executed_at, finished_at, metrics_before, metrics_after (JSON), result (JSON), verification (JSON), error. **Rows are never deleted: this is the audit trail** |
+| `reports` (Phase 6) | id, **type** (`incident`/`daily`/`custom`), period_start, period_end, timezone, incident_id, trigger (`incident_resolved`/`schedule`/`manual`), requested_by, **status** (`generating`/`ready`/`failed`), title, **summary**, **data** (JSON: every section, the series for the charts, the recommendations), dedup_key (**UNIQUE**: prevents duplicates), **created_at**, finished_at, **error** |
 | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow (remediation and deployment) |
 
 A missing reading is stored as `NULL`, never as 0. No snapshot is written when
@@ -774,6 +928,67 @@ then approve it. It is verified like any deployment.
   `docker ps --filter label=synagents.deployable=true` shows exactly one
   version running, and
   `curl.exe http://localhost:8090/health` (while v3 runs) answers 503.
+
+## Phase 6 demo: incident -> report -> PDF
+
+For Windows 10/11 with Docker Desktop, in PowerShell from the project folder.
+Allow about 10 minutes.
+
+**1. Install the two new packages** (once): `reportlab` draws the PDF and
+`tzdata` gives Windows the time-zone database.
+
+```powershell
+cd backend
+.venv\Scripts\pip install -r requirements.txt
+cd ..
+```
+
+**2. Choose the time zone** (optional) in `.env`, e.g. `REPORT_TIMEZONE=Asia/Kolkata`.
+Leave the other `REPORT_*` settings as they are.
+
+**3. Start everything** as usual: `docker compose up -d`, then the backend
+(`cd backend; .venv\Scripts\python -m app`) and the dashboard
+(`cd frontend; npm run dev`). Open http://localhost:5173 and the **Reports** tab.
+On the first start the agent already makes an incident report for each
+incident resolved in the last 24 hours, and yesterday's daily summary.
+
+**4. Make an incident happen**, as in the earlier demos:
+
+```powershell
+.\scripts\demo-load.ps1 -Seconds 120      # SIMULATED LOAD; the readings are real
+```
+
+About a minute after the load ends the incident resolves, and within a minute
+an **incident report** appears in the list by itself (trigger "Incident
+resolved"). Click **View**: the timeline shows detection with the real value,
+any prediction before it, and recovery.
+
+**5. Generate a daily summary** for today with the form: it is marked
+**PARTIAL**, because the day is not over. Then a **custom range** of the last
+hour.
+
+**6. Show duplicate prevention:** generate yesterday's daily summary twice. The
+second time says "already exists, so it was not made again", and no new row
+appears.
+
+**7. Download** the PDF (tables, CPU/memory chart, remediation and deployment
+bar charts, recommendations with their evidence) and the CSV (opens in Excel).
+
+**8. Show that numbers are real:** compare the CSV with SQL, e.g. for 21 December:
+
+```powershell
+docker compose exec postgres psql -U synagents -d synagents -c "SELECT count(*), round(avg(cpu)::numeric,2), max(cpu) FROM metrics_snapshots WHERE timestamp >= '2026-12-21' AND timestamp < '2026-12-22';"
+```
+
+(Use the period's UTC start and end if `REPORT_TIMEZONE` is not UTC: the
+report's `period_start` and `period_end` are in the list.) Measured on the
+development machine: 393 readings, average 28.41%, peak 99.77%, the same as the
+report.
+
+**9. Show that a failure stops nothing:** `docker compose stop postgres`. The
+Reports page shows "database unreachable" (503) and makes nothing up; the
+monitor page keeps showing live metrics. `docker compose start postgres` and it
+recovers. Do **not** use `docker compose down -v`, which deletes the data.
 
 ## How the prediction works, in simple words
 
@@ -1043,8 +1258,9 @@ with `docker stop <id>`.
 
 - **Agent graph**: the real graph, read from LangGraph. The boxes and arrows
   of the **last run** are highlighted (thick blue, with a tick on visited
-  nodes) and the path is also written as text underneath. Dashed boxes are
-  stubs. The Deploy box pulses while a deployment is running. Dashed arrows are the conditional choices made by `route`.
+  nodes) and the path is also written as text underneath. Every box is a
+  real agent (no stubs since Phase 6). The Deploy box pulses while a deployment
+  is running, and the Reporting box while a report is being generated. Dashed arrows are the conditional choices made by `route`.
 - **Run orchestrator now**: runs the graph once and refreshes the tables.
 - **Last run**: the route chosen and why, the metrics seen, and the number of
   active incidents and pending actions. After a backend restart this is
@@ -1122,6 +1338,10 @@ A missing reading is `null`, never `0`. Every error has the same format:
 | `action_not_found` | 404 | No remediation action with that id |
 | `deployment_not_found` | 404 | No deployment with that id |
 | `deployment_blocked` | 409 | A deployment pre-check failed. `reasons` says why in plain English, `checks` lists every check |
+| `invalid_report_request` | 422 | A report request that cannot be made: end before start, a range over 31 days, a period that has not started, a missing date or incident id |
+| `report_not_found` | 404 | No report with that id |
+| `incident_not_found` | 404 | An incident report was asked for an incident that does not exist |
+| `report_not_ready` | 409 | Download of a report that is still generating, or that failed (its `error` says why) |
 | `not_pending` | 409 | Already approved, rejected, running or finished: e.g. the second click on Approve. Nothing runs |
 | `approval_expired` | 410 | The 15 minutes are over. It did not run |
 | `conflict` | 503 | The database refused a duplicate row (a second active action for one incident) |
@@ -1169,6 +1389,11 @@ read it. Real environment variables win over the file.
 | `ACTION_TIMEOUT_SECONDS` | 60 | An action running longer is failed |
 | `REMEDIATION_COOLDOWN_SECONDS` | 120 | Gap between two actions on one container |
 | `REMEDIATION_MAX_ATTEMPTS` | 2 | Failed attempts per incident before escalating to a human |
+| `REPORT_TIMEZONE` | UTC | Time zone of report days and times (IANA name, e.g. `Asia/Kolkata`) (Phase 6) |
+| `REPORT_DAILY_ENABLED` | true | Make yesterday's daily summary automatically |
+| `REPORT_DAILY_AT` | 00:05 | ...after this time of day (HH:MM, in `REPORT_TIMEZONE`) |
+| `REPORT_INCIDENT_AUTO` | true | Make an incident report when an incident is resolved |
+| `REPORT_PREDICTION_WINDOW_MINUTES` | 60 | A prediction "came true" if an incident on the same metric opened within this time |
 
 The default password is for local development only. The database port is bound
 to `127.0.0.1`, so other computers cannot reach it.
@@ -1256,7 +1481,7 @@ real connection to a closed port to prove the "database down" messages.
 | File | What it covers |
 |---|---|
 | `test_rules.py` | Limits, incident opening / updating / resolving, every routing rule, including "critical beats a manual request" and "missing data never resolves" |
-| `test_orchestrator.py` | The whole graph: path taken for each route, rows saved, stubs labelled, Prometheus down, database down, overlapping runs |
+| `test_orchestrator.py` | The whole graph: path taken for each route, rows saved, every node real (no stubs), Prometheus down, database down, overlapping runs |
 | `test_orchestrator_api.py` | The Phase 2 endpoints and their error codes |
 | `test_features.py` | Feature engineering: missing readings dropped not filled, gaps breaking the series, a mostly-missing metric dropped, warm-up rows counted |
 | `test_forecast.py` | The fitted line, the predicted crossing time, and every case where a forecast is refused (scattered, flat, falling, too far away) |
@@ -1268,7 +1493,15 @@ real connection to a closed port to prove the "database down" messages.
 | `test_deployment_checks.py` | Every pre-check on its own (allowlist, image, labels, older build, two running, already live, Phase 4 container, other deployment, remediation, critical incident, risk limit and unknown risk), and the health probe (wrong version, bad JSON, 503) |
 | `test_deployment_flow.py` | End to end with a fake Docker and fake demo apps: success, first deployment, failed health check with rollback, failed rollback with incident, timeout, Prometheus not scraping, manual rollback, rejection, expiry, double approval, every blocked pre-check, simultaneous deployments, remediation waiting, Docker unavailable before and during, and restarts at each stage |
 | `test_deployment_api.py` | The deployment endpoints, the token on all four POSTs, 409 with reasons, and the graph's real deploy node |
+| `test_reporting_calculations.py` | Every number of a report against a hand-made dataset whose answers are worked out in [report_data.py](backend/tests/report_data.py): averages, peaks and their times, gaps and coverage, incidents by severity, MTTR, predictions followed, remediation and deployment counts, the incident timeline, each recommendation rule, and empty periods ("No data for this period") |
+| `test_reporting_periods.py` | Days in UTC, India (+05:30) and London on both daylight-saving days (23 and 25 hours), custom ranges with and without a zone, partial periods, refused periods, and the daily schedule |
+| `test_reporting_service.py` | Duplicates (asked twice, at the same instant, and the database's own unique index), retry of a failed report, stale reports, PostgreSQL down, the graph node never raising, the ticker surviving errors, automatic incident and daily reports, and a failing report not stopping monitoring |
+| `test_reporting_api.py` | The report endpoints and their error codes, 503 on every one with the database down, PDF and CSV downloads (numbers, time-zone offsets, sections, charts, empty periods) |
 | `test_remediation_flow.py` | End to end with a fake Docker: proposal pauses the workflow, monitoring not blocked, approve -> verified success -> incident resolved, double approval runs once, reject, expiry, resuming after a restart (pending and approved), an action interrupted mid-run is not repeated, failed verification and escalation, Docker unavailable (proposing and executing), Prometheus down while verifying, timeout, dry run, read-only auto-run, and every API error code |
+
+With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
+`requirements-dev.txt`). Phase 6 result: **343 passed**, 92% of the backend
+code covered.
 
 The accuracy figures in the tests are **never asserted to be good**. The tests
 check that a figure is measured honestly or reported as not measured; what the
@@ -1291,13 +1524,20 @@ backend/
       predictive_agent.py         Phase 3 Predictive Failure Agent (real)
       remediation_agent.py        Phase 4 Remediation Agent (real): decides and proposes
       deployment_agent.py         Phase 5 Deployment Agent (real): the graph's deploy node
-      stubs.py                    Reporting (stub, Phase 6)
+      reporting_agent.py          Phase 6 Reporting Agent (real): the graph's report node
     deployment/                   Phase 5 machinery
       versions.py                 The ALLOWLIST of versions, images, containers, ports
       checks.py                   The pre-checks (pure function, plain-English reasons)
       health.py                   One /health check of a version
       workflow.py                 The deployment LangGraph (interrupt, deploy, verify, rollback)
       service.py                  Request, approve, reject, expire, deploy, verify, roll back, recover
+    reporting/                    Phase 6 machinery
+      periods.py                  Which time span a report covers, in which time zone
+      queries.py                  The SQL behind every number in a report
+      builder.py                  Puts the query results together into one report
+      recommendations.py          The plain-English rules, each with its evidence
+      export.py                   The same report as CSV, or as a PDF with charts
+      service.py                  Generate without duplicates, schedule, retry, recover
     remediation/                  Phase 4 machinery
       actions.py                  The ALLOWLIST and the target safety checks
       docker_client.py            Tiny Docker API client (socket proxy only)
@@ -1318,7 +1558,7 @@ backend/
       graph.py                    The LangGraph: nodes and edges
       service.py                  Scheduler, retraining, saving to the database
     db/
-      models.py                   The eight tables
+      models.py                   The nine tables (reports added in Phase 6)
       database.py                 Connection, automatic table creation, errors
       repository.py               All SQL queries
   models/                         The trained model (not in git; made by training)
@@ -1326,9 +1566,11 @@ backend/
   tests/
 frontend/src/
   App.jsx                         Tabs
-  pages/                          MonitorPage, OrchestratorPage, PredictionsPage, RemediationPage, DeploymentsPage
+  pages/                          MonitorPage, OrchestratorPage, PredictionsPage, RemediationPage,
+                                  DeploymentsPage, ReportsPage
   components/                     AgentGraph, PendingApprovals, ActionHistory, RiskGauge,
-                                  DeploymentTimeline, DeploymentHistory, ApproverForm, ...
+                                  DeploymentTimeline, DeploymentHistory, ApproverForm,
+                                  ReportForm, ReportList, ReportPreview, ...
 monitoring/                       Prometheus and Grafana configuration
 demo/
   app/                            The demo-app (SIMULATED FAULT button, /metrics, /health);
@@ -1419,6 +1661,26 @@ network card then shows only the traffic of the Node Exporter container.
 - **Verification is five health checks and two Prometheus readings**, not real
   user traffic. A fault that only shows up later is caught by normal monitoring.
 - **One backend process**, as in Phase 4.
+
+## Phase 6 limitations
+
+- **Container CPU is not stored per reading**, so an incident report on the
+  demo app shows its timeline and the incident's own values, and says "No data
+  for this period" for the metric chart instead of drawing one.
+- **Host CPU load from `scripts/demo-load.ps1` cannot be told apart** from
+  real work in the stored readings, so host incidents are not labelled
+  SIMULATED (the report says so in a note). Demo-app incidents and `v3-broken`
+  deployments are labelled.
+- **Recommendations are fixed rules**, not learned. They are easy to check,
+  but they only notice what a rule was written for.
+- **A prediction "followed by an incident"** only means an incident on the same
+  metric opened within the window; it does not prove the prediction caused or
+  foresaw it.
+- **Reports are made by one backend process.** Two backends would not make
+  duplicates (the unique index stops that), but both would try.
+- **Custom ranges are limited to 31 days**, to keep a report quick to build.
+- **The daily schedule is checked every minute**: a daily report arrives up to
+  a minute after `REPORT_DAILY_AT`, or when the backend next starts if it was off.
 
 ## Likely review questions
 
@@ -1565,6 +1827,67 @@ active, and no deployment while a remediation is active. Test:
 `FakeDemoApps` answers `/health` like the real v1/v2/v3-broken, so tests run in
 seconds and still use the real client, checks and workflow code.
 
+## Phase 6 review questions
+
+**Where does each number in a report come from?**
+From one SQL query in [reporting/queries.py](backend/app/reporting/queries.py):
+averages and peaks are SQL `AVG` and `MAX`, counts are `COUNT ... GROUP BY`.
+Python only puts the results together. `test_reporting_calculations.py` checks
+every number against a dataset whose answers were worked out by hand, and in
+the live demo the CSV matched a `psql` query exactly.
+
+**What happens when there is no data?**
+The section says "No data for this period", never 0. A missing reading is
+`NULL` in the database, and SQL's `AVG` skips it, so it cannot pull an average
+down. Missing readings show up as **monitoring gaps** instead.
+
+**How do you prevent duplicate reports?**
+Each finished period or resolved incident has a key, and the `dedup_key` column
+is UNIQUE, so the database refuses a second copy, even from two requests at the
+same instant (tested). Asking again returns the existing report. Only an
+unfinished (PARTIAL) period has no key, because its numbers still change.
+
+**Why the daily report for yesterday, not today?**
+Today is not over, so its numbers would change. The scheduled report is made
+once the day is complete (after `REPORT_DAILY_AT`). Today can still be asked for
+on demand; it is marked PARTIAL.
+
+**How are time zones handled?**
+Everything is stored in UTC. A "day" is midnight to midnight in
+`REPORT_TIMEZONE`, converted to UTC with Python's `zoneinfo`. A day in India
+starts at 18:30 UTC the day before, and a daylight-saving day in London is 23
+or 25 hours: all tested.
+
+**Can a broken report stop monitoring?**
+No. Reporting only reads, the graph node catches every error and the run is
+saved as usual, and the error is stored on the report row. A test makes report
+building crash on purpose and checks that monitoring still saves its snapshot.
+
+**What happens if PostgreSQL goes down while a report is being made?**
+The report cannot be saved anywhere, so the API answers `503
+database_unreachable`. A report left in `generating` is marked failed after 5
+minutes and can be retried. Nothing is made up.
+
+**How do you know a prediction "came true"?**
+A prediction counts as followed by an incident when a real incident on the
+**same metric** opened within 60 minutes after it (configurable). Incidents with
+no prediction before them are counted too, so the report shows both kinds of
+miss.
+
+**Why rule-based recommendations instead of AI-written text?**
+So every sentence can be checked: each rule is a few lines of code, and its
+evidence is printed next to it. A language model could write fluent text that
+is not supported by the data.
+
+**Why are PDF and CSV made from the saved data and not re-queried?**
+So a downloaded report always matches what was shown, even after old rows are
+trimmed or more data arrives.
+
+**How is simulated data labelled?**
+Incidents on the demo app (SIMULATED FAULT button), `v3-broken` deployments
+(SIMULATED FAULT) and dry-run actions are counted and named in a SIMULATED
+section, on the page, in the PDF and in the CSV.
+
 ## Roadmap
 
 | Phase | Agent | Status |
@@ -1573,13 +1896,12 @@ seconds and still use the real client, checks and workflow code.
 | 2 | Orchestrator core, PostgreSQL | Done |
 | 3 | Predictive | Done |
 | 4 | Remediation, with human approval | Done |
-| 5 | Deployment, with approval, verification and rollback | Done (this version) |
-| 6 | Reporting | Not implemented |
+| 5 | Deployment, with approval, verification and rollback | Done |
+| 6 | Reporting: incident, daily and custom reports, PDF and CSV | Done (this version) |
 
-To build a phase, replace its stub in [agents/stubs.py](backend/app/agents/stubs.py)
-with a real agent that has the same `run(state)` method - which is exactly what
-Phase 3, 4 and 5 did to the predictive, remediation and deployment stubs. The
-graph, the routing and the database already support it.
+Every agent is now real. Each phase replaced a stub with a real agent that has
+the same `run(state)` method, so the graph, the routing and the database never
+had to be rebuilt; Phase 6 removed the last one, and `agents/stubs.py` with it.
 
 ## Screenshots
 
@@ -1598,6 +1920,9 @@ delete this sentence and remove the comment markers around the images below.
 ![Pending approval with countdown](docs/screenshots/pending-approval.png)
 ![Action history with before/after metrics](docs/screenshots/action-history.png)
 ![Deployments tab: version picker and current version](docs/screenshots/deployments.png)
+![Reports tab: generate form, list and preview](docs/screenshots/reports.png)
+![Incident report timeline](docs/screenshots/incident-report.png)
+![Daily summary PDF with charts](docs/screenshots/report-pdf.png)
 ![Deployment timeline during verification](docs/screenshots/deploy-timeline.png)
 ![v3-broken rolled back automatically](docs/screenshots/rollback.png)
 ![Deployment blocked by the pre-checks](docs/screenshots/deploy-blocked.png)
