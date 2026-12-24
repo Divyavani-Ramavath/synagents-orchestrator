@@ -156,7 +156,8 @@ def predicted_opened(session: Session, start: datetime, end: datetime) -> list[d
                            .where(PredictedIncident.opened_at >= start,
                                   PredictedIncident.opened_at < end)
                            .order_by(PredictedIncident.opened_at))
-    return [{"id": r.id, "metric": r.metric, "severity": r.severity, "risk": r.risk,
+    return [{"id": r.id, "metric": r.metric, "target": r.target, "severity": r.severity,
+             "risk": r.risk,
              "reason": r.reason, "opened_at": utc(r.opened_at),
              "resolved_at": utc(r.resolved_at)} for r in rows]
 
@@ -243,11 +244,11 @@ def analyze_events_near(session: Session, at: datetime, seconds: int = 5) -> lis
             for r in rows]
 
 
-def predicted_before(session: Session, metric: str, at: datetime,
+def predicted_before(session: Session, metric: str, target: str | None, at: datetime,
                      window: timedelta) -> list[dict]:
-    """Predicted failures for `metric` opened in the `window` before `at`."""
+    """Predicted failures for `metric` (of that container, if any) opened in the `window` before `at`."""
     rows = session.scalars(select(PredictedIncident).where(
-        PredictedIncident.metric == metric,
+        PredictedIncident.metric == metric, PredictedIncident.target == target,
         PredictedIncident.opened_at >= at - window,
         PredictedIncident.opened_at <= at).order_by(PredictedIncident.opened_at))
     return [{"id": r.id, "severity": r.severity, "risk": r.risk, "reason": r.reason,

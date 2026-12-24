@@ -120,3 +120,18 @@ def test_projection_follows_the_fitted_line():
 )
 def test_durations_are_written_in_words(minutes, expected):
     assert describe_duration(minutes) == expected
+
+
+def test_a_minute_of_readings_does_not_forecast_hours_ahead():
+    """Seen on the running stack: memory at 5.6%, rising for one minute after a
+    start, was announced as full "in about 2 hours"."""
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def forecast(readings, per_minute):
+        times = [start + timedelta(seconds=15 * i) for i in range(readings)]
+        values = [5.0 + per_minute * i / 4 for i in range(readings)]
+        return fit_trend(times, values, "memory", 90.0).minutes_to_threshold
+
+    assert forecast(7, 0.6) is None  # 1.5 minutes of data, over 2 hours ahead
+    assert forecast(7, 10.0) is not None  # a steep climb is still caught at once
+    assert forecast(121, 0.6) is not None  # the full 30 minutes of data

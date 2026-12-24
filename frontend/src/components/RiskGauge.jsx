@@ -12,8 +12,10 @@ const ICONS = { normal: '\u2713', warning: '!', critical: '\u2715' }
 const LEVEL_WORDS = { normal: 'Normal', warning: 'Elevated', critical: 'High' }
 
 export default function RiskGauge({ result, unit = '%' }) {
-  const { metric, risk, level, scored, value, reason } = result
-  const name = metric.charAt(0).toUpperCase() + metric.slice(1)
+  const { metric, target, risk, level, scored, value, reason } = result
+  const name = target
+    ? `Container CPU: ${target}`
+    : metric.charAt(0).toUpperCase() + metric.slice(1)
 
   return (
     <article className={`card gauge gauge-${scored ? level : 'unscored'}`}>

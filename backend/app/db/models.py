@@ -80,7 +80,8 @@ class Prediction(Base):
     forecast can be compared with what actually happened afterwards.
 
     The table grows by (number of metrics) rows per run. At the default
-    15-second interval that is about 29,000 rows a day; see the README for how
+    15-second interval that is about 29,000 rows a day, plus 5,800 per
+    running demo container; see the README for how
     to delete old rows.
     """
 
@@ -91,7 +92,9 @@ class Prediction(Base):
         DateTime(timezone=True), default=utcnow, index=True
     )
     run_id: Mapped[str | None] = mapped_column(String(36), index=True)
-    metric: Mapped[str] = mapped_column(String(32))  # cpu | memory | disk | network | load
+    metric: Mapped[str] = mapped_column(String(32))  # cpu | memory | disk | network | load | container_cpu
+    # Which container a container_cpu score is about. NULL for the host metrics.
+    target: Mapped[str | None] = mapped_column(String(64))
     risk: Mapped[float] = mapped_column(Float)  # 0-100
     # Seconds until the trend line crosses the critical limit. NULL means the
     # metric is not heading for its limit, or the trend was too noisy to use.
@@ -119,6 +122,7 @@ class PredictedIncident(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     metric: Mapped[str] = mapped_column(String(32))
+    target: Mapped[str | None] = mapped_column(String(64))  # the container, or NULL
     severity: Mapped[str] = mapped_column(String(16))  # warning | critical
     risk: Mapped[float] = mapped_column(Float)  # latest score, 0-100
     reason: Mapped[str] = mapped_column(Text, default="")

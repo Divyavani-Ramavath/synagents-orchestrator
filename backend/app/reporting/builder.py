@@ -33,7 +33,7 @@ NO_DATA = "No data for this period"
 # in which a prediction counts as a warning for it.
 DEFAULT_PREDICTION_WINDOW_MINUTES = 60
 # Metrics the Predictive Agent forecasts AND that have incident limits.
-PREDICTABLE = tuple(LIMITS)
+PREDICTABLE = (*LIMITS, *CONTAINER_LIMITS)
 # Nice chart slot sizes, in minutes; the smallest that gives <= 120 points wins.
 BUCKETS = (1, 5, 15, 30, 60, 120, 240, 360, 720, 1440)
 MAX_POINTS = 120
@@ -136,14 +136,15 @@ def _predictions_section(predicted: list[dict], incidents: list[dict], later: li
     followed = []
     for p in predicted:
         match = next((i for i in later
-                      if i["metric"] == p["metric"]
+                      if i["metric"] == p["metric"] and i["target"] == p["target"]
                       and p["opened_at"] <= i["opened_at"] <= p["opened_at"] + window), None)
-        followed.append({"id": p["id"], "metric": p["metric"], "severity": p["severity"],
+        followed.append({"id": p["id"], "metric": p["metric"], "target": p["target"],
+                         "severity": p["severity"],
                          "risk": p["risk"], "opened_at": _iso(p["opened_at"]),
                          "followed_by_incident": None if match is None else match["id"]})
-    host = [i for i in incidents if i["metric"] in PREDICTABLE]
-    unwarned = [i for i in host
-                if not any(p["metric"] == i["metric"]
+    forecastable = [i for i in incidents if i["metric"] in PREDICTABLE]
+    unwarned = [i for i in forecastable
+                if not any(p["metric"] == i["metric"] and p["target"] == i["target"]
                            and i["opened_at"] - window <= p["opened_at"] <= i["opened_at"]
                            for p in predicted)]
     return {
@@ -327,12 +328,13 @@ def build_incident_report(session: Session, incident_id: int, now: datetime,
         if at is not None:
             timeline.append({"at": at, "stage": stage, "text": text, **extra})
 
-    # Prediction: only the host metrics are forecast.
+    # Prediction: the host metrics and each container's CPU are forecast.
     applicable = inc["metric"] in PREDICTABLE
-    predicted = q.predicted_before(session, inc["metric"], opened, window) if applicable else []
+    predicted = (q.predicted_before(session, inc["metric"], inc["target"], opened, window)
+                 if applicable else [])
     for p in predicted:
         add(p["opened_at"], "prediction",
-            f"Predicted failure for {inc['metric']} at risk {p['risk']:.0f}/100 "
+            f"Predicted failure for {label} at risk {p['risk']:.0f}/100 "
             f"({p['severity']}). {p['reason']}")
 
     # Detection: the value at the moment it opened is in that run's event; the

@@ -95,7 +95,7 @@ export default function PredictionsPage() {
             <Overall overall={prediction.overall} anomaly={prediction.anomaly} />
             <div className="grid cards">
               {metrics.map((result) => (
-                <RiskGauge key={result.metric} result={result} />
+                <RiskGauge key={`${result.metric}:${result.target ?? ''}`} result={result} />
               ))}
             </div>
           </>

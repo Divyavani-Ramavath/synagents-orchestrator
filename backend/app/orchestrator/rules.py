@@ -12,7 +12,7 @@ Keeping the rules separate makes them easy to test and easy to explain:
 from typing import Any, Literal
 
 from ..limits import CONTAINER_LIMITS, LIMITS, METRIC_FIELDS
-from ..ml.risk import CRITICAL_AT, OPEN_AT, RESOLVE_BELOW, RUNS_TO_CONFIRM
+from ..ml.risk import CRITICAL_AT, OPEN_AT, RESOLVE_BELOW, RUNS_TO_CONFIRM, risk_key
 
 Level = Literal["ok", "warning", "critical"]
 
@@ -127,6 +127,7 @@ def plan_predicted_incidents(
     prediction: dict[str, Any] | None,
     open_predicted: list[dict],
     recent_risks: dict[str, list[float]] | None = None,
+    active_incidents: list[dict] | None = None,
 ) -> dict[str, list]:
     """Decide which predicted failures to open, update or close.
 
@@ -138,9 +139,14 @@ def plan_predicted_incidents(
       * a confirmation delay: RUNS_TO_CONFIRM runs in a row must agree before
         it opens or closes, so one odd reading changes nothing.
 
-    `recent_risks` holds the risk for each metric from the previous runs,
-    newest first. Without it, nothing opens: an unconfirmed spike is not a
+    `recent_risks` holds the risk for each metric (or container, see
+    risk_key) from the previous runs, newest first. Without it, nothing opens: an unconfirmed spike is not a
     prediction.
+
+    A prediction about a container leads to a proposed RESTART, so opening one
+    needs more: the trend must be heading for the limit (_container_is_climbing),
+    and the container must not already have an open incident. By then the
+    failure has happened, and a second proposal could go around a human's "no".
 
     Returns the same shape as plan_incidents().
     """
@@ -152,24 +158,29 @@ def plan_predicted_incidents(
         return plan
 
     recent_risks = recent_risks or {}
-    by_metric = {p["metric"]: p for p in open_predicted}
-    scored = {r["metric"]: r for r in prediction["metrics"]}
+    happening = {risk_key(i["metric"], i.get("target")) for i in active_incidents or []}
+    by_key = {risk_key(p["metric"], p.get("target")): p for p in open_predicted}
+    scored = {risk_key(r["metric"], r.get("target")): r for r in prediction["metrics"]}
 
-    for metric, result in scored.items():
+    for key, result in scored.items():
         risk_now = result["risk"]
-        existing = by_metric.get(metric)
+        existing = by_key.get(key)
         row = {
-            "metric": metric,
+            "metric": result["metric"],
+            "target": result.get("target"),
+            "value": result.get("value"),
             "risk": risk_now,
             "severity": "critical" if risk_now >= CRITICAL_AT else "warning",
             "reason": result["reason"],
             "predicted_time_to_failure_seconds": result["predicted_time_to_failure_seconds"],
             "model_version": prediction["model_version"],
         }
-        previous = recent_risks.get(metric, [])
+        previous = recent_risks.get(key, [])
 
         if existing is None:
-            if risk_now >= OPEN_AT and _confirmed(previous, lambda r: r >= OPEN_AT):
+            allowed = not result.get("target") or (
+                key not in happening and _container_is_climbing(result))
+            if allowed and risk_now >= OPEN_AT and _confirmed(previous, lambda r: r >= OPEN_AT):
                 plan["open"].append(row)
                 plan["active"].append(row)
         elif risk_now < RESOLVE_BELOW and _confirmed(previous, lambda r: r < RESOLVE_BELOW):
@@ -180,11 +191,29 @@ def plan_predicted_incidents(
             plan["active"].append(updated)
 
     # An open prediction for a metric the model no longer scores stays open:
-    # we have no reading, so we have no reason to close it.
-    for metric, existing in by_metric.items():
-        if metric not in scored:
+    # we have no reading, so we have no reason to close it. The exception is a
+    # container that has not been measured for several runs. It was stopped (for
+    # example, another version was deployed), so there is nothing left to fail,
+    # and an open prediction would hold up every later deployment.
+    for key, existing in by_key.items():
+        if key in scored:
+            continue
+        if existing.get("target") and recent_risks and not recent_risks.get(key):
+            plan["resolve"].append({**existing, "reason": (
+                f"Container {existing['target']} is no longer running, so this forecast "
+                "was closed. It did not come true and was not proven wrong.")})
+        else:
             plan["active"].append(existing)
     return plan
+
+
+def _container_is_climbing(result: dict[str, Any]) -> bool:
+    """True when the trend line itself says this container is about to hit its limit.
+
+    A container that sits steadily at 65% is close to its limit, but it is not
+    heading there, and restarting it would be an interruption for nothing.
+    """
+    return (result["components"]["urgency"] or 0) >= OPEN_AT
 
 
 def _confirmed(previous_risks: list[float], agrees) -> bool:
@@ -232,7 +261,7 @@ def choose_route(
         return "remediate", f"Critical incident open on: {names}."
     if predicted_incidents:
         worst = max(predicted_incidents, key=lambda p: p["risk"])
-        names = ", ".join(p["metric"] for p in predicted_incidents)
+        names = ", ".join(incident_label(p) for p in predicted_incidents)
         return "remediate", (
             f"Predicted failure on: {names} (risk {worst['risk']:.0f}/100). "
             f"Acting before it happens."

@@ -71,8 +71,9 @@ def candidates_from(state: dict[str, Any]) -> tuple[list[dict], int]:
             unsaved += 1
             continue
         out.append({"source": "predicted", "incident_id": p["id"], "metric": p["metric"],
-                    "target": None, "severity": p["severity"], "value": None,
-                    "risk": p["risk"], "label": f"predicted {p['metric']}"})
+                    "target": p.get("target"), "severity": p["severity"],
+                    "value": p.get("value"),
+                    "risk": p["risk"], "label": f"predicted {incident_label(p)}"})
     # Critical first, then the rest: if two compete for one target, the worse wins.
     out.sort(key=lambda c: (c["severity"] != "critical", c["source"] != "incident"))
     return out, unsaved

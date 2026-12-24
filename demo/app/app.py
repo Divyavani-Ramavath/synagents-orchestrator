@@ -4,7 +4,10 @@
   http://localhost:8088/          a page with a "SIMULATED FAULT" button
   POST /fault/start               start REAL CPU load (a busy loop) inside THIS
                                   container only
-  POST /fault/stop                stop it
+  POST /fault/start-slow          start a SLOW fault: real CPU load that climbs
+                                  in a straight line, so there is time for an
+                                  early warning before the limit is reached
+  POST /fault/stop                stop either of them
   GET  /metrics                   this container's own CPU use, for Prometheus
   GET  /health                    (Phase 5) {"status": "ok", "version": "v2"}:
                                   what the Deployment Agent checks
@@ -37,6 +40,7 @@ Standard library only: no pip install, a tiny image, nothing to go wrong.
 """
 
 import json
+import math
 import multiprocessing
 import os
 import signal
@@ -48,6 +52,10 @@ from pathlib import Path
 
 PORT = 8080
 FAULT_MAX_SECONDS = int(os.getenv("FAULT_MAX_SECONDS", "600"))
+# The slow fault climbs from SLOW_START_SHARE of this container's CPU limit to
+# all of it over this many seconds, and then stays there.
+FAULT_RAMP_SECONDS = int(os.getenv("FAULT_RAMP_SECONDS", "480"))
+SLOW_START_SHARE = 0.05
 # Baked into the image at build time (see the Dockerfile).
 APP_VERSION = os.getenv("APP_VERSION", "dev")
 BROKEN_HEALTH = os.getenv("SIMULATED_FAULT", "") == "broken-health"
@@ -56,7 +64,7 @@ STARTED = time.time()
 COLOURS = {"v1": "#dbeafe", "v2": "#dcfce7", "v3-broken": "#fee2e2"}
 CGROUP = Path("/sys/fs/cgroup")
 
-_fault: dict = {"process": None, "started": None}
+_fault: dict = {"process": None, "started": None, "kind": None}
 _lock = threading.Lock()
 
 
@@ -75,19 +83,51 @@ def _busy_loop(seconds: int) -> None:
         pass
 
 
-def start_fault() -> bool:
+def slow_share(elapsed: float) -> float:
+    """The share of the CPU limit the slow fault uses `elapsed` seconds in (0-1)."""
+    climbed = min(1.0, max(0.0, elapsed / max(FAULT_RAMP_SECONDS, 1)))
+    return SLOW_START_SHARE + (1.0 - SLOW_START_SHARE) * climbed
+
+
+def _slow_loop(seconds: int, cores: float) -> None:
+    """Burn a slowly growing share of up to one core, a tenth of a second at a time.
+
+    In each tenth of a second the loop works for part of the time and sleeps
+    for the rest. `cores` is how much of a core this process burns at the top.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)  # see _busy_loop
+    slice_seconds = 0.1
+    began = time.monotonic()
+    while (now := time.monotonic()) < began + seconds:
+        busy_until = now + slice_seconds * cores * slow_share(now - began)
+        while time.monotonic() < busy_until:
+            pass
+        time.sleep(max(0.0, now + slice_seconds - time.monotonic()))
+
+
+def start_fault(slow: bool = False) -> bool:
     with _lock:
         if _fault["process"] and _fault["process"].is_alive():
             return False
-        # Two busy processes so the container hits its limit even if the
-        # limit is raised to a full core.
-        procs = [multiprocessing.Process(target=_busy_loop, args=(FAULT_MAX_SECONDS,), daemon=True)
-                 for _ in range(2)]
+        if slow:
+            # One process can burn one core at most, so a bigger limit needs more.
+            limit = cpu_limit_cores()
+            count = max(1, math.ceil(limit))
+            target, args = _slow_loop, (FAULT_MAX_SECONDS, limit / count)
+        else:
+            # Two busy processes so the container hits its limit even if the
+            # limit is raised to a full core.
+            count, target, args = 2, _busy_loop, (FAULT_MAX_SECONDS,)
+        procs = [multiprocessing.Process(target=target, args=args, daemon=True)
+                 for _ in range(count)]
         for p in procs:
             p.start()
         _fault["process"], _fault["others"] = procs[0], procs[1:]
-        _fault["started"] = time.time()
-        print(f"SIMULATED FAULT started: CPU load for up to {FAULT_MAX_SECONDS}s", flush=True)
+        _fault["started"], _fault["kind"] = time.time(), "slow" if slow else "sudden"
+        print(f"SIMULATED {'SLOW ' if slow else ''}FAULT started: CPU load for up to "
+              f"{FAULT_MAX_SECONDS}s"
+              + (f", climbing to the limit over {FAULT_RAMP_SECONDS}s" if slow else ""),
+              flush=True)
         return True
 
 
@@ -99,7 +139,7 @@ def stop_fault() -> bool:
             p.terminate()
         for p in alive:
             p.join(timeout=2)  # reap it, so no zombie process is left behind
-        _fault.update(process=None, others=[], started=None)
+        _fault.update(process=None, others=[], started=None, kind=None)
         if alive:
             print("SIMULATED FAULT stopped by hand", flush=True)
         return bool(alive)
@@ -179,15 +219,20 @@ PAGE = """<!doctype html>
 <p class="banner"><strong>SIMULATED FAULT demo.</strong> The button makes REAL CPU load
 inside this container only. Docker limits it to half a core, and it stops by itself
 after __MAX__ seconds.</p>
+<p class="banner"><strong>SIMULATED SLOW FAULT.</strong> This one climbs to the limit over
+__RAMP__ seconds, like a problem that builds up. Use it to see the Predictive Agent warn
+<em>before</em> the limit is reached.</p>
 <p>Status: <strong id="status">...</strong></p>
 <button class="fault" onclick="send('start')">SIMULATED FAULT: start CPU load</button>
+<button class="fault" onclick="send('start-slow')">SIMULATED SLOW FAULT: start climbing load</button>
 <button class="stop" onclick="send('stop')">Stop it by hand</button>
 <p>Then watch the SynAgents dashboard: an incident opens on <code>container_cpu</code>,
-the agent proposes a restart, and it waits for your approval.</p>
+the agent proposes a restart, and it waits for your approval. With the slow fault, a
+<em>predicted</em> failure and its proposal appear first, before any incident.</p>
 <script>
 async function refresh(){const r=await fetch('/status');const s=await r.json();
  document.getElementById('status').textContent=s.fault_active
-  ?'SIMULATED FAULT running for '+s.fault_seconds+' s':'normal (no fault)';}
+  ?'SIMULATED '+(s.fault_kind==='slow'?'SLOW ':'')+'FAULT running for '+s.fault_seconds+' s':'normal (no fault)';}
 async function send(what){await fetch('/fault/'+what,{method:'POST'});refresh();}
 refresh();setInterval(refresh,2000);
 </script></body></html>"""
@@ -227,6 +272,7 @@ class Handler(BaseHTTPRequestHandler):
             started = _fault.get("started")
             self._send(200, json.dumps({
                 "fault_active": fault_active(),
+                "fault_kind": _fault.get("kind") if fault_active() else None,
                 "fault_seconds": round(time.time() - started) if started and fault_active() else 0,
             }), "application/json")
         elif self.path == "/healthz":
@@ -236,6 +282,7 @@ class Handler(BaseHTTPRequestHandler):
                     if BROKEN_HEALTH else (" &middot; new in v2: <code>/version</code>"
                                            if APP_VERSION != "v1" else ""))
             page = (PAGE.replace("__MAX__", str(FAULT_MAX_SECONDS))
+                    .replace("__RAMP__", str(FAULT_RAMP_SECONDS))
                     .replace("__VERSION__", APP_VERSION).replace("__NOTE__", note)
                     .replace("__COLOUR__", COLOURS.get(APP_VERSION, "#f3f4f6")))
             self._send(200, page, "text/html")
@@ -245,6 +292,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self.path == "/fault/start":
             self._send(200, json.dumps({"started": start_fault()}), "application/json")
+        elif self.path == "/fault/start-slow":
+            self._send(200, json.dumps({"started": start_fault(slow=True)}), "application/json")
         elif self.path == "/fault/stop":
             self._send(200, json.dumps({"stopped": stop_fault()}), "application/json")
         else:

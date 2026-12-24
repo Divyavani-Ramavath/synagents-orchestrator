@@ -35,7 +35,7 @@ export default function PredictedIncidentsTable({ predicted }) {
               <td>
                 <span className={`badge badge-${p.severity}`}>{p.severity}</span>
               </td>
-              <td>{p.metric}</td>
+              <td>{p.target ? `${p.metric} (${p.target})` : p.metric}</td>
               <td>{p.risk.toFixed(0)}/100</td>
               <td>{formatCountdown(p.predicted_time_to_failure)}</td>
               <td>{p.model_version ?? 'no model'}</td>

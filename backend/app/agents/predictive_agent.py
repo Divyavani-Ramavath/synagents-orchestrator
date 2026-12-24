@@ -21,18 +21,21 @@ than raising, so a failure inside the agent cannot break the orchestrator run.
 
 import logging
 import statistics
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
-from ..limits import LIMITS, METRIC_FIELDS
+from ..limits import CONTAINER_LIMITS, LIMITS, METRIC_FIELDS
 from ..ml import features, risk
-from ..ml.forecast import fit_trend
+from ..ml.forecast import LOOKBACK_MINUTES, fit_trend
 from ..ml.model_store import ModelStore, TrainedModel
+from ..ml.risk import risk_key
 
 log = logging.getLogger(__name__)
 
-# How much stored history to pull for each prediction. Enough for the rolling
-# window and the 30-minute trend fit, with room for gaps.
-HISTORY_MINUTES = 60
+# How much stored history to pull for each prediction: what the trend fit looks
+# at, plus a minute. Anything older would be read and then ignored. (The rolling
+# window needs only the last 11 readings, so it is covered too.)
+HISTORY_MINUTES = LOOKBACK_MINUTES + 1
 
 # Maps a metric name to the field the Monitoring Agent uses for the live value.
 LIVE_FIELDS = dict(METRIC_FIELDS)  # cpu/memory/disk -> *_percent
@@ -65,7 +68,9 @@ class PredictiveAgent:
 
         try:
             history = await self._load_history(HISTORY_MINUTES)
-            prediction = self.predict(monitoring["metrics"], history)
+            prediction = self.predict(
+                monitoring["metrics"], history, monitoring.get("containers")
+            )
         except Exception as exc:
             # The run must continue even if prediction fails. Report it loudly.
             log.exception("Prediction failed")
@@ -84,6 +89,7 @@ class PredictiveAgent:
                     "details": {
                         "overall_risk": overall["risk"],
                         "worst_metric": overall["worst_metric"],
+                        "worst_target": overall["worst_target"],
                         "model_version": prediction["model_version"],
                         "anomaly_detection": prediction["anomaly"]["available"],
                         "reason": overall["reason"],
@@ -95,7 +101,7 @@ class PredictiveAgent:
                     "level": note_level,
                     "source": self.name,
                     "message": f"Risk {overall['risk']:.0f}/100. {overall['reason']}",
-                    "details": {"per_metric": {r["metric"]: r["risk"]
+                    "details": {"per_metric": {risk_key(r["metric"], r["target"]): r["risk"]
                                                for r in prediction["metrics"]}},
                 }
             ],
@@ -120,13 +126,15 @@ class PredictiveAgent:
     # ----------------------------------------------------------- the maths
 
     def predict(
-        self, live_metrics: dict[str, Any], history: list[dict[str, Any]]
+        self, live_metrics: dict[str, Any], history: list[dict[str, Any]],
+        containers: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Score the current reading against the stored history.
 
         `live_metrics` is the Monitoring Agent's current reading, `history` is
-        the stored snapshots, oldest first. Returns everything the dashboard
-        and the predictions table need.
+        the stored snapshots, oldest first, and `containers` is its list of
+        measured containers, each with its own recent history. Returns
+        everything the dashboard and the predictions table need.
         """
         model = self._store.load()
         anomaly = self._detect_anomaly(model, history)
@@ -142,6 +150,7 @@ class PredictiveAgent:
             mean, std = self._recent_mean_std(metric, history)
             metric_risks.append(risk.metric_risk(metric, value, trend, mean, std))
 
+        metric_risks.extend(self._container_risk(c) for c in containers or [])
         overall = risk.overall_risk(metric_risks, anomaly["score"], anomaly["available"])
 
         return {
@@ -152,6 +161,27 @@ class PredictiveAgent:
             "overall": overall,
             "history_points": len(history),
         }
+
+    @staticmethod
+    def _container_risk(container: dict[str, Any]) -> dict[str, Any]:
+        """The risk of one container reaching its CPU limit.
+
+        Scored from its trend and how close it is to the limit. The "unusual
+        for its recent average" signal is left out on purpose: an idle container
+        sits near 0%, so any ordinary bit of work would look like an alarm.
+        """
+        recent = container.get("recent") or []
+        trend = fit_trend(
+            [datetime.fromtimestamp(at, timezone.utc) for at, _ in recent],
+            [value for _, value in recent],
+            "container_cpu",
+            CONTAINER_LIMITS["container_cpu"][1],
+            lookback_minutes=risk.CONTAINER_LOOKBACK_MINUTES,
+        )
+        return risk.metric_risk(
+            "container_cpu", container["cpu_percent"], trend, target=container["name"],
+            horizon_minutes=risk.CONTAINER_HORIZON_MINUTES,
+        )
 
     def _detect_anomaly(
         self, model: TrainedModel | None, history: list[dict[str, Any]]
@@ -169,8 +199,9 @@ class PredictiveAgent:
                 ),
             }
 
+        # Only the last window matters for the newest row, plus the reading before it.
         row = features.latest_feature_row(
-            history, model.metrics_used, model.poll_interval_seconds
+            history[-(features.WINDOW + 1):], model.metrics_used, model.poll_interval_seconds
         )
         if row is None:
             return {
@@ -186,8 +217,10 @@ class PredictiveAgent:
             }
 
         scaled = model.scaler.transform(row.reshape(1, -1))
-        is_anomaly = bool(model.forest.predict(scaled)[0] == -1)
+        # Negative = outlier. This is the same test forest.predict() makes, without
+        # sending the reading through all 200 trees a second time.
         decision_value = float(model.forest.decision_function(scaled)[0])
+        is_anomaly = decision_value < 0
         score = risk.anomaly_score(is_anomaly, decision_value)
         return {
             "available": True,

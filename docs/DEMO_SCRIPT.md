@@ -4,8 +4,8 @@ For the presenter. **What to click** is in bold, *what to say* is in
 italics, and every section has a backup plan. Times in brackets are the
 running total.
 
-Everything shown is real except the two **SIMULATED** faults, which you must
-call simulated when you show them: the demo app's CPU fault button, and the
+Everything shown is real except the **SIMULATED** faults, which you must
+call simulated when you show them: the demo app's two CPU fault buttons, and the
 `v3-broken` version. Their effects (CPU use, failed health checks, restarts,
 rollbacks) are real and measured.
 
@@ -140,6 +140,19 @@ is real."*
   `.env`.
 - Stop the fault by hand at any time on the demo-app page (**Stop it by hand**). It also
   stops by itself after 10 minutes.
+
+### Optional: the early warning (needs about 3 extra minutes)
+
+Show this *instead of* the sudden fault above, or with extra time. Start it at
+least 2 minutes after the last restart, because of the cooldown.
+
+1. On the demo-app tab, **click "SIMULATED SLOW FAULT: start climbing load"**.
+   *"This one builds up slowly, like a real problem often does."*
+2. **Predictions tab.** The *Container CPU* gauge rises, and a row appears under
+   **Predicted failures** with the expected time. *"Nothing has failed yet. The
+   trend line says it will."*
+3. **Remediation tab.** Approve the restart. *"We fixed it before the limit was
+   reached, so no incident was ever opened."*
 
 ## 6. Reports (8:00 - 9:00)
 

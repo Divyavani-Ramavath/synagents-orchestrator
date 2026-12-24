@@ -44,6 +44,7 @@ x-demo-version: &demo-version
   pids_limit: 64
   environment:
     FAULT_MAX_SECONDS: 600
+    FAULT_RAMP_SECONDS: 480  # the SLOW fault reaches the CPU limit after 8 minutes
   volumes:
     # The one folder clean_temp_files may empty (DEMO_TEMP_DIR in .env).
     - ./demo/scratch:/scratch

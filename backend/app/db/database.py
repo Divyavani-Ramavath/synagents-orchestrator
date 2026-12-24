@@ -78,7 +78,11 @@ class Database:
     # Columns added after a table first shipped: (table, column, SQL type).
     # create_all() creates missing TABLES but never alters existing ones, so a
     # database made by an earlier phase gets these added here, once.
-    LATER_COLUMNS = [("incidents", "target", "VARCHAR(64)")]
+    LATER_COLUMNS = [
+        ("incidents", "target", "VARCHAR(64)"),
+        ("predictions", "target", "VARCHAR(64)"),
+        ("predicted_incidents", "target", "VARCHAR(64)"),
+    ]
 
     def _add_missing_columns(self) -> None:
         inspector = inspect(self.engine)

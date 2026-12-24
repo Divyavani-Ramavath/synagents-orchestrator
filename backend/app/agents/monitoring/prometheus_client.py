@@ -71,10 +71,18 @@ class PrometheusClient:
         self, promql: str, start: int, end: int, step: int
     ) -> dict[int, float | None]:
         """Range query: one value every `step` seconds, as {unix_time: value}."""
+        result = await self.query_range_all(promql, start, end, step)
+        return result[0][1] if result else {}
+
+    async def query_range_all(
+        self, promql: str, start: int, end: int, step: int
+    ) -> list[tuple[dict[str, str], dict[int, float | None]]]:
+        """The same, for EVERY matching series: [(labels, {unix_time: value})]."""
         result = await self._get(
             "/api/v1/query_range",
             {"query": promql, "start": start, "end": end, "step": step},
         )
-        if not result:
-            return {}
-        return {int(ts): parse_value(raw) for ts, raw in result[0]["values"]}
+        return [
+            (series["metric"], {int(ts): parse_value(raw) for ts, raw in series["values"]})
+            for series in result
+        ]
