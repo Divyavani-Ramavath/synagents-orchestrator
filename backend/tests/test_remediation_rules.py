@@ -197,6 +197,41 @@ def test_no_rule_leaves_it_for_a_human():
     assert d.kind == "human" and "No playbook rule matches" in d.message
 
 
+def _decide_predicted(metric, risk):
+    playbook = load_playbook(config.PLAYBOOK_PATH)
+    candidate = {**incident(source="predicted", metric=metric, target=None, value=None,
+                            severity="warning", risk=risk), "label": f"predicted {metric}"}
+    rule = playbook.match(candidate)
+    return decide(
+        candidate, rule, [], [], {}, {}, NOW, read_only=False, cooldown_seconds=120,
+        max_attempts=2, approval_minutes=15, verify_wait_seconds=30, dry_run=False,
+        below_min_risk=None if rule else playbook.below_min_risk(candidate),
+    )
+
+
+@pytest.mark.parametrize("risk, shown", [(62.0, "62"), (50.0, "50"), (69.6, "69.6")])
+def test_a_prediction_below_its_rules_risk_is_watched_not_left_for_a_human(risk, shown):
+    """Open from 50, acted on from 70: in between there IS a rule, just not yet."""
+    d = _decide_predicted("cpu", risk)
+    assert d.kind == "wait" and d.proposal is None
+    assert d.message == (f"predicted cpu: risk is {shown}, below the 70 needed to act. "
+                         "Watching it.")
+
+
+def test_a_prediction_with_no_rule_for_its_metric_is_still_left_for_a_human():
+    d = _decide_predicted("memory", 62.0)  # memory has no rule on purpose
+    assert d.kind == "human"
+    assert d.message == "No playbook rule matches predicted memory. Left for a human."
+
+
+def test_below_min_risk_ignores_rules_for_other_sources_or_metrics(playbook):
+    assert playbook.below_min_risk(incident(severity="warning")) is None  # an incident
+    assert playbook.below_min_risk(
+        incident(source="predicted", metric="disk", target=None, risk=60)) is None
+    rule = playbook.below_min_risk(incident(source="predicted", metric="container_cpu", risk=60))
+    assert rule.id == "restart-container-before-overload" and rule.min_risk == 70
+
+
 def test_no_duplicate_proposal_while_one_is_active():
     assert _decide(history=[_past("proposed")]).kind == "wait"
     assert _decide(history=[_past("running")]).kind == "wait"

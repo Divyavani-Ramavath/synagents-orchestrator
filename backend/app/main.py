@@ -367,7 +367,7 @@ async def remediation_pending(orchestrator: Orchestrator, approver_token: Annota
     service = orchestrator.remediation
     return {
         "pending": await service.pending(),
-        "left_for_human": orchestrator.remediation_agent.left_for_human,
+        "left_for_human": await orchestrator.remediation_agent.still_left_for_human(),
         "settings": {
             "dry_run": service.settings.dry_run,
             "approval_minutes": service.settings.approval_minutes,

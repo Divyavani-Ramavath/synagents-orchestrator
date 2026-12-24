@@ -58,13 +58,14 @@ class Rule:
     expected_effect: str
     recover_below: float | None
 
-    def matches(self, candidate: dict[str, Any]) -> bool:
+    def matches(self, candidate: dict[str, Any], check_risk: bool = True) -> bool:
         if candidate["source"] != self.source or candidate["metric"] not in self.metrics:
             return False
         if self.min_severity and SEVERITY_RANK.get(candidate.get("severity"), 0) < \
                 SEVERITY_RANK[self.min_severity]:
             return False
-        if self.min_risk is not None and (candidate.get("risk") or 0) < self.min_risk:
+        if check_risk and self.min_risk is not None and \
+                (candidate.get("risk") or 0) < self.min_risk:
             return False
         return True
 
@@ -85,6 +86,17 @@ class Playbook:
 
     def match(self, candidate: dict[str, Any]) -> Rule | None:
         return next((r for r in self.rules if r.matches(candidate)), None)
+
+    def below_min_risk(self, candidate: dict[str, Any]) -> Rule | None:
+        """A rule that would match if only the risk were higher, or None.
+
+        A predicted failure stays open until its risk falls below RESOLVE_BELOW
+        (50), but its rule may need more (70) to act. In between there IS a rule;
+        the risk is just not high enough yet. Of several, the lowest bar is shown.
+        """
+        close = [r for r in self.rules
+                 if r.min_risk is not None and r.matches(candidate, check_risk=False)]
+        return min(close, key=lambda r: r.min_risk, default=None)
 
 
 def load_playbook(path: Path) -> Playbook:
