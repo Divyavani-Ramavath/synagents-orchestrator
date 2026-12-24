@@ -214,7 +214,66 @@ function PeriodReport({ data }) {
           ['Blocked requests', dep.blocked_requests],
         ]} />
       </Section>
+      <SlaSection sla={data.sla} />
     </>
+  )
+}
+
+// Phase 9: uptime (from Prometheus) and fix times per service, as the report saved them.
+function uptimeText(u) {
+  if (u.uptime_percent == null) {
+    return u.status === 'not measured' ? 'not measured' : `${u.status} (no data)`
+  }
+  return `${u.uptime_percent.toFixed(3)}% of ${u.measured_percent}% measured`
+}
+
+function SlaSection({ sla }) {
+  if (!sla) return null // reports made before Phase 9
+  return (
+    <Section title="Service levels (SLA)" noData={sla.no_data}>
+      {sla.uptime_error && <p className="muted">Uptime unavailable: {sla.uptime_error}</p>}
+      <table>
+        <thead>
+          <tr><th scope="col">Service</th><th scope="col">Importance</th>
+            <th scope="col">Uptime</th><th scope="col">Target</th><th scope="col">Fix times</th>
+            <th scope="col">Status</th></tr>
+        </thead>
+        <tbody>
+          {sla.services?.map((s) => {
+            const c = s.fix_times.counts
+            return (
+              <tr key={s.name}>
+                <td>{s.name}</td>
+                <td>{s.importance}</td>
+                <td>{uptimeText(s.uptime.period)}</td>
+                <td>{s.uptime_target_percent}%</td>
+                <td>{s.fix_times.total
+                  ? `${c.met} met, ${c.missed} missed, ${c['close to target']} close, ${c['past target']} past`
+                  : 'no incidents'}</td>
+                <td>{s.status} <span className="muted">({s.status_basis})</span></td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+      <p className="muted">
+        Time with no scrape at all (computer or Prometheus off) is no data: neither up nor down.
+      </p>
+    </Section>
+  )
+}
+
+function IncidentSla({ sla }) {
+  if (!sla) return null
+  return (
+    <Section title="Service level (SLA)" noData={sla.no_data}>
+      <Stats items={[
+        ['Service', sla.service], ['Importance', sla.importance], ['Owner', sla.owner],
+        [sla.fix_seconds != null ? 'Fix time' : 'Open for',
+          duration(sla.fix_seconds ?? sla.open_seconds)],
+        ['Target', `${sla.target_minutes} min (${sla.severity})`], ['Result', sla.result],
+      ]} />
+    </Section>
   )
 }
 
@@ -265,6 +324,7 @@ function IncidentReport({ data }) {
         <SeriesChart series={data.series} timeZone={tz} limit={i.threshold} />
       </Section>
       {during.note && <p className="muted">{during.note}</p>}
+      <IncidentSla sla={data.sla} />
     </>
   )
 }

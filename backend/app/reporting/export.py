@@ -140,6 +140,39 @@ def _csv_period(w, data: dict, tz: str) -> None:
     for status, n in dep["by_status"].items():
         if n:
             w.writerow(["deployments", f"status {status}", n, "", ""])
+    _csv_sla(w, data.get("sla"))
+
+
+def _uptime_text(u: dict) -> str:
+    """'99.950% of 98.2% measured', or why there is no number."""
+    if u.get("uptime_percent") is None:
+        if u["status"] == "not measured":
+            return "not measured"
+        return f"{u['status']} (no data)" if u.get("period_seconds") else u["status"]
+    return f"{u['uptime_percent']:.3f}% of {u['measured_percent']:.1f}% measured"
+
+
+def _csv_sla(w, section: dict | None) -> None:
+    """Phase 9. Reports made before Phase 9 have no SLA section."""
+    if not section:
+        return
+    if section["no_data"]:
+        w.writerow(["sla", "services", 0, "", section["no_data"]])
+        return
+    if section["uptime_error"]:
+        w.writerow(["sla", "uptime", "unavailable", "", section["uptime_error"]])
+    for s in section["services"]:
+        u = s["uptime"]["period"]
+        f = s["fix_times"]["counts"]
+        w.writerow(["sla", s["name"], s["status"], s["importance"], s["status_basis"]])
+        w.writerow(["sla uptime", s["name"], _uptime_text(u), "%",
+                    f"target {s['uptime_target_percent']:g}%; no data "
+                    f"{_num(u.get('no_data_seconds'), 0)} s; down {_num(u.get('down_seconds'), 0)} s"
+                    if u.get("period_seconds") else f"target {s['uptime_target_percent']:g}%"])
+        w.writerow(["sla fix times", s["name"], s["fix_times"]["total"], "incidents",
+                    f"met {f['met']}; missed {f['missed']}; open within target "
+                    f"{f['open, within target']}; close to target {f['close to target']}; "
+                    f"past target {f['past target']}"])
 
 
 def _csv_incident(w, data: dict, tz: str) -> None:
@@ -162,6 +195,15 @@ def _csv_incident(w, data: dict, tz: str) -> None:
                     m["unit"], f"at {_local(m['peak_at'], tz)}"])
     for e in data["timeline"]:
         w.writerow(["timeline", _local(e["at"], tz), e["stage"], "", e["text"]])
+    s = data.get("sla")
+    if s:
+        if s["no_data"]:
+            w.writerow(["sla", "service", s["service"] or "none", "", s["no_data"]])
+        else:
+            spent = s["fix_seconds"] if s["fix_seconds"] is not None else s["open_seconds"]
+            w.writerow(["sla", "service", s["service"], s["importance"], f"owner {s['owner']}"])
+            w.writerow(["sla", "fix time", _num(spent, 0), "seconds",
+                        f"target {s['target_minutes']} min ({s['severity']}): {s['result']}"])
 
 
 # --- PDF ----------------------------------------------------------------------
@@ -268,7 +310,8 @@ def to_pdf(row: dict[str, Any], compress: bool = True) -> bytes:
         for r in data["recommendations"]], [18 * mm, 85 * mm, 67 * mm]))
     story.append(Spacer(1, 4 * mm))
     story.append(Paragraph("Every figure in this report was read from the SynAgents "
-                           "PostgreSQL database when the report was generated.", body))
+                           "PostgreSQL database when the report was generated, except "
+                           "uptime, which was read from Prometheus at the same time.", body))
 
     buffer = io.BytesIO()
     SimpleDocTemplate(buffer, pagesize=A4, title=row["title"], author="SynAgents Reporting Agent",
@@ -360,6 +403,35 @@ def _pdf_period(story: list, data: dict, tz: str, h2, body) -> None:
             [d["id"], d["kind"], d["from_version"] or "-",
              d["to_version"] + (" SIMULATED FAULT" if d["simulated"] else ""), d["status"],
              _local(d["requested_at"], tz, "%m-%d %H:%M")] for d in dep["list"][:25]]))
+    _pdf_sla(story, data.get("sla"), h2, body)
+
+
+def _pdf_sla(story: list, section: dict | None, h2, body) -> None:
+    """Phase 9: one row per service. Reports made before Phase 9 have no section."""
+    if not section:
+        return
+    story.append(Paragraph("Service levels (SLA)", h2))
+    if section["no_data"]:
+        story.append(Paragraph(escape(f"{section['no_data']}."), body))
+        return
+    story.append(Paragraph(escape(
+        "Uptime is measured only for services Prometheus scrapes; time with no scrape at all "
+        "(computer or Prometheus off) is no data, neither up nor down. Fix time = resolved "
+        "minus opened, for incidents that opened in this period."
+        + (f" Uptime unavailable: {section['uptime_error']}" if section["uptime_error"] else "")),
+        body))
+    rows = [["Service", "Importance", "Uptime (measured share)", "Target", "Fix times",
+             "Status"]]
+    for s in section["services"]:
+        f = s["fix_times"]["counts"]
+        fixes = ("none" if not s["fix_times"]["total"] else
+                 f"met {f['met']}, missed {f['missed']}, open {f['open, within target']}, "
+                 f"close {f['close to target']}, past {f['past target']}")
+        rows.append([s["name"], s["importance"], _uptime_text(s["uptime"]["period"]),
+                     f"{s['uptime_target_percent']:g}% / {s['fix_target_critical_minutes']} min "
+                     f"crit / {s['fix_target_warning_minutes']} min warn", fixes,
+                     f"{s['status']} ({s['status_basis']})"])
+    story.append(_table(rows, [24 * mm, 18 * mm, 34 * mm, 30 * mm, 30 * mm, 34 * mm]))
 
 
 def _pdf_incident(story: list, data: dict, tz: str, h2, body) -> None:
@@ -379,6 +451,18 @@ def _pdf_incident(story: list, data: dict, tz: str, h2, body) -> None:
         "Durations: to resolve " + _num(d["time_to_resolve_seconds"], 0) + " s; to first fix "
         "proposal " + _num(d["time_to_first_proposal_seconds"], 0) + " s; to a human decision "
         + _num(d["time_to_decision_seconds"], 0) + " s."), body))
+    s = data.get("sla")
+    if s:
+        story.append(Paragraph("Service level (SLA)", h2))
+        if s["no_data"]:
+            story.append(Paragraph(escape(f"{s['no_data']}."), body))
+        else:
+            spent = s["fix_seconds"] if s["fix_seconds"] is not None else s["open_seconds"]
+            story.append(Paragraph(escape(
+                f"Service {s['service']} (importance {s['importance']}, owner {s['owner']}). "
+                f"{'Fix time' if s['fix_seconds'] is not None else 'Open for'} "
+                f"{_num(spent / 60, 1)} min against a {s['target_minutes']}-minute target for a "
+                f"{s['severity']} incident: {s['result']}."), body))
     m = data["metric_during_incident"]
     story.append(Paragraph("The metric during the incident", h2))
     if m.get("no_data"):

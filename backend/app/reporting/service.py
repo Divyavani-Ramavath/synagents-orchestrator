@@ -103,8 +103,12 @@ class ReportSettings:
 
 
 class ReportingService:
-    def __init__(self, db: Database, settings: ReportSettings | None = None, clock=utcnow):
+    def __init__(self, db: Database, settings: ReportSettings | None = None, clock=utcnow,
+                 cmdb=None):
         self.db = db
+        # Phase 9: the CMDB, for the SLA section (uptime from Prometheus). Without
+        # it the section says uptime was not fetched; nothing else changes.
+        self.cmdb = cmdb
         self.settings = settings or ReportSettings()
         periods.zone(self.settings.timezone)  # fail at startup on a typo, not at midnight
         self.settings.daily_at = periods.parse_daily_at(self.settings.daily_at)
@@ -208,10 +212,11 @@ class ReportingService:
                 return data, builder.incident_summary(data)
             data = builder.build_period_report(session, period, now,
                                                settings.poll_interval_seconds,
-                                               settings.window_minutes)
+                                               settings.window_minutes, sla_input=sla_input)
             return data, builder.period_summary(data)
 
         try:
+            sla_input = await self._sla_input(period)
             data, summary = await self.db.run(build)
             data = builder.round_floats(data)
             return await self.db.run(lambda s: repository.finish_report(
@@ -225,6 +230,21 @@ class ReportingService:
         except Exception as exc:  # a bug: record it on the row, never hide it
             log.exception("Report #%s failed", report_id)
             return await self._mark_failed(report_id, f"{type(exc).__name__}: {exc}")
+
+    async def _sla_input(self, period: periods.Period | None) -> dict | None:
+        """Phase 9: uptime for the period, read from Prometheus BEFORE the database
+        session opens. A Prometheus problem becomes a note in the report, never a
+        failed report; the CMDB is seeded first so the section has its services."""
+        if self.cmdb is None:
+            return None
+        await self.cmdb.ensure_seeded()
+        if period is None:
+            return None  # an incident report needs no uptime
+        try:
+            return await self.cmdb.uptime_between(period.start, period.observed_end)
+        except Exception as exc:  # never let the SLA part fail the report
+            log.exception("SLA uptime for a report failed")
+            return {"uptime": {}, "error": f"{type(exc).__name__}: {exc}", "step_seconds": None}
 
     async def _mark_failed(self, report_id: int, error: str) -> dict | None:
         try:
@@ -328,11 +348,11 @@ def _older_than(iso: str | None, cutoff: datetime) -> bool:
     return iso is None or datetime.fromisoformat(iso) < cutoff
 
 
-def build_from_config(db: Database) -> ReportingService:
+def build_from_config(db: Database, cmdb=None) -> ReportingService:
     from .. import config
 
     return ReportingService(db, ReportSettings(
         timezone=config.REPORT_TIMEZONE, daily_enabled=config.REPORT_DAILY_ENABLED,
         daily_at=config.REPORT_DAILY_AT, incident_auto=config.REPORT_INCIDENT_AUTO,
         window_minutes=config.REPORT_PREDICTION_WINDOW_MINUTES,
-        poll_interval_seconds=config.POLL_INTERVAL_SECONDS))
+        poll_interval_seconds=config.POLL_INTERVAL_SECONDS), cmdb=cmdb)

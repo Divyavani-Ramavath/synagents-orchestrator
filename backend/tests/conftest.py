@@ -8,7 +8,8 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app import config
-from app.main import app, get_agent, get_approver_token, get_db, get_orchestrator
+from app.cmdb.service import CmdbService
+from app.main import app, get_agent, get_approver_token, get_cmdb, get_db, get_orchestrator
 from app.deployment.service import DeploymentService, DeploySettings
 from app.ml.model_store import ModelStore
 from app.orchestrator import OrchestratorService
@@ -95,17 +96,28 @@ def deployment(db, prometheus, docker, demo, checkpointer):
     return make_deployment(db, prometheus, docker, demo, checkpointer)
 
 
-def make_reporting(db, clock=None, **settings):
+def make_cmdb(db, prometheus, clock=None):
+    """Phase 9: the CMDB, seeded from the real backend/services.yml."""
+    kwargs = {"clock": clock} if clock else {}
+    return CmdbService(db, prometheus.agent().prometheus, config.SERVICES_PATH, **kwargs)
+
+
+@pytest.fixture
+def cmdb(db, prometheus):
+    return make_cmdb(db, prometheus)
+
+
+def make_reporting(db, clock=None, cmdb=None, **settings):
     """Phase 6. The daily schedule is OFF unless a test turns it on, so the
     earlier tests do not get a surprise daily report on their first run."""
     settings = {"daily_enabled": False, **settings}
     kwargs = {"clock": clock} if clock else {}
-    return ReportingService(db, ReportSettings(**settings), **kwargs)
+    return ReportingService(db, ReportSettings(**settings), cmdb=cmdb, **kwargs)
 
 
 @pytest.fixture
-def reporting(db):
-    return make_reporting(db)
+def reporting(db, cmdb):
+    return make_reporting(db, cmdb=cmdb)
 
 
 @pytest.fixture
@@ -125,11 +137,12 @@ def orchestrator(prometheus, db, store, remediation, deployment, reporting):
 
 
 @pytest.fixture(autouse=True)
-def wire_app(db, orchestrator, prometheus):
+def wire_app(db, orchestrator, prometheus, cmdb):
     """Point the FastAPI app at the test database and orchestrator."""
     app.dependency_overrides[get_agent] = prometheus.agent
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_orchestrator] = lambda: orchestrator
+    app.dependency_overrides[get_cmdb] = lambda: cmdb
     app.dependency_overrides[get_approver_token] = lambda: APPROVER_TOKEN
     yield
     app.dependency_overrides.clear()

@@ -153,10 +153,49 @@ live metrics continue, every stored-data view shows "Cannot use the database"
 with the fix, and the backend reconnects by itself when it returns. Nothing
 fake or stale is shown as live.
 
+### Services and SLA (Phase 9)
+
+**P9.1. What is the CMDB here?**
+A `services` table listing the 9 real parts of the system (docker-host,
+node-exporter, prometheus, grafana, postgres, socket-proxy, backend, frontend,
+demo-app): its type, owner, importance, what it depends on, and its targets.
+It is filled once from [backend/services.yml](../backend/services.yml) and only
+new names are ever added, so later edits survive restarts. Editing needs the
+approver token, and every edit is written to the events table.
+
+**P9.2. How is uptime measured?**
+From Prometheus' own `up` series, scraped every 5 s. For each minute the
+backend asks how many scrapes were made (`count_over_time`) and how many
+succeeded (`sum_over_time`). Minutes with no scrapes are **no data**: the
+laptop or Prometheus was off. They count as neither uptime nor downtime, and
+the page always shows how much of the period was measured.
+
+**P9.3. Why are some services "not measured"?**
+Prometheus only scrapes node-exporter, itself and the demo app. We do not
+guess the others. Their status comes from fix times only, or is "not enough
+data".
+
+**P9.4. Is a deployment downtime?**
+No. demo-app is one service with three versions. It is up when any healthy
+version (v1 or v2) answers, so a normal switch where the old version is stopped
+is not downtime. v3-broken never counts as up.
+
+**P9.5. How is fix time checked?**
+`resolved_at - opened_at`, compared with the service's target for critical or
+warning incidents. Open incidents are shown as within, close to (80% of the
+target used) or past the target. Checked by hand on incident #3:
+29135.8 s against a 15-minute target, so missed.
+
+**P9.6. Why does the live page say "not enough data" so often?**
+The status is judged on 7 days and needs at least 10% of it measured. On
+2026-12-24 only 8.69% of the last 7 days had been measured for node-exporter,
+because the laptop was off most of the week. We show that honestly instead of
+calling it 100%.
+
 ### Testing and engineering
 
 **23. How did you test it?**
-363 backend unit tests (pytest, with fake Prometheus, Docker and SQLite), 5
+431 backend unit tests in Phase 9 (363 in Phase 7) (pytest, with fake Prometheus, Docker and SQLite), 5
 dashboard tests, and in Phase 7 end-to-end tests on the running stack
 ([scripts/e2e_check.py](../scripts/e2e_check.py)), failure tests, a headless
 browser check of every tab for console errors, and a clean install in a

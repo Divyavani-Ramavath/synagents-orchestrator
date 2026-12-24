@@ -153,6 +153,40 @@ export const getReport = (id, signal) => getJson(`/api/reports/${id}`, signal)
 // The browser downloads the file itself, so a plain link is enough.
 export const reportDownloadUrl = (id, format) => `/api/reports/${id}/download?format=${format}`
 
+// --- Phase 9: the CMDB (services) and SLA ------------------------------------------
+
+export const getSla = (signal) => getJson('/api/sla', signal)
+export const getService = (name, signal) =>
+  getJson(`/api/services/${encodeURIComponent(name)}`, signal)
+
+// Editing a service needs the approver token, like approving a fix. `fields`
+// holds only what changed; the backend checks the whole service and answers 422
+// with the reason if a value is not allowed (nothing is half-saved).
+export async function editService(name, { editor, note, token, fields }) {
+  let response, reply
+  try {
+    response = await fetch(`/api/services/${encodeURIComponent(name)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Approver-Token': token },
+      body: JSON.stringify({ editor, note: note || null, ...fields }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    reply = await response.json()
+  } catch {
+    throw new ApiError({
+      code: 'backend_unreachable',
+      message: 'Cannot reach the backend API.',
+      hint: 'Nothing was saved. Check the backend is running, then try again.',
+    })
+  }
+  if (!response.ok) {
+    throw new ApiError(
+      reply.error ?? { code: 'unknown', message: `Request failed (HTTP ${response.status}).` },
+    )
+  }
+  return reply
+}
+
 // Asks for a report. It needs no token: a report only reads data.
 // The reply says `duplicate: true` when the same report already existed.
 export async function generateReport(request) {

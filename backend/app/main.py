@@ -13,6 +13,8 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import config
+from .cmdb.service import CmdbError, CmdbService
+from .cmdb.service import build_from_config as build_cmdb
 from .db import Database, DatabaseError
 from .db import repository
 from .deployment.service import (
@@ -63,8 +65,11 @@ async def lifespan(app: FastAPI):
             app.state.db, app.state.agent.prometheus,
             checkpointer=make_checkpointer(config.DATABASE_URL),
         )
-        # Phase 6: reports are made from the same database.
-        app.state.reporting = build_reporting(app.state.db)
+        # Phase 9: the CMDB (seeded from services.yml) and SLA tracking.
+        app.state.cmdb = build_cmdb(app.state.db, app.state.agent.prometheus)
+        # Phase 6: reports are made from the same database (Phase 9: plus the
+        # SLA section, whose uptime comes from Prometheus through the CMDB).
+        app.state.reporting = build_reporting(app.state.db, cmdb=app.state.cmdb)
         app.state.orchestrator = OrchestratorService(
             app.state.agent,
             app.state.db,
@@ -131,6 +136,13 @@ def get_reporting(orchestrator: Orchestrator) -> ReportingService:
 
 Reports = Annotated[ReportingService, Depends(get_reporting)]
 
+
+def get_cmdb(request: Request) -> CmdbService:
+    return request.app.state.cmdb
+
+
+Cmdb = Annotated[CmdbService, Depends(get_cmdb)]
+
 # HTTP status for each error code. Anything not listed is 503 (unavailable).
 ERROR_STATUS = {"prometheus_bad_response": 502, "prometheus_timeout": 504}
 
@@ -184,6 +196,11 @@ async def deployment_error(_: Request, err: DeploymentError) -> JSONResponse:
 
 @app.exception_handler(ReportError)
 async def report_error(_: Request, err: ReportError) -> JSONResponse:
+    return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
+
+
+@app.exception_handler(CmdbError)
+async def cmdb_error(_: Request, err: CmdbError) -> JSONResponse:
     return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
 
 
@@ -249,11 +266,17 @@ async def stored_metrics(db: Db, range: Literal["15m", "1h", "6h", "24h", "7d"] 
 @app.get("/api/incidents")
 async def incidents(
     db: Db,
+    cmdb: Cmdb,
     status: Literal["open", "resolved"] | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> dict:
-    """Newest first. Leave out `status` to get both open and resolved."""
-    return {"incidents": await db.run(lambda s: repository.list_incidents(s, status, limit))}
+    """Newest first. Leave out `status` to get both open and resolved.
+
+    Phase 9: each incident also says which service it is on ("service", or
+    null when no service matches) and that service's importance.
+    """
+    rows = await db.run(lambda s: repository.list_incidents(s, status, limit))
+    return {"incidents": await cmdb.link_incidents(rows)}
 
 
 @app.get("/api/agent-actions")
@@ -591,3 +614,53 @@ async def download_report(report_id: int, reports: Reports,
         body, media = export.to_csv(row), "text/csv; charset=utf-8"
     return Response(body, media_type=media,
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+# --- CMDB and SLA (Phase 9) ---------------------------------------------------------
+#
+# Reading needs nothing. Editing a service needs the approver token, exactly
+# like approving a fix, and every edit is written to the events table.
+
+
+@app.get("/api/services")
+async def list_services(cmdb: Cmdb) -> dict:
+    """Every service in the CMDB, in the order they were added."""
+    return {"services": await cmdb.list_services(), "seed_error": cmdb.seed_error}
+
+
+@app.get("/api/services/{name}")
+async def get_service(name: str, cmdb: Cmdb) -> dict:
+    """One service, the services that depend on it, and its edit history."""
+    return {"service": await cmdb.get(name)}
+
+
+class ServiceEdit(BaseModel):
+    """Body of PATCH /api/services/{name}: who edits, and only the fields to change."""
+
+    editor: str = Field(min_length=1, max_length=64)
+    note: str | None = Field(default=None, max_length=500)
+    maps_to: str | None = Field(default=None, max_length=500)
+    type: str | None = Field(default=None, max_length=32)
+    owner: str | None = Field(default=None, max_length=64)
+    importance: Literal["low", "medium", "high"] | None = None
+    depends_on: list[str] | None = None
+    uptime_target_percent: float | None = None
+    fix_target_critical_minutes: int | None = None
+    fix_target_warning_minutes: int | None = None
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+@app.patch("/api/services/{name}", dependencies=[Depends(require_approver)])
+async def edit_service(name: str, body: ServiceEdit, cmdb: Cmdb) -> dict:
+    """Change a service. 422 says which value is wrong; nothing is half-saved."""
+    changes = body.model_dump(exclude_unset=True, exclude={"editor", "note"})
+    changes = {k: v for k, v in changes.items() if v is not None}
+    result = await cmdb.edit(name, changes, body.editor, body.note)
+    changed = ", ".join(result["changed"]) or "nothing (the values were the same)"
+    return {**result, "message": f"Service {name} saved. Changed: {changed}."}
+
+
+@app.get("/api/sla")
+async def sla_overview(cmdb: Cmdb) -> dict:
+    """Uptime (24 h and 7 days, from Prometheus), fix times and status per service."""
+    return await cmdb.overview()

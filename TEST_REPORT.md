@@ -284,3 +284,58 @@ The container early warning comes from the trend line fitted to the last
 5 minutes of the container's CPU, not from the Isolation Forest. The model
 was not changed or improved; it is now scored only on incidents for metrics it
 reads (host metrics).
+
+## Phase 9: CMDB and SLA tracking
+
+Tested 2026-12-24 on Windows 11, Docker Desktop, branch `phase-9-cmdb-sla`
+(from `main` at `2c58c27`, after PR #8 was merged).
+
+| Check | Result |
+|---|---|
+| Backend tests | `cd backend; .venv\Scripts\python -m pytest -q`  ->  **431 passed in 58.73s** (388 older tests, all still passing, plus 43 new in `test_cmdb.py` and `test_sla.py`) |
+| Dashboard | `npm run build` succeeded (only Vite's chunk-size warning); `npm test`  ->  5 passed, 0 failed |
+| Rebuild | `docker compose up -d --build` succeeded; backend and frontend were recreated |
+| Live version | v1 (from `/api/deployments/versions`). Compose started v2 and v3-broken; the backend stopped them by itself, so both were already "exited" and nothing had to be stopped by hand |
+| Health | every service up; backend and frontend healthy; dashboard (5173) answered HTTP 200 |
+| CMDB seeding | `/api/services` lists 9 services, `seed_error` empty; table `services` created 2026-12-24 12:55:35 |
+| History kept | after the rebuild: incidents 31 (oldest 2026-12-21 15:51), events 13237, metrics_snapshots 2865. Only the new table was added |
+
+### Live SLA table (`/api/sla`, 2026-12-24, 7-day window 12-17 12:56 to 12-24 12:56 UTC)
+
+| Service | Uptime 24 h | Uptime 7 d | Fix times | Status |
+|---|---|---|---|---|
+| docker-host | not measured | not measured | 14 incidents: 13 met, 1 missed | breached |
+| node-exporter | 100.0% of 23.45% measured | 99.99% of 8.69% measured | none | not enough data |
+| prometheus | 100% of 23.45% measured | 100% of 8.69% measured | none | not enough data |
+| demo-app | 99.803% of 23.49% measured | 95.764% of 6.83% measured | 17 incidents, all met | met |
+| grafana, postgres, socket-proxy, backend, frontend | not measured | not measured | none | not enough data |
+
+Most of the 7 days is "no data" because the laptop and Prometheus were off.
+That time is not counted as uptime or downtime. The status is judged on 7
+days, and under 10% measured counts as "not enough data". demo-app's measured
+share is lower because the `containers` scrape job has existed for less of the
+window. It made 8252 scrapes of v1 in 7 days, and 8252 x 5 s / 604800 s = 6.82%.
+
+### Checked by hand
+
+**Uptime, node-exporter, 7 days.** The API gave 52560 s measured, 52555 s up,
+5 s down and 552240 s no data, which is 8.69% measured and 99.99% uptime.
+Prometheus instant queries at time 1798116960 (the window's end):
+`count_over_time(up{job="node"}[604800s])` = 10512 scrapes and
+`sum_over_time(...)` = 10511 successful. By hand: 10512 x 5 s = 52560 s
+measured, 52560 / 604800 = 8.69%, and 10511 / 10512 = 99.990%. **Match.**
+
+**Fix time, incident #3** (cpu, critical, docker-host, target 15 min). Opened
+2026-12-21 17:29:44.782163, resolved 2026-12-22 01:35:20.601123. psql
+`EXTRACT(EPOCH FROM resolved_at - opened_at)` = 29135.818960 s
+(8 h 5 min 35.8 s). The API gave `fix_seconds` 29135.8, "missed". **Match.**
+
+### Not tested live
+
+- Editing a service from the dashboard with the real approver token. The
+  token was not used for you; the edit, the 401/403 refusals and the events
+  row are covered by unit tests.
+- A deployment switch on the live stack while watching demo-app's uptime.
+  This is covered by a unit test only.
+- The SLA section of a PDF generated on the live stack. It is covered by unit
+  tests that read the PDF text.

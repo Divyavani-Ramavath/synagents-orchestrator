@@ -20,6 +20,8 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from ..cmdb import catalog, sla
+from ..db import repository
 from ..deployment.versions import DEMO_CONTAINERS, VERSIONS
 from ..limits import CONTAINER_LIMITS, LIMITS
 from . import queries as q
@@ -191,6 +193,39 @@ def _deployments_section(rows: list[dict], counts: dict[str, Any]) -> dict[str, 
     }
 
 
+def _iso_incident(row: dict) -> dict:
+    return {**row, "opened_at": _iso(row["opened_at"]), "resolved_at": _iso(row["resolved_at"])}
+
+
+def _sla_section(session: Session, incidents: list[dict], now: datetime,
+                 sla_input: dict | None) -> dict[str, Any]:
+    """Phase 9: uptime over the period (from Prometheus, fetched before this
+    session opened) and fix times of the incidents that opened in it."""
+    services = repository.list_services(session)
+    sla_input = sla_input or {"uptime": {}, "error": "Uptime was not fetched for this report.",
+                              "step_seconds": None}
+    if not services:
+        return {"no_data": "No services in the CMDB yet", "services": [],
+                "uptime_error": sla_input["error"], "slot_seconds": sla_input["step_seconds"]}
+    rows = sla.service_rows(services, [_iso_incident(i) for i in incidents],
+                            {"period": sla_input["uptime"]}, now, ["period"], "period",
+                            uptime_error=sla_input["error"])
+    return {"no_data": None, "services": rows, "uptime_error": sla_input["error"],
+            "slot_seconds": sla_input["step_seconds"],
+            "min_measured_percent": round(100 * sla.MIN_MEASURED_SHARE),
+            "at_risk_percent": round(100 * sla.AT_RISK_SHARE)}
+
+
+def _incident_sla(session: Session, inc: dict, now: datetime) -> dict[str, Any]:
+    """Phase 9: the incident's service, and its fix time against that service's target."""
+    name = catalog.service_for_incident(inc["metric"], inc["target"])
+    service = repository.get_service(session, name) if name else None
+    if service is None:
+        return {"service": name, "no_data": "No service in the CMDB matches this incident"}
+    return {"service": name, "importance": service["importance"], "owner": service["owner"],
+            "no_data": None, **sla.fix_time(_iso_incident(inc), service, now)}
+
+
 def _simulated_notes(report: dict[str, Any]) -> list[str]:
     """Everything in the report that came from a simulation, said plainly."""
     notes = []
@@ -216,7 +251,8 @@ def _simulated_notes(report: dict[str, Any]) -> list[str]:
 
 def build_period_report(session: Session, period: Period, now: datetime,
                         poll_interval_seconds: int,
-                        window_minutes: int = DEFAULT_PREDICTION_WINDOW_MINUTES) -> dict[str, Any]:
+                        window_minutes: int = DEFAULT_PREDICTION_WINDOW_MINUTES,
+                        sla_input: dict | None = None) -> dict[str, Any]:
     start, end, seen_to = period.start, period.end, period.observed_end
     window = timedelta(minutes=window_minutes)
 
@@ -246,6 +282,7 @@ def build_period_report(session: Session, period: Period, now: datetime,
         "deployments": _deployments_section(q.deployment_rows(session, start, end),
                                             q.deployment_counts(session, start, end)),
         "series": bucket_series(q.series(session, start, end), start, end),
+        "sla": _sla_section(session, incident_rows, now, sla_input),
     }
     report["no_data"] = not any((metrics["snapshots"], report["incidents"]["total"],
                                  report["predictions"]["opened"], report["remediation"]["total"],
@@ -429,6 +466,7 @@ def build_incident_report(session: Session, incident_id: int, now: datetime,
         "recurring_in_24h": q.same_metric_incidents(session, inc["metric"], inc["target"],
                                                     opened - timedelta(hours=24),
                                                     opened + timedelta(seconds=1)),
+        "sla": _incident_sla(session, inc, now),
     }
     if host_metric and not report["metric_during_incident"]["readings"]:
         report["metric_during_incident"]["no_data"] = NO_DATA

@@ -306,6 +306,34 @@ class Deployment(Base):
     )
 
 
+class Service(Base):
+    """One service in the CMDB (Phase 9): what it is, who owns it, what it promises.
+
+    Filled once from backend/services.yml: a name that is already here is never
+    read from the file again, so an edit made later is kept. Rows are only
+    added and edited, never deleted; every edit also writes an Event row
+    (source "cmdb") saying who changed what, from what, to what.
+    """
+
+    __tablename__ = "services"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    maps_to: Mapped[str] = mapped_column(Text, default="")  # compose service(s) or the host
+    service_type: Mapped[str] = mapped_column("type", String(32))
+    owner: Mapped[str] = mapped_column(String(64), default="not set")
+    importance: Mapped[str] = mapped_column(String(8))  # low | medium | high
+    depends_on: Mapped[list] = mapped_column(JSON, default=list)  # names of other services
+    uptime_target_percent: Mapped[float] = mapped_column(Float)
+    fix_target_critical_minutes: Mapped[int] = mapped_column(Integer)
+    fix_target_warning_minutes: Mapped[int] = mapped_column(Integer)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # NULL = never edited since it was read from services.yml.
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_by: Mapped[str | None] = mapped_column(String(64))
+
+
 class Report(Base):
     """One generated report (Phase 6). Its numbers are frozen in `data`.
 

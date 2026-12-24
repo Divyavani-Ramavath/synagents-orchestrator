@@ -5,6 +5,7 @@ import PredictionsPage from './pages/PredictionsPage.jsx'
 import RemediationPage from './pages/RemediationPage.jsx'
 import DeploymentsPage from './pages/DeploymentsPage.jsx'
 import ReportsPage from './pages/ReportsPage.jsx'
+import ServicesPage from './pages/ServicesPage.jsx'
 
 // No router library is needed for a few pages: a tab simply picks which to show.
 const PAGES = [
@@ -14,6 +15,7 @@ const PAGES = [
   ['remediation', 'Remediation', RemediationPage],
   ['deployments', 'Deployments', DeploymentsPage],
   ['reports', 'Reports', ReportsPage],
+  ['services', 'Services & SLA', ServicesPage],
 ]
 
 // The open tab is kept in the address (#reports, ...), so refreshing the page

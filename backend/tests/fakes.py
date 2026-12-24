@@ -39,11 +39,36 @@ class FakePrometheus:
         # The last few minutes per container, oldest first, 15 seconds apart. A
         # container that is not listed was flat at its current value.
         self.container_history: dict[str, list[float]] = {}
+        # Phase 9: MADE-UP scrape results for the SLA uptime queries, per scrape
+        # target: {(job, container or None): {slot end (unix s): (scrapes made,
+        # scrapes that succeeded)}}. A slot that is not listed had no scrape at
+        # all, exactly like a minute when the real Prometheus was off.
+        self.up_slots: dict[tuple[str, str | None], dict[int, tuple[float, float]]] = {}
+        self.range_queries: list[str] = []
+
+    def _up_over_time(self, request: httpx.Request, query: str) -> httpx.Response:
+        """Answers count_over_time(up{job=...}[Ns]) and sum_over_time(...) like Prometheus."""
+        job = re.search(r'job="([^"]+)"', query).group(1)
+        which = 0 if query.startswith("count_over_time") else 1
+        start, end, step = (int(float(request.url.params[k])) for k in ("start", "end", "step"))
+        result = []
+        for (target_job, container), slots in self.up_slots.items():
+            if target_job != job:
+                continue
+            values = [[t, str(v[which])] for t, v in sorted(slots.items())
+                      if start <= t <= end and (t - start) % step == 0]
+            if values:
+                labels = {"job": target_job, **({"container": container} if container else {})}
+                result.append({"metric": labels, "values": values})
+        return _success(result)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
             raise httpx.ConnectError("connection refused")
         query = request.url.params["query"]
+        if "_over_time(up{" in query:
+            self.range_queries.append(query)
+            return self._up_over_time(request, query)
         if query.startswith("up{"):
             # Phase 5: "is this container being scraped?" = it is in .containers.
             wanted = re.search(r'container="([^"]+)"', query).group(1)

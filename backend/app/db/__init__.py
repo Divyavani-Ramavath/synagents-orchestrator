@@ -12,9 +12,10 @@ from .models import (
     Prediction,
     RemediationAction,
     Report,
+    Service,
 )
 
 __all__ = [
     "AgentAction", "Base", "Database", "Deployment", "DatabaseError", "Event", "Incident", "MetricsSnapshot",
-    "PredictedIncident", "Prediction", "RemediationAction", "Report",
+    "PredictedIncident", "Prediction", "RemediationAction", "Report", "Service",
 ]
