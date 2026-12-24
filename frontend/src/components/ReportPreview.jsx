@@ -215,7 +215,61 @@ function PeriodReport({ data }) {
         ]} />
       </Section>
       <SlaSection sla={data.sla} />
+      <ResourceSection res={data.resources} />
     </>
+  )
+}
+
+// Phase 10: CPU and memory per service over the period, as the report saved them.
+const MIB = 1024 * 1024
+const fig = (f, fmt) => (f ? `${fmt(f.average)} / ${fmt(f.p95)} / ${fmt(f.highest)}` : 'no readings')
+const coresText = (v) => (v == null ? 'no limit' : v.toFixed(3))
+const mibText = (v) => (v == null ? 'no limit' : `${(v / MIB).toFixed(0)} MiB`)
+
+function ResourceSection({ res }) {
+  if (!res) return null // reports made before Phase 10
+  return (
+    <Section title="Resources (advice only)" noData={res.no_data}>
+      <p className="muted">
+        {res.advice_only} Figures are average / 95th percentile / highest; memory is without file
+        cache.
+      </p>
+      <table>
+        <thead>
+          <tr><th scope="col">Service</th><th scope="col">Measured</th>
+            <th scope="col">CPU (cores)</th><th scope="col">CPU limit &rarr; suggested</th>
+            <th scope="col">Memory</th><th scope="col">Memory limit &rarr; suggested</th>
+            <th scope="col">Result</th></tr>
+        </thead>
+        <tbody>
+          {res.services?.map((s) => {
+            const w = s.windows.period
+            const cpu = s.per_resource.cpu
+            const mem = s.per_resource.memory
+            return (
+              <tr key={s.name}>
+                <td>{s.name} <span className="muted">({s.importance})</span></td>
+                <td>{w.measured_hours} h</td>
+                <td>{fig(w.cpu, coresText)}</td>
+                <td>{s.containers.length
+                  ? `${coresText(s.limits.cpu_cores)} \u2192 ${cpu ? coresText(cpu.suggested) : 'none'}`
+                  : '\u2014'}</td>
+                <td>{fig(w.memory, mibText)}</td>
+                <td>{s.containers.length
+                  ? `${mibText(s.limits.memory_bytes)} \u2192 ${mem ? mibText(mem.suggested) : 'none'}`
+                  : '\u2014'}</td>
+                <td>{s.result}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+      {res.left_out_samples > 0 && (
+        <p className="muted">
+          {res.left_out_samples} sample(s) taken during SIMULATED FAULT incidents were left out.
+        </p>
+      )}
+    </Section>
   )
 }
 

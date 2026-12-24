@@ -339,3 +339,82 @@ measured, 52560 / 604800 = 8.69%, and 10511 / 10512 = 99.990%. **Match.**
   This is covered by a unit test only.
 - The SLA section of a PDF generated on the live stack. It is covered by unit
   tests that read the PDF text.
+
+## Phase 10: resource optimization advice
+
+Tested 2026-12-24 on Windows 11, Docker Desktop, branch
+`phase-10-resource-optimization` (from `main` at `481a4bc`, after PR #9 was
+merged). **Advice only:** nothing in this phase changes a container's limits or
+`docker-compose.yml`, and `docker-compose.yml` was not modified.
+
+| Check | Result |
+|---|---|
+| Proxy test, first | Read-only `GET /containers/{name}/stats?stream=false` through socket-proxy: HTTP 200 (demo-v1, backend, and stopped demo-v2). `GET /containers/json` filtered to the project: HTTP 200. Both use the existing `CONTAINERS: 1`; **no new permission** |
+| What the probe showed | A stopped container answers 200 with empty stats, so it is skipped and never saved as 0. With no limit, stats reports the machine's memory (8059691008 bytes) as "limit", so limits are read from `HostConfig` instead |
+| Backend tests | `cd backend; .venv\Scripts\python -m pytest -q`  ->  **466 passed in 108.05s** (all 431 older tests still pass, plus 35 new in `test_resources.py`) |
+| Dashboard | `npm run build` succeeded (only Vite's chunk-size warning); `npm test`  ->  5 passed, 0 failed |
+| Rebuild | `docker compose up -d --build` succeeded. Compose started demo-v2 and demo-v3-broken; the backend stopped them by itself within about 20 s. Live version: v1. Nothing was stopped by hand |
+| Health | backend, frontend, postgres and prometheus "healthy"; grafana, node-exporter, socket-proxy and demo-v1 up; `/api/health` "ok"; dashboard (5173) HTTP 200 |
+| History kept | After the rebuild: incidents 31 (oldest 2026-12-21 15:51), events 14372, metrics_snapshots 3148, services 9, reports 40. Only the new table `resource_samples` was added |
+| Collector live | 8 containers read per minute (frontend, backend, grafana, node-exporter, prometheus, postgres, demo-v1, socket-proxy); demo-v2 and demo-v3-broken reported as stopped, with no rows. One collection took 2.28-2.47 s |
+| Advice live | Every service "not enough data": 0.12 h measured, 2 h needed. **No real suggestion exists yet**; none is quoted anywhere |
+| Daily report | Report #104 (2026-12-24, so far) has the "Resources (advice only)" section in the data and the PDF (checked by reading the PDF) |
+
+### Compared with `docker stats --no-stream`
+
+Our reading came first, then `docker stats` about 2 seconds later (2026-12-24
+13:58 UTC):
+
+| Container | Ours | `docker stats` |
+|---|---|---|
+| synagents-demo-v1 | CPU 0.03% (0.0003 cores), memory 31.48 MiB | CPU 0.02%, memory 31.62 MiB / 128 MiB |
+| synagents-postgres-1 | CPU 0.00%, memory 48.25 MiB | CPU 13.31%, memory 49.27 MiB / 7.506 GiB |
+
+demo-v1 matches. Postgres memory is about 1 MiB lower because docker counts
+the active file cache and we do not. Postgres CPU cannot be compared from one
+reading each: every tool measures its own 1-second window, and postgres works
+in short bursts.
+
+### Bug found by this comparison, and fixed
+
+The first rule subtracted all of cgroup "file" from memory. Postgres showed
+19.06 MiB against docker's 50.06 MiB. Its "file" (41.11 MiB) held 29.73 MiB of
+**shared memory** (its shared buffers), which the kernel cannot give back.
+The rule is now `usage - (file - shmem)`, which gives 49.62 MiB from the same
+reading. It has a test (`test_shared_memory_is_not_cache_and_stays_counted`).
+The 4 collections made with the old rule (13:53:54 to 13:56:54 UTC) are still
+stored, because history is not deleted. Their postgres memory is too low
+(18.07-20.03 MiB). They only make that service's average lower, cannot raise a
+suggestion, and are deleted with everything else after 7 days.
+
+A second bug: the first live build never started the collector. One line in
+`main.py`'s startup had not been changed, and the unit tests do not run the
+app's startup. Found because no samples appeared; fixed, and samples now arrive
+every minute.
+
+### The collector's own CPU
+
+10 real collections (8 containers each, real socket proxy, throw-away
+in-memory SQLite) in a separate process inside the backend container, measured
+with `getrusage`, run twice:
+
+| Run | CPU per collection | At one collection a minute |
+|---|---|---|
+| 1 | 115.7 ms | 0.193% of one core |
+| 2 | 113.0 ms | 0.188% of one core |
+
+Inside the running backend, the whole process used 0.46 s of CPU during one
+collection. Other work at the same moment is included, so that is only an upper
+bound. Docker's own CPU for answering the stats calls (in Docker Desktop's VM)
+was **not measured**.
+
+### Not tested live
+
+- Real advice (too big / too small / about right / no limit set) on this
+  machine: it needs 2 hours of samples, and there were 0.12 h. Each result type
+  is covered by unit tests with made-up samples.
+- Leaving out SIMULATED FAULT samples on the live stack (no fault was started
+  during this test); covered by a unit test.
+- A headless-browser check of the new Resources tab for console errors. The
+  dashboard was built and served (HTTP 200), and `/api/resources` answered
+  through it, but the tab was not opened in a browser by me.

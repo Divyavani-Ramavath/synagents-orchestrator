@@ -141,6 +141,30 @@ def _csv_period(w, data: dict, tz: str) -> None:
         if n:
             w.writerow(["deployments", f"status {status}", n, "", ""])
     _csv_sla(w, data.get("sla"))
+    _csv_resources(w, data.get("resources"))
+
+
+def _csv_resources(w, section: dict | None) -> None:
+    """Phase 10. Reports made before Phase 10 have no resource section."""
+    if not section:
+        return
+    w.writerow(["resources", "note", section["advice_only"], "", ""])
+    if section["no_data"]:
+        w.writerow(["resources", "services", 0, "", section["no_data"]])
+        return
+    for s in section["services"]:
+        win = s["windows"]["period"]
+        w.writerow(["resources", s["name"], s["result"], s["importance"],
+                    f"measured {win['measured_hours']:g} h; {s['left_out']['samples']} fault "
+                    "sample(s) left out"])
+        for resource, unit in (("cpu", "cores"), ("memory", "bytes")):
+            fig, per = win[resource], s["per_resource"].get(resource)
+            if fig is None or per is None:
+                continue
+            w.writerow([f"resources {resource}", s["name"],
+                        f"avg {fig['average']:.4g}; p95 {fig['p95']:.4g}; max {fig['highest']:.4g}",
+                        unit, f"limit {per['limit'] if per['limit'] is not None else 'no limit set'}"
+                              f"; suggested {per['suggested']:.4g}; {per['verdict']}"])
 
 
 def _uptime_text(u: dict) -> str:
@@ -404,6 +428,51 @@ def _pdf_period(story: list, data: dict, tz: str, h2, body) -> None:
              d["to_version"] + (" SIMULATED FAULT" if d["simulated"] else ""), d["status"],
              _local(d["requested_at"], tz, "%m-%d %H:%M")] for d in dep["list"][:25]]))
     _pdf_sla(story, data.get("sla"), h2, body)
+    _pdf_resources(story, data.get("resources"), h2, body)
+
+
+def _mib(value: float | None) -> str:
+    return "no limit" if value is None else f"{value / 1048576:.0f} MiB"
+
+
+def _cores(value: float | None) -> str:
+    return "no limit" if value is None else f"{value:.2f}"
+
+
+def _pdf_resources(story: list, section: dict | None, h2, body) -> None:
+    """Phase 10: CPU and memory per service. Reports made before Phase 10 have none."""
+    if not section:
+        return
+    story.append(Paragraph("Resources (advice only)", h2))
+    story.append(Paragraph(escape(
+        "Advice only. Nothing is changed automatically. CPU is in cores, memory without file "
+        "cache; p95 = 95th percentile. Suggested = p95 + "
+        f"{section['rules']['headroom_percent']:g}% headroom "
+        f"({section['rules']['high_importance_headroom_percent']:g}% for high importance), "
+        f"rounded up; at least {section['rules']['min_hours']:g} h of samples needed."), body))
+    if section["no_data"]:
+        story.append(Paragraph(escape(f"{section['no_data']}."), body))
+        return
+    rows = [["Service", "Measured", "CPU avg / p95 / max", "CPU limit -> suggested",
+             "Memory avg / p95 / max", "Memory limit -> suggested", "Result"]]
+    for s in section["services"]:
+        w = s["windows"]["period"]
+        cpu, mem = s["per_resource"].get("cpu", {}), s["per_resource"].get("memory", {})
+        c, m = w["cpu"], w["memory"]
+        rows.append([
+            f"{s['name']} ({s['importance']})", f"{w['measured_hours']:g} h",
+            f"{c['average']:.3f} / {c['p95']:.3f} / {c['highest']:.3f}" if c else NO_DATA,
+            f"{_cores(s['limits']['cpu_cores'])} -> "
+            + (_cores(cpu["suggested"]) if cpu else "none") if s["containers"] else "",
+            f"{_mib(m['average'])} / {_mib(m['p95'])} / {_mib(m['highest'])}" if m else NO_DATA,
+            f"{_mib(s['limits']['memory_bytes'])} -> "
+            + (_mib(mem["suggested"]) if mem else "none") if s["containers"] else "",
+            s["result"]])
+    story.append(_table(rows, [26 * mm, 16 * mm, 28 * mm, 24 * mm, 30 * mm, 26 * mm, 22 * mm]))
+    if section.get("left_out_samples"):
+        story.append(Paragraph(escape(
+            f"{section['left_out_samples']} sample(s) taken during SIMULATED FAULT incidents "
+            "were left out."), body))
 
 
 def _pdf_sla(story: list, section: dict | None, h2, body) -> None:

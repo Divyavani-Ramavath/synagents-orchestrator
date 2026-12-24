@@ -24,6 +24,7 @@ from ..cmdb import catalog, sla
 from ..db import repository
 from ..deployment.versions import DEMO_CONTAINERS, VERSIONS
 from ..limits import CONTAINER_LIMITS, LIMITS
+from ..resources import advice
 from . import queries as q
 from . import recommendations
 from .periods import Period, zone
@@ -226,6 +227,29 @@ def _incident_sla(session: Session, inc: dict, now: datetime) -> dict[str, Any]:
             "no_data": None, **sla.fix_time(_iso_incident(inc), service, now)}
 
 
+def _resources_section(session: Session, start: datetime, end: datetime,
+                       rules: advice.Rules | None) -> dict[str, Any]:
+    """Phase 10: CPU and memory per service over the period, from resource_samples.
+
+    ADVICE ONLY, like the Resources page. Samples are kept 7 days, so an older
+    period has no data. No chart series is stored, to keep the report small.
+    """
+    rules = rules or advice.Rules()
+    services = repository.list_services(session)
+    samples = repository.resource_samples(session, start, end)
+    faults = repository.container_fault_windows(session, tuple(CONTAINER_LIMITS), start, end)
+    if not services or not samples:
+        return {"no_data": NO_DATA if services else "No services in the CMDB yet",
+                "advice_only": "Advice only. Nothing is changed automatically.",
+                "services": [], "rules": rules.to_dict()}
+    table = advice.advise(services, samples, faults, end.timestamp(), rules,
+                          {"period": (start.timestamp(), end.timestamp())}, "period")
+    for row in table["services"]:
+        row.pop("chart", None)
+    return {"no_data": None, "advice_only": "Advice only. Nothing is changed automatically.",
+            "rules": rules.to_dict(), **table}
+
+
 def _simulated_notes(report: dict[str, Any]) -> list[str]:
     """Everything in the report that came from a simulation, said plainly."""
     notes = []
@@ -252,7 +276,8 @@ def _simulated_notes(report: dict[str, Any]) -> list[str]:
 def build_period_report(session: Session, period: Period, now: datetime,
                         poll_interval_seconds: int,
                         window_minutes: int = DEFAULT_PREDICTION_WINDOW_MINUTES,
-                        sla_input: dict | None = None) -> dict[str, Any]:
+                        sla_input: dict | None = None,
+                        resource_rules: advice.Rules | None = None) -> dict[str, Any]:
     start, end, seen_to = period.start, period.end, period.observed_end
     window = timedelta(minutes=window_minutes)
 
@@ -283,6 +308,7 @@ def build_period_report(session: Session, period: Period, now: datetime,
                                             q.deployment_counts(session, start, end)),
         "series": bucket_series(q.series(session, start, end), start, end),
         "sla": _sla_section(session, incident_rows, now, sla_input),
+        "resources": _resources_section(session, start, seen_to, resource_rules),
     }
     report["no_data"] = not any((metrics["snapshots"], report["incidents"]["total"],
                                  report["predictions"]["opened"], report["remediation"]["total"],

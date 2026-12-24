@@ -162,3 +162,17 @@ REPORT_INCIDENT_AUTO = _bool("REPORT_INCIDENT_AUTO", True)
 # A predicted failure counts as "followed by a real incident" if one opens on
 # the same metric within this many minutes.
 REPORT_PREDICTION_WINDOW_MINUTES = _int("REPORT_PREDICTION_WINDOW_MINUTES", 60)
+
+# --- Resource advice (Phase 10) -------------------------------------------------
+# ADVICE ONLY: nothing ever changes a container's limits. The collector reads
+# each CMDB service's containers through the socket proxy (read-only calls).
+RESOURCE_COLLECTOR_ENABLED = _bool("RESOURCE_COLLECTOR_ENABLED", True)
+RESOURCE_INTERVAL_SECONDS = _int("RESOURCE_INTERVAL_SECONDS", 60)
+RESOURCE_RETENTION_DAYS = _int("RESOURCE_RETENTION_DAYS", 7)
+RESOURCE_MIN_HOURS = float(os.getenv("RESOURCE_MIN_HOURS", "2"))
+RESOURCE_HEADROOM_PERCENT = float(os.getenv("RESOURCE_HEADROOM_PERCENT", "30"))
+RESOURCE_HIGH_IMPORTANCE_HEADROOM_PERCENT = float(
+    os.getenv("RESOURCE_HIGH_IMPORTANCE_HEADROOM_PERCENT", "50"))
+RESOURCE_TOO_BIG_PERCENT = float(os.getenv("RESOURCE_TOO_BIG_PERCENT", "50"))
+RESOURCE_MIN_CPU_CORES = float(os.getenv("RESOURCE_MIN_CPU_CORES", "0.1"))
+RESOURCE_MIN_MEMORY_MB = float(os.getenv("RESOURCE_MIN_MEMORY_MB", "32"))

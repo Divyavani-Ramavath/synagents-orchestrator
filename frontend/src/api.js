@@ -156,6 +156,10 @@ export const reportDownloadUrl = (id, format) => `/api/reports/${id}/download?fo
 // --- Phase 9: the CMDB (services) and SLA ------------------------------------------
 
 export const getSla = (signal) => getJson('/api/sla', signal)
+
+// --- Phase 10: resource advice (read-only: there is no call that changes a limit) ---
+
+export const getResources = (signal) => getJson('/api/resources', signal)
 export const getService = (name, signal) =>
   getJson(`/api/services/${encodeURIComponent(name)}`, signal)
 

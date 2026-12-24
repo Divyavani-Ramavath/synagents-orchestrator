@@ -18,6 +18,10 @@ they depend on) and **SLA tracking**: uptime measured from Prometheus, and the
 time each incident took to fix, against each service's targets. See
 [Services and SLA](#services-and-sla-phase-9).
 
+Phase 10 adds **resource advice**: the real CPU and memory each service's
+containers use, and a suggested limit for each. It is **advice only**: nothing
+is ever changed automatically. See [Resource advice](#resource-advice-phase-10).
+
 ![The dashboard](docs/screenshots/01-monitor.png)
 
 ## Quick start (Windows, Docker Desktop)
@@ -834,6 +838,109 @@ incidents that opened in it. An incident report says the incident's service
 and its fix time against the target. Report periods longer than about a week
 use 5-minute slots, so Prometheus is never asked for more than 10,800 points.
 
+## Resource advice (Phase 10)
+
+**Advice only. Nothing is changed automatically.** The backend never changes a
+container's limits and never edits `docker-compose.yml`. There is no API call
+that could: `GET /api/resources` is the only endpoint. Each suggestion ends
+with the `docker-compose.yml` lines a person could copy in by hand.
+
+### How usage is collected
+
+Once a minute, a background task in the backend
+([backend/app/resources/service.py](backend/app/resources/service.py)) does this:
+
+1. It lists this project's containers (`GET /containers/json`, filtered by
+   Docker to the Compose project's label).
+2. It keeps only the containers of **services in the CMDB**. demo-v1, demo-v2
+   and demo-v3-broken are the one service `demo-app`, and each other container
+   belongs to the CMDB service with its Compose name. Any other container is
+   never read.
+3. For every **running** one, it reads its details (`GET /containers/{name}/json`,
+   for the limits) and one usage reading (`GET /containers/{name}/stats?stream=false`).
+   All the containers are read **in parallel**. One collection of 8 containers
+   took 2.3-2.5 s on this laptop.
+4. It saves one row per container in the new `resource_samples` table, then
+   deletes rows older than 7 days from **that table only**.
+
+All three Docker calls are read-only. They pass through the existing socket
+proxy under its `CONTAINERS: 1` setting, so **socket-proxy got no new
+permission** (tested first, on 2026-12-24: both answered HTTP 200). The
+collector is its own task, so the 15-second orchestrator run never waits for
+it.
+
+| Question | Answer |
+|---|---|
+| CPU | In cores (0.5 = half a core), worked out like `docker stats`: container CPU time / machine CPU time between Docker's two readings x number of CPUs |
+| Memory | In use **minus the file cache**: cgroup `usage - (file - shmem)`. Shared memory (shmem) stays counted: the kernel lists it under "file", but cannot give it back (PostgreSQL keeps its shared buffers there) |
+| No limit | Read from the container's details (`HostConfig`). 0 means **"no limit set"**. The stats answer's own "limit" is not used, because with no limit it is the whole machine's memory |
+| Stopped container | No row at all, never a 0. demo-v2 and demo-v3-broken are normally stopped, so demo-app's figures come from the live version |
+| Docker down, or the proxy refuses | Nothing is saved. The page shows the error (`docker_unavailable`, `proxy_refused`) and keeps the older samples |
+
+### How each service is judged
+
+The rules are in [backend/app/resources/advice.py](backend/app/resources/advice.py),
+and the numbers are in `.env.example` (`RESOURCE_*`):
+
+1. **SIMULATED FAULT samples are left out.** A sample of a container is left
+   out if a `container_cpu` incident was open on that container when it was
+   taken (`opened_at` to `resolved_at`). The page says how many were left out.
+   Load from a fault that never opened an incident (for example a slow fault
+   fixed early) cannot be told apart, so it stays in.
+2. **At least 2 hours** (`RESOURCE_MIN_HOURS`) of measured time in the last
+   7 days. Measured time is the number of minutes with at least one sample.
+   Below that the result is **"not enough data"**, with no suggestion. Both
+   windows (24 h and 7 days) show how much was measured.
+3. **Average, 95th percentile and highest**, for CPU and memory. The
+   percentile is nearest rank: the value that 95% of the samples are at or
+   below. demo-app is one service, but its versions' samples are **never
+   added together**. Each sample is one container's own use, so two versions
+   running at once during a deployment do not look like double the memory.
+4. **Suggested limit = 95th percentile + 30%** (`RESOURCE_HEADROOM_PERCENT`),
+   rounded **up** (CPU to 0.05 cores, memory to 16 MiB). It is never below
+   `RESOURCE_MIN_CPU_CORES` (0.1) or `RESOURCE_MIN_MEMORY_MB` (32), and the
+   memory suggestion is **never below the highest memory seen**. Services of
+   **high importance** get 50% (`RESOURCE_HIGH_IMPORTANCE_HEADROOM_PERCENT`),
+   and their risk text says to change them in small steps.
+5. **One result per service**, the most urgent of its CPU and memory results:
+
+| Result | Meaning |
+|---|---|
+| too small | The suggestion is above the current limit: at busy times the container is slowed (CPU) or stopped out of memory |
+| too big | The suggestion is at most 50% (`RESOURCE_TOO_BIG_PERCENT`) of the current limit |
+| no limit set | Docker has no limit for it, so it could take the whole machine. A limit is suggested |
+| about right | Anything in between: keep it |
+| not enough data | Under 2 hours measured, or no container (`docker-host` is the machine itself) |
+
+Every row has a plain **reason** with the numbers, the **risk** of changing it
+(none / low / medium / high), and the **lines to copy** (`cpus:` and
+`mem_limit:`, under the service, or under `x-demo-version` for demo-app). **Could
+be saved** adds up current limit minus suggestion over the limits judged too
+big. A service with no limit has nothing to save from, so it is listed but not
+counted.
+
+### Checked on the running stack (2026-12-24)
+
+| Check | Result |
+|---|---|
+| Ours against `docker stats --no-stream`, demo-v1 | CPU 0.03% against 0.02%; memory 31.48 MiB against 31.62 MiB (read about 2 s apart) |
+| Same, postgres | Memory 48.25 against 49.27 MiB (the difference is the active file cache, which docker counts and we do not). CPU 0.00% against 13.31%: each tool measured a different 1-second window, and postgres works in short bursts |
+| Collector's own CPU | 113.0 and 115.7 ms of CPU per collection (2 runs of 10 collections, 8 containers each, in a separate process), so about **0.19% of one core** at one collection a minute. Docker's own work answering the stats calls (in Docker Desktop's VM) was not measured |
+
+### The Resources page and the reports
+
+The **Resources** tab shows the "Advice only" notice, the last collection
+(time, containers read, stopped, how long it took, or the error), **could be
+saved** in total, and a table: measured time (24 h and 7 days), CPU and memory
+used (average / 95th percentile / highest), current limit, suggested limit and
+result. Clicking a service shows its reason, risk and the lines to copy. A small
+chart per service shows the last 24 hours: the highest value per 5 minutes, one
+line per container, with the limit as a dashed line.
+
+**Daily and custom reports** have a "Resources (advice only)" section, also in
+the PDF and CSV. It shows the same figures over the report's own period. Samples
+are kept for 7 days, so an older period has no data.
+
 ## Database tables
 
 Created automatically by the backend the first time it connects (SQLAlchemy
@@ -855,6 +962,7 @@ table (`incidents.target`); `Database.ensure_schema` adds it with one
 | `remediation_actions` (Phase 4) | id, source (`incident`/`predicted`), incident_id, metric, playbook_id, action, target, read_only, reason, risk, expected_effect, attempt, recover_below, dry_run, status, approver, decision_note, proposed_at, expires_at, decided_at, started_at, executed_at, finished_at, metrics_before, metrics_after (JSON), result (JSON), verification (JSON), error. **Rows are never deleted: this is the audit trail** |
 | `reports` (Phase 6) | id, **type** (`incident`/`daily`/`custom`), period_start, period_end, timezone, incident_id, trigger (`incident_resolved`/`schedule`/`manual`), requested_by, **status** (`generating`/`ready`/`failed`), title, **summary**, **data** (JSON: every section, the series for the charts, the recommendations), dedup_key (**UNIQUE**: prevents duplicates), **created_at**, finished_at, **error** |
 | `services` (Phase 9) | id, name (**UNIQUE**), maps_to, **type**, owner, importance, depends_on (JSON list of names), uptime_target_percent, fix_target_critical_minutes, fix_target_warning_minutes, notes, created_at, updated_at, updated_by. Added from `services.yml` only when the name is new; rows are edited, never deleted. A new table: no existing table was changed |
+| `resource_samples` (Phase 10) | id, taken_at, service (CMDB name), container, cpu_cores, memory_bytes (without file cache), cpu_limit_cores, memory_limit_bytes (NULL = no limit set). One row per running container per minute; a stopped container has no row. Rows older than 7 days are deleted from **this table only**. A new table: no existing table was changed |
 | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow (remediation and deployment) |
 
 A missing reading is stored as `NULL`, never as 0. No snapshot is written when
@@ -1515,6 +1623,7 @@ seconds a **critical** incident opens and the path becomes
 | `GET /api/services/{name}` | One service, the services that depend on it, and its edit history |
 | `PATCH /api/services/{name}` | Header `X-Approver-Token`, body `{"editor": "name", "note": "optional", ...only the fields to change}`. **422** says which value is wrong |
 | `GET /api/sla` | Per service: uptime for 24 h and 7 days (measured, up, down and no-data seconds), fix times, status and what it is based on. Cached for 30 s |
+| `GET /api/resources` | Phase 10, **advice only**: per service, CPU and memory (24 h and 7 days), limits, suggested limits, result, reason, risk, lines to copy, a 24-hour chart; the total that could be saved; the last collection (or its error). Cached for one minute. There is **no** endpoint that changes a limit |
 
 A missing reading is `null`, never `0`. Every error has the same format:
 
@@ -1718,9 +1827,11 @@ real connection to a closed port to prove the "database down" messages.
 | `test_cmdb.py` | Phase 9: services.yml lists every compose service (demo versions as one), first-start seeding, edits refused without or with a wrong token (and nothing recorded), edits saved and written to the events table, bad edits and dependency loops refused, **edits kept after a restart**, a service added to the file later, a broken file, and incidents linked to their service |
 | `test_sla.py` | Phase 9: **uptime with gaps**, **no data** (not 0%), part-minutes, **a deployment switch** that is not downtime, v3-broken not counted as up, status thresholds, **fix time** met/missed, **open incidents** within / close to / past target, the SLA API with fake Prometheus scrapes, Prometheus down (no numbers), an edited target, and the SLA section of period and incident reports (data, PDF, CSV) |
 
+| `test_resources.py` | Phase 10: **the CPU calculation** (as `docker stats` does it), **memory without cache** (cgroup v2 and v1; shared memory stays counted), **no limit set** (not the machine's memory), **a stopped container** (no row, never 0), only CMDB containers read, parallel reading, **too little data**, **SIMULATED FAULT samples left out** and counted, **each result type**, more headroom for high importance, memory never below the highest seen, demo versions not added together, **the proxy refusing**, **Docker down**, 7-day deletion from this table only, nothing ever changed in Docker, and the report section (data, PDF, CSV) |
+
 With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
 `requirements-dev.txt`). Phase 7 result: **363 passed**; Phase 9 result:
-**431 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
+**431 passed**; Phase 10 result: **466 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
 
 The unit tests need Python 3.11+ on the computer, once:
 `cd backend; python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt`.
@@ -1771,6 +1882,10 @@ backend/
       catalog.py                  What a valid service is; which service an incident is on
       sla.py                      Uptime from Prometheus scrapes, fix times, status (pure functions)
       service.py                  Seed from services.yml, list, edit, the SLA table
+    resources/                    Phase 10: resource advice (ADVICE ONLY)
+      stats.py                    Docker's answers -> CPU cores, memory without cache, limits
+      advice.py                   Figures, suggested limits, results, reasons (pure functions)
+      service.py                  The once-a-minute collector and the advice table
     deployment/                   Phase 5 machinery
       versions.py                 The ALLOWLIST of versions, images, containers, ports
       checks.py                   The pre-checks (pure function, plain-English reasons)
@@ -2018,6 +2133,26 @@ without the fix):
 - **Phase 9: the scrape interval (5 s) is written in two places**,
   `prometheus.yml.template` and `SCRAPE_INTERVAL_SECONDS` in
   [backend/app/cmdb/sla.py](backend/app/cmdb/sla.py). Change both together.
+- **Phase 10: advice needs 2 hours of samples first.** Right after Phase 10
+  was installed every service was "not enough data", with 0.12 h measured. No
+  suggestion in this repository's documents comes from real advice yet.
+- **Phase 10: 7 days on a laptop is not a year.** The 95th percentile only
+  knows the times the laptop was on. A busy time that was never measured can
+  still hit a limit made smaller from this advice: that is why it is advice
+  only, with a risk for each change.
+- **Phase 10: one stats reading covers about 1 second a minute.** CPU is a
+  sample, not an average over the minute. Short bursts (postgres, the backend)
+  can be missed or caught, which is why the 95th percentile and the highest are
+  shown, not only the average.
+- **Phase 10: fault samples are recognised only through incidents.** A
+  SIMULATED FAULT that never opened a `container_cpu` incident (a slow fault
+  fixed early, or host load from `scripts/demo-load.ps1`) stays in the figures.
+- **Phase 10: limits are per container.** demo-app's limits are shared by its
+  three versions (`x-demo-version`), so a suggestion for demo-app changes all
+  three. "Could be saved" counts each service once.
+- **Phase 10: Docker's own CPU for answering the stats calls** (inside Docker
+  Desktop's VM) was not measured. Only the backend's side was: about 0.19% of
+  one core.
 
 The older per-phase limitations below still apply.
 
@@ -2239,7 +2374,8 @@ section, on the page, in the PDF and in the CSV.
 | 6 | Reporting: incident, daily and custom reports, PDF and CSV | Done |
 | 7 | Integration, one-command start, end-to-end and failure tests, demo scripts, documentation | Done |
 | 8 | Early warning for containers (trend line), SIMULATED SLOW FAULT | Done |
-| 9 | CMDB (list of services) and SLA tracking (uptime, fix time) | Done (this version) |
+| 9 | CMDB (list of services) and SLA tracking (uptime, fix time) | Done |
+| 10 | Resource optimization advice (CPU and memory per service, suggested limits; advice only) | Done (this version) |
 
 Every agent is now real. Each phase replaced a stub with a real agent that has
 the same `run(state)` method, so the graph, the routing and the database never

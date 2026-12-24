@@ -334,6 +334,35 @@ class Service(Base):
     updated_by: Mapped[str | None] = mapped_column(String(64))
 
 
+class ResourceSample(Base):
+    """One reading of one container's CPU and memory, about once a minute (Phase 10).
+
+    Only containers of services in the CMDB are read. A container that is not
+    running has NO row for that minute: a stopped container is never saved as
+    0% CPU. Rows older than RESOURCE_RETENTION_DAYS (7) are deleted, from this
+    table only.
+
+    The limits are what Docker has set for the container. NULL = no limit set
+    (Docker would report the whole machine's memory, which is not a limit).
+    """
+
+    __tablename__ = "resource_samples"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    service: Mapped[str] = mapped_column(String(64))  # CMDB name, e.g. demo-app
+    container: Mapped[str] = mapped_column(String(128))  # e.g. synagents-demo-v1
+    # CPU in cores (1.0 = one whole core), over the ~1 second Docker measured.
+    # NULL = Docker gave no earlier reading to compare with, so no CPU figure.
+    cpu_cores: Mapped[float | None] = mapped_column(Float)
+    # Memory in use WITHOUT the file cache (like "docker stats" shows), bytes.
+    memory_bytes: Mapped[float | None] = mapped_column(Float)
+    cpu_limit_cores: Mapped[float | None] = mapped_column(Float)
+    memory_limit_bytes: Mapped[float | None] = mapped_column(Float)
+
+    __table_args__ = (Index("ix_resource_samples_service_taken", "service", "taken_at"),)
+
+
 class Report(Base):
     """One generated report (Phase 6). Its numbers are frozen in `data`.
 

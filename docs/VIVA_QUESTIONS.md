@@ -192,10 +192,51 @@ The status is judged on 7 days and needs at least 10% of it measured. On
 because the laptop was off most of the week. We show that honestly instead of
 calling it 100%.
 
+### Resource advice (Phase 10)
+
+**P10.1. Does the system change container limits by itself?**
+No. It is advice only. The backend never changes a limit or
+docker-compose.yml, and the API has no endpoint that could. Each suggestion
+ends with the `cpus:` / `mem_limit:` lines a person could copy in by hand.
+
+**P10.2. Where do the numbers come from?**
+Once a minute the backend asks Docker, through the existing socket proxy, for
+each running container of a CMDB service: its details (limits) and one
+`stats?stream=false` reading. All three calls are read-only and were already
+allowed by `CONTAINERS: 1`, so the proxy got no new permission. The containers
+are read in parallel in their own background task, so the 15-second
+orchestrator run never waits.
+
+**P10.3. Why not use the memory number Docker reports directly?**
+Two reasons. First, it includes the file cache, which the kernel gives back
+when needed, so we subtract it. We keep shared memory, though: PostgreSQL's
+shared buffers are counted as "file" but cannot be given back. When we checked
+live, postgres had 29.7 MiB of shared memory inside its 41.1 MiB of "file".
+Second, with no limit set, Docker reports the whole machine's memory as the
+"limit", so we read the limit from the container's settings and show "no limit
+set".
+
+**P10.4. How is the suggested limit worked out?**
+The 95th percentile plus 30% headroom (50% for high-importance services),
+rounded up, and for memory never below the highest value seen. It needs at
+least 2 hours of samples; with less the answer is "not enough data".
+
+**P10.5. How do you keep the SIMULATED FAULT from spoiling the advice?**
+Samples of a container taken while a `container_cpu` incident was open on it
+are left out, and the page says how many. A fault that never opened an
+incident cannot be recognised and stays in. That is a stated limitation.
+
+**P10.6. Did you check the numbers against Docker?**
+Yes, against `docker stats --no-stream` on 2026-12-24. demo-v1 gave CPU 0.03%
+against 0.02% and memory 31.48 against 31.62 MiB. Postgres memory was 48.25
+against 49.27 MiB; docker also counts the active file cache. The collector
+itself costs about 113-116 ms of CPU per collection, which is about 0.19% of one
+core.
+
 ### Testing and engineering
 
 **23. How did you test it?**
-431 backend unit tests in Phase 9 (363 in Phase 7) (pytest, with fake Prometheus, Docker and SQLite), 5
+466 backend unit tests in Phase 10 (431 in Phase 9, 363 in Phase 7) (pytest, with fake Prometheus, Docker and SQLite), 5
 dashboard tests, and in Phase 7 end-to-end tests on the running stack
 ([scripts/e2e_check.py](../scripts/e2e_check.py)), failure tests, a headless
 browser check of every tab for console errors, and a clean install in a

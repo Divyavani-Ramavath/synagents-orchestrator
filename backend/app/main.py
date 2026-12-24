@@ -41,6 +41,8 @@ from .remediation.service import RemediationError, RemediationService, build_fro
 from .reporting import export
 from .reporting.service import ReportError, ReportingService
 from .reporting.service import build_from_config as build_reporting
+from .resources.service import ResourceService
+from .resources.service import build_from_config as build_resources
 
 
 @asynccontextmanager
@@ -69,7 +71,11 @@ async def lifespan(app: FastAPI):
         app.state.cmdb = build_cmdb(app.state.db, app.state.agent.prometheus)
         # Phase 6: reports are made from the same database (Phase 9: plus the
         # SLA section, whose uptime comes from Prometheus through the CMDB).
-        app.state.reporting = build_reporting(app.state.db, cmdb=app.state.cmdb)
+        # Phase 10: the resource collector (advice only). Its own background
+        # task, so the orchestrator never waits for it.
+        app.state.resources = build_resources(app.state.db, app.state.cmdb)
+        app.state.reporting = build_reporting(app.state.db, cmdb=app.state.cmdb,
+                                              resource_rules=app.state.resources.rules)
         app.state.orchestrator = OrchestratorService(
             app.state.agent,
             app.state.db,
@@ -86,7 +92,9 @@ async def lifespan(app: FastAPI):
         # The backend starts even if PostgreSQL is down. The orchestrator then
         # reports the failure on every run, and recovers once the database is up.
         app.state.orchestrator.start(enabled=config.SCHEDULER_ENABLED)
+        app.state.resources.start()  # Phase 10: its own task, every minute
         yield
+        await app.state.resources.stop()
         await app.state.orchestrator.stop()
         app.state.db.close()
 
@@ -142,6 +150,13 @@ def get_cmdb(request: Request) -> CmdbService:
 
 
 Cmdb = Annotated[CmdbService, Depends(get_cmdb)]
+
+
+def get_resources(request: Request) -> ResourceService:
+    return request.app.state.resources
+
+
+Resources = Annotated[ResourceService, Depends(get_resources)]
 
 # HTTP status for each error code. Anything not listed is 503 (unavailable).
 ERROR_STATUS = {"prometheus_bad_response": 502, "prometheus_timeout": 504}
@@ -664,3 +679,14 @@ async def edit_service(name: str, body: ServiceEdit, cmdb: Cmdb) -> dict:
 async def sla_overview(cmdb: Cmdb) -> dict:
     """Uptime (24 h and 7 days, from Prometheus), fix times and status per service."""
     return await cmdb.overview()
+
+
+# --- Resource advice (Phase 10) ------------------------------------------------------
+#
+# ADVICE ONLY. There is no endpoint that changes a limit, on purpose.
+
+
+@app.get("/api/resources")
+async def resource_advice(resources: Resources) -> dict:
+    """CPU and memory per CMDB service (24 h and 7 days), and the suggested limits."""
+    return await resources.overview()
