@@ -13,6 +13,11 @@ approves every action that changes something.**
 | Deployment | Deploys a new version of a demo app after approval, health-checks it, rolls back by itself if it fails |
 | Reporting | Writes incident, daily and custom reports from the database, as PDF and CSV |
 
+Phase 9 adds a small **CMDB** (the list of services, who owns them and what
+they depend on) and **SLA tracking**: uptime measured from Prometheus, and the
+time each incident took to fix, against each service's targets. See
+[Services and SLA](#services-and-sla-phase-9).
+
 ![The dashboard](docs/screenshots/01-monitor.png)
 
 ## Quick start (Windows, Docker Desktop)
@@ -726,6 +731,109 @@ report (summary, SIMULATED notes, every section, the incident timeline, a
 chart, and the recommendations with their evidence), and the agent graph,
 where the **Reporting** box pulses while a report is being generated.
 
+## Services and SLA (Phase 9)
+
+### The CMDB
+
+The `services` table lists the 9 services of this project: the 8 services
+of [docker-compose.yml](docker-compose.yml), with **demo-v1, demo-v2 and
+demo-v3-broken counted as ONE service, `demo-app`**, plus `docker-host` (the
+machine itself, which host incidents belong to). For each: what it maps to,
+type, owner, importance (low/medium/high), depends_on, uptime target, and
+fix-time targets in minutes for critical and for warning incidents.
+
+- **Filled from [backend/services.yml](backend/services.yml) on first start.**
+  A service whose name is already in the table is never read from the file
+  again, so **an edit made later survives every restart and rebuild**. A
+  service added to the file later is added; a broken file is refused with the
+  reason (`seed_error`) and the services already stored keep working.
+- **Owner is "not set"** for every service until someone sets it. The targets
+  in the file are starting values for a laptop demo, not measurements.
+- **Editing needs the approver token** (the same `require_approver` check as
+  approving a fix), and every edit writes an `events` row (source `cmdb`) with
+  who changed which field, from what, to what. A bad value (unknown
+  dependency, a dependency loop, an uptime target over 100 ...) is refused
+  with HTTP 422 and nothing is saved.
+- **Incidents are linked to a service** by fixed rules: `cpu`, `memory` and
+  `disk` -> `docker-host`; `container_cpu` -> `demo-app`; a failed rollback
+  (metric `deployment`, on a demo container) -> `demo-app`. Anything else has
+  no service; nothing is guessed. The link is worked out when an incident is
+  read, so the `incidents` table did not change.
+
+### What is measured, and what is counted as down
+
+**Uptime is measured only for the services Prometheus really scrapes:**
+`node-exporter` (job `node`), `prometheus` (job `prometheus`) and `demo-app`
+(job `containers`). The other six are shown as **not measured**, never as
+100% or 0%.
+
+For every minute, the backend asks Prometheus two questions about the
+service's scrape target(s): how many scrapes were made
+(`count_over_time(up[1m])`) and how many succeeded (`sum_over_time(up[1m])`).
+Prometheus scrapes every 5 seconds, so a full minute has 12.
+
+| Kind of time | When | Counted as |
+|---|---|---|
+| **up** | Prometheus scraped the target and it answered | uptime |
+| **down** | Prometheus was running and scraped the target, but it did **not** answer | downtime |
+| **no data** | no scrape at all: this computer, Docker Desktop or Prometheus was off, or Prometheus had not kept data that far back (it keeps 7 days) | **neither**. It only lowers the *measured* share, which is always shown next to the uptime |
+
+uptime % = up seconds / measured seconds. A plain `up` query was not used: it
+fills a gap with the last value for up to 5 minutes, which would count a
+Prometheus outage as uptime.
+
+**demo-app is up in a minute when a healthy version (v1 or v2) answered.** A
+normal deployment starts the new version *before* it stops the old one, so a
+switch is not downtime; two versions answering at once still count as one
+minute. **v3-broken is not counted as up**: it is built with a failing
+`/health` (SIMULATED FAULT), so its `/metrics` answering does not mean the app
+works. Down for demo-app therefore means: Prometheus was running, and neither
+v1 nor v2 answered (for example, the live version was stopped or restarting).
+
+`prometheus` measures itself, so it can only ever see itself up: while it is
+down nothing is recorded, which is **no data**, not downtime.
+
+### Fix time and status
+
+**Fix time = resolved_at - opened_at**, compared with the service's target for
+the incident's severity. An incident that is still open is judged by how long
+it has been open: *open, within target*, *close to target* (80% or more of the
+target used) or *past target*. The SLA page judges incidents opened in the last
+7 days plus every incident still open, however old.
+
+| Status | When |
+|---|---|
+| **breached** | 7-day uptime below its target, or a fix that missed its target, or an open incident past its target |
+| **at risk** | uptime still on target but 80% or more of the allowed downtime used (target 99% allows 1% down; at risk from 0.8%), or an open incident at 80% or more of its target |
+| **met** | everything that was measured is within target |
+| **not enough data** | nothing to judge: uptime not measured (or less than 10% of the 7 days measured) and no incidents |
+
+The page says what each status is based on, for example "fix times only
+(uptime not measured)".
+
+### Checked by hand (on the running stack, 2026-12-24)
+
+| What | From the SLA API | By hand |
+|---|---|---|
+| node-exporter uptime, 7 days to 12:56 UTC | 52,560 s measured, 52,555 s up, 5 s down; 8.69% measured; 99.99% | One instant query over the whole window: `count_over_time(up{job="node"}[604800s])` = 10,512 scrapes and `sum_over_time(...)` = 10,511. 10,512 x 5 s = 52,560 s; 10,511 x 5 s = 52,555 s; 52,560 / 604,800 = 8.69%; 10,511 / 10,512 = 99.990% |
+| Fix time of incident #3 (cpu, critical, docker-host) | 29,135.8 s, target 15 min, **missed** | `EXTRACT(EPOCH FROM resolved_at - opened_at)` in PostgreSQL = 29,135.819 s (17:29:44.782 on 21 Dec to 01:35:20.601 on 22 Dec = 8 h 5 min 35.8 s) |
+
+### The Services & SLA page and the reports
+
+The **Services & SLA** tab shows the SLA table (status, uptime for 24 hours
+and 7 days with the measured share, fix times), the dependencies, and the
+details of one service: what it depends on and what needs it, how its uptime
+is measured, its incidents with their fix times, its edit history, and an
+**Edit** form that saves through the usual approver form (name, token, note).
+The incidents table on the Orchestrator page shows each incident's service
+and its importance.
+
+Daily and custom **reports** have a "Service levels (SLA)" section (also in
+the PDF and CSV): uptime over the report's period and the fix times of the
+incidents that opened in it. An incident report says the incident's service
+and its fix time against the target. Report periods longer than about a week
+use 5-minute slots, so Prometheus is never asked for more than 10,800 points.
+
 ## Database tables
 
 Created automatically by the backend the first time it connects (SQLAlchemy
@@ -746,6 +854,7 @@ table (`incidents.target`); `Database.ensure_schema` adds it with one
 | `deployments` (Phase 5) | id, app, kind (`deploy`/`rollback`), from_version, to_version, status, requested_by, reason, approver, decision_note, prechecks (JSON), health_results (JSON, one entry per health check), metrics (JSON), rollback_reason, error, incident_id, requested_at, expires_at, decided_at, deploy_started_at, verify_started_at, rollback_started_at, finished_at. A partial unique index allows **one active deployment per app**. Rows are never deleted |
 | `remediation_actions` (Phase 4) | id, source (`incident`/`predicted`), incident_id, metric, playbook_id, action, target, read_only, reason, risk, expected_effect, attempt, recover_below, dry_run, status, approver, decision_note, proposed_at, expires_at, decided_at, started_at, executed_at, finished_at, metrics_before, metrics_after (JSON), result (JSON), verification (JSON), error. **Rows are never deleted: this is the audit trail** |
 | `reports` (Phase 6) | id, **type** (`incident`/`daily`/`custom`), period_start, period_end, timezone, incident_id, trigger (`incident_resolved`/`schedule`/`manual`), requested_by, **status** (`generating`/`ready`/`failed`), title, **summary**, **data** (JSON: every section, the series for the charts, the recommendations), dedup_key (**UNIQUE**: prevents duplicates), **created_at**, finished_at, **error** |
+| `services` (Phase 9) | id, name (**UNIQUE**), maps_to, **type**, owner, importance, depends_on (JSON list of names), uptime_target_percent, fix_target_critical_minutes, fix_target_warning_minutes, notes, created_at, updated_at, updated_by. Added from `services.yml` only when the name is new; rows are edited, never deleted. A new table: no existing table was changed |
 | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow (remediation and deployment) |
 
 A missing reading is stored as `NULL`, never as 0. No snapshot is written when
@@ -1402,6 +1511,10 @@ seconds a **critical** incident opens and the path becomes
 | `POST /api/deployments/rollback` | Same header, body `{"requested_by": "name", "reason": "optional"}`. Creates a rollback request to the previous version, which also needs approval |
 | `POST /api/deployments/{id}/approve` | Same header, body `{"approver": "name", "note": "optional"}`. Deploys and verifies after replying |
 | `POST /api/deployments/{id}/reject` | Same header and body. Nothing is deployed |
+| `GET /api/services` | Every service in the CMDB, plus `seed_error` if services.yml was refused (Phase 9) |
+| `GET /api/services/{name}` | One service, the services that depend on it, and its edit history |
+| `PATCH /api/services/{name}` | Header `X-Approver-Token`, body `{"editor": "name", "note": "optional", ...only the fields to change}`. **422** says which value is wrong |
+| `GET /api/sla` | Per service: uptime for 24 h and 7 days (measured, up, down and no-data seconds), fix times, status and what it is based on. Cached for 30 s |
 
 A missing reading is `null`, never `0`. Every error has the same format:
 
@@ -1434,6 +1547,8 @@ A missing reading is `null`, never `0`. Every error has the same format:
 | `action_not_found` | 404 | No remediation action with that id |
 | `deployment_not_found` | 404 | No deployment with that id |
 | `deployment_blocked` | 409 | A deployment pre-check failed. `reasons` says why in plain English, `checks` lists every check |
+| `service_not_found` | 404 | No service with that name in the CMDB |
+| `invalid_service_edit` | 422 | A service edit that is not allowed: unknown dependency, a loop, a target out of range, an unknown field |
 | `invalid_report_request` | 422 | A report request that cannot be made: end before start, a range over 31 days, a period that has not started, a missing date or incident id |
 | `report_not_found` | 404 | No report with that id |
 | `incident_not_found` | 404 | An incident report was asked for an incident that does not exist |
@@ -1600,10 +1715,12 @@ real connection to a closed port to prove the "database down" messages.
 
 | `test_deployment_reconcile.py` | Phase 7: after `docker compose up` starts every version, the backend keeps the right one (fresh install, last success, after a rollback), and does nothing during a deployment, after a failed rollback, or with Docker down |
 | `test_demo_app.py` | Phase 7: the demo app stops at once on `docker stop`, and stopping the SIMULATED FAULT really stops its workers |
+| `test_cmdb.py` | Phase 9: services.yml lists every compose service (demo versions as one), first-start seeding, edits refused without or with a wrong token (and nothing recorded), edits saved and written to the events table, bad edits and dependency loops refused, **edits kept after a restart**, a service added to the file later, a broken file, and incidents linked to their service |
+| `test_sla.py` | Phase 9: **uptime with gaps**, **no data** (not 0%), part-minutes, **a deployment switch** that is not downtime, v3-broken not counted as up, status thresholds, **fix time** met/missed, **open incidents** within / close to / past target, the SLA API with fake Prometheus scrapes, Prometheus down (no numbers), an edited target, and the SLA section of period and incident reports (data, PDF, CSV) |
 
 With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
-`requirements-dev.txt`). Phase 7 result: **363 passed** (see
-[TEST_REPORT.md](TEST_REPORT.md)).
+`requirements-dev.txt`). Phase 7 result: **363 passed**; Phase 9 result:
+**431 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
 
 The unit tests need Python 3.11+ on the computer, once:
 `cd backend; python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt`.
@@ -1650,6 +1767,10 @@ backend/
       remediation_agent.py        Phase 4 Remediation Agent (real): decides and proposes
       deployment_agent.py         Phase 5 Deployment Agent (real): the graph's deploy node
       reporting_agent.py          Phase 6 Reporting Agent (real): the graph's report node
+    cmdb/                         Phase 9: the CMDB and SLA tracking
+      catalog.py                  What a valid service is; which service an incident is on
+      sla.py                      Uptime from Prometheus scrapes, fix times, status (pure functions)
+      service.py                  Seed from services.yml, list, edit, the SLA table
     deployment/                   Phase 5 machinery
       versions.py                 The ALLOWLIST of versions, images, containers, ports
       checks.py                   The pre-checks (pure function, plain-English reasons)
@@ -1880,6 +2001,23 @@ without the fix):
   are real and measured.
 - **No HTTPS and no login** on the dashboard: everything is bound to
   `127.0.0.1` and meant for one computer.
+- **Phase 9: only 3 of the 9 services have measured uptime** (node-exporter,
+  prometheus, demo-app). The backend, frontend, PostgreSQL, Grafana and
+  socket-proxy are not scraped by Prometheus, so they are "not measured";
+  their status can only come from fix times. `docker-host` is never measured:
+  when the host is off, nothing runs to measure it.
+- **Phase 9: on a laptop, most of 7 days is "no data"** (on 2026-12-24 only
+  8.69% of the last 7 days was measured for node-exporter), so the 7-day
+  status is often "not enough data" (under 10% measured) even when the
+  24-hour uptime is known. This is the honest answer, not a fault.
+- **Phase 9: "up" means Prometheus could scrape the target**, not that every
+  page of the service works. For demo-app it is v1's or v2's `/metrics`.
+- **Phase 9: uptime is limited to what Prometheus keeps** (7 days,
+  `--storage.tsdb.retention.time=7d`): an older report period is "no data".
+  It is not copied into PostgreSQL.
+- **Phase 9: the scrape interval (5 s) is written in two places**,
+  `prometheus.yml.template` and `SCRAPE_INTERVAL_SECONDS` in
+  [backend/app/cmdb/sla.py](backend/app/cmdb/sla.py). Change both together.
 
 The older per-phase limitations below still apply.
 
@@ -2099,7 +2237,9 @@ section, on the page, in the PDF and in the CSV.
 | 4 | Remediation, with human approval | Done |
 | 5 | Deployment, with approval, verification and rollback | Done |
 | 6 | Reporting: incident, daily and custom reports, PDF and CSV | Done |
-| 7 | Integration, one-command start, end-to-end and failure tests, demo scripts, documentation | Done (this version) |
+| 7 | Integration, one-command start, end-to-end and failure tests, demo scripts, documentation | Done |
+| 8 | Early warning for containers (trend line), SIMULATED SLOW FAULT | Done |
+| 9 | CMDB (list of services) and SLA tracking (uptime, fix time) | Done (this version) |
 
 Every agent is now real. Each phase replaced a stub with a real agent that has
 the same `run(state)` method, so the graph, the routing and the database never

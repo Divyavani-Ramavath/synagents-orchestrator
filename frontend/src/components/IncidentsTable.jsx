@@ -1,6 +1,7 @@
 import { formatDateTime } from '../format.js'
 
 // Open and resolved incidents, newest first. Each row is a real database row.
+// Phase 9: the service each one is on (from the CMDB) and that service's importance.
 export default function IncidentsTable({ incidents }) {
   if (incidents.length === 0) {
     return <p className="empty-text">No incidents have been recorded yet.</p>
@@ -14,6 +15,7 @@ export default function IncidentsTable({ incidents }) {
             <th>Status</th>
             <th>Severity</th>
             <th>Metric</th>
+            <th>Service</th>
             <th className="num">Value</th>
             <th className="num">Limit</th>
             <th>Opened</th>
@@ -30,7 +32,17 @@ export default function IncidentsTable({ incidents }) {
               <td>
                 <span className={`badge badge-${i.severity}`}>{i.severity}</span>
               </td>
-              <td>{i.metric}</td>
+              <td>{i.metric}{i.target ? ` (${i.target})` : ''}</td>
+              <td>
+                {i.service ? (
+                  <>
+                    {i.service}{' '}
+                    <span className={`badge badge-importance-${i.service_importance}`}>
+                      {i.service_importance}
+                    </span>
+                  </>
+                ) : <span className="muted">no service</span>}
+              </td>
               <td className="num">{i.value.toFixed(1)}%</td>
               <td className="num">{i.threshold}%</td>
               <td>{formatDateTime(i.opened_at)}</td>

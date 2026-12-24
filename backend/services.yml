@@ -1,0 +1,131 @@
+# The CMDB seed (Phase 9): the services of this project, one per entry.
+#
+# This file is read when the backend starts, and ONLY services whose name is
+# not in the database yet are added. A service that is already there is never
+# changed from this file, so an edit made on the "Services & SLA" page (or
+# with PUT /api/services/{name}) survives every restart and rebuild. To change
+# a service after its first start, edit it there, not here.
+#
+# Fields
+#   name                          unique; how incidents and reports refer to it
+#   maps_to                       the Docker Compose service(s) or the host it is
+#   type                          host | application | monitoring | database |
+#                                 security | dashboard
+#   owner                         who to call; "not set" until someone is named
+#   importance                    low | medium | high
+#   depends_on                    names of other services in this file
+#   uptime_target_percent         the uptime promised over a period, e.g. 99.0
+#   fix_target_critical_minutes   a critical incident should be fixed within this
+#   fix_target_warning_minutes    a warning incident should be fixed within this
+#   notes                         plain text
+#
+# The targets below are starting values for a laptop demo, not measurements.
+# Only node-exporter, prometheus and demo-app have their uptime MEASURED (they
+# are the ones Prometheus scrapes); see "Services and SLA" in the README.
+
+services:
+  - name: docker-host
+    maps_to: "Docker Desktop's Linux VM (the machine node-exporter reads)"
+    type: host
+    owner: not set
+    importance: high
+    depends_on: []
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 15
+    fix_target_warning_minutes: 60
+    notes: >-
+      Host CPU, memory and disk incidents belong here. Its uptime is not
+      measured: when the host is off, nothing is running to measure it.
+
+  - name: node-exporter
+    maps_to: "node-exporter"
+    type: monitoring
+    owner: not set
+    importance: medium
+    depends_on: [docker-host]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 30
+    fix_target_warning_minutes: 120
+    notes: Reads the host's CPU, memory, disk and network for Prometheus (job "node").
+
+  - name: prometheus
+    maps_to: "prometheus"
+    type: monitoring
+    owner: not set
+    importance: high
+    depends_on: [docker-host, node-exporter]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 15
+    fix_target_warning_minutes: 60
+    notes: >-
+      Collects every metric. It measures itself (job "prometheus"), so it can
+      only ever see itself up: while it is down there is no data at all.
+
+  - name: grafana
+    maps_to: "grafana"
+    type: dashboard
+    owner: not set
+    importance: low
+    depends_on: [prometheus]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 60
+    fix_target_warning_minutes: 240
+    notes: Extra dashboards. Not scraped by Prometheus.
+
+  - name: postgres
+    maps_to: "postgres"
+    type: database
+    owner: not set
+    importance: high
+    depends_on: [docker-host]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 15
+    fix_target_warning_minutes: 60
+    notes: Stores incidents, events, actions, deployments, reports and this CMDB. Not scraped by Prometheus.
+
+  - name: socket-proxy
+    maps_to: "socket-proxy"
+    type: security
+    owner: not set
+    importance: medium
+    depends_on: [docker-host]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 30
+    fix_target_warning_minutes: 120
+    notes: The backend's only way to Docker (start, stop, restart, read). Not scraped by Prometheus.
+
+  - name: backend
+    maps_to: "backend"
+    type: application
+    owner: not set
+    importance: high
+    depends_on: [postgres, prometheus, socket-proxy]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 15
+    fix_target_warning_minutes: 60
+    notes: FastAPI and the LangGraph orchestrator with its agents. Not scraped by Prometheus (no /metrics).
+
+  - name: frontend
+    maps_to: "frontend"
+    type: dashboard
+    owner: not set
+    importance: medium
+    depends_on: [backend]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 30
+    fix_target_warning_minutes: 120
+    notes: The React dashboard (nginx). Not scraped by Prometheus.
+
+  - name: demo-app
+    maps_to: "demo-v1, demo-v2, demo-v3-broken (one service; one version is live at a time)"
+    type: application
+    owner: not set
+    importance: high
+    depends_on: [docker-host]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 15
+    fix_target_warning_minutes: 60
+    notes: >-
+      The app the agents look after. Up when a healthy version (v1 or v2)
+      answers Prometheus. container_cpu incidents belong here. Its load comes
+      from the SIMULATED FAULT buttons.

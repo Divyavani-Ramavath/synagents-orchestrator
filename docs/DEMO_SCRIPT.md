@@ -170,6 +170,24 @@ simulated parts are labelled SIMULATED."*
 fix is verified), generate a **custom** report for the last hour with the
 form.
 
+### Optional: Services & SLA (about 1 extra minute)
+
+**Click:** the **Services & SLA** tab.
+
+*"This is our list of services, the CMDB, with each one's owner, importance and
+dependencies, and whether it met its targets."* Point at:
+
+1. The **uptime** column. *"Measured from Prometheus scrapes. The small text
+   says how much of the period was really measured. The rest is 'no data',
+   because the laptop was off, and we never count it as up or down."*
+2. A service with **not measured**. *"Prometheus doesn't scrape this one, so we
+   don't invent a number."*
+3. **Fix times**: met, missed and open incidents against the target.
+4. **Click a service** to see its dependencies and edit history. The edit form
+   needs the approver token, like approvals do.
+
+The newest incident report also has a **Service level (SLA)** section.
+
 ## 7. Resilience and close (9:00 - 10:00)
 
 *"We tested failures: Prometheus stopped, the database stopped, the backend

@@ -1092,3 +1092,58 @@ a.button.primary {
     gap: 0;
   }
 }
+
+/* ---- Phase 9: Services & SLA ---- */
+.badge-sla-met { border-color: var(--good); color: var(--good); }
+.badge-sla-at-risk,
+.badge-sla-close-to-target { border-color: var(--warning); }
+.badge-sla-breached,
+.badge-sla-missed,
+.badge-sla-past-target { border-color: var(--critical); color: var(--critical); }
+.badge-sla-not-enough-data,
+.badge-sla-open-within-target { border-style: dashed; color: var(--text-secondary); }
+.badge-importance-high { border-color: var(--critical); }
+.badge-importance-medium { border-color: var(--warning); }
+.badge-importance-low { border-style: dashed; }
+.small { font-size: 0.8rem; }
+.row-selected td { background: var(--page); }
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--series-1);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.dependency-list {
+  display: grid;
+  gap: 2px;
+  padding-left: 1.2rem;
+}
+.service-edit {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+.service-edit select {
+  padding: 6px 8px;
+  border: 1px solid var(--axis);
+  border-radius: 4px;
+  background: var(--page);
+  color: var(--text-primary);
+  font: inherit;
+}
+.depends-on {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+.depends-on > span { width: 100%; }
+.confirm label.inline-check {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}

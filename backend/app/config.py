@@ -95,6 +95,11 @@ PLAYBOOK_PATH = Path(os.getenv("PLAYBOOK_PATH", "playbooks.yml"))
 if not PLAYBOOK_PATH.is_absolute():
     PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / PLAYBOOK_PATH
 
+# Phase 9: the CMDB seed. Read once per service; later edits live in the database.
+SERVICES_PATH = Path(os.getenv("SERVICES_PATH", "services.yml"))
+if not SERVICES_PATH.is_absolute():
+    SERVICES_PATH = Path(__file__).resolve().parents[1] / SERVICES_PATH
+
 # The ONE folder clean_temp_files may empty. A relative path is read from the
 # project root. The demo-app container sees the same folder as /scratch.
 DEMO_TEMP_DIR = Path(os.getenv("DEMO_TEMP_DIR", "demo/scratch"))

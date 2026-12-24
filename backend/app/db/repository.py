@@ -25,6 +25,7 @@ from .models import (
     Prediction,
     RemediationAction,
     Report,
+    Service,
 )
 
 
@@ -783,3 +784,113 @@ def fail_stale_reports(session: Session, older_than: datetime, now: datetime) ->
 
 def count_generating(session: Session) -> int:
     return session.scalar(select(func.count(Report.id)).where(Report.status == "generating")) or 0
+
+
+# --- Phase 9: the CMDB (services) ----------------------------------------------
+
+# The fields a person may edit. `name` is the key and never changes.
+SERVICE_FIELDS = ("maps_to", "type", "owner", "importance", "depends_on",
+                  "uptime_target_percent", "fix_target_critical_minutes",
+                  "fix_target_warning_minutes", "notes")
+
+
+def service_to_dict(row: Service) -> dict:
+    return {
+        "name": row.name, "maps_to": row.maps_to, "type": row.service_type,
+        "owner": row.owner, "importance": row.importance,
+        "depends_on": list(row.depends_on or []),
+        "uptime_target_percent": row.uptime_target_percent,
+        "fix_target_critical_minutes": row.fix_target_critical_minutes,
+        "fix_target_warning_minutes": row.fix_target_warning_minutes,
+        "notes": row.notes, "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at), "updated_by": row.updated_by,
+    }
+
+
+def _set_service_field(row: Service, field: str, value) -> None:
+    setattr(row, "service_type" if field == "type" else field, value)
+
+
+def list_services(session: Session) -> list[dict]:
+    return [service_to_dict(r) for r in session.scalars(select(Service).order_by(Service.id))]
+
+
+def get_service(session: Session, name: str) -> dict | None:
+    row = session.scalars(select(Service).where(Service.name == name)).first()
+    return None if row is None else service_to_dict(row)
+
+
+def add_missing_services(session: Session, entries: list[dict]) -> list[str]:
+    """Add the services from services.yml that are not in the table yet.
+
+    A service that is already there is NOT touched, whatever the file says:
+    that is what keeps a person's edits after a restart. Returns the names added.
+    """
+    existing = set(session.scalars(select(Service.name)))
+    added = []
+    for entry in entries:
+        if entry["name"] in existing:
+            continue
+        row = Service(name=entry["name"], created_at=datetime.now(timezone.utc))
+        for field in SERVICE_FIELDS:
+            _set_service_field(row, field, entry[field])
+        session.add(row)
+        added.append(entry["name"])
+    if added:
+        session.add(Event(level="info", source="cmdb",
+                          message=f"CMDB: added {len(added)} service(s) from services.yml: "
+                                  f"{', '.join(added)}.", details={"added": added}))
+    return added
+
+
+def edit_service(session: Session, name: str, changes: dict, editor: str,
+                 note: str | None, now: datetime) -> dict | None:
+    """Apply `changes` to one service and record them in the events table.
+
+    Returns {"service": row, "changed": {field: {"from", "to"}}}, or None if
+    there is no such service. Fields whose new value equals the old one are not
+    counted as changed; an edit that changes nothing writes no event.
+    """
+    row = session.scalars(select(Service).where(Service.name == name)).first()
+    if row is None:
+        return None
+    before = service_to_dict(row)
+    changed = {field: {"from": before[field], "to": value}
+               for field, value in changes.items() if before[field] != value}
+    if changed:
+        for field, diff in changed.items():
+            _set_service_field(row, field, diff["to"])
+        row.updated_at, row.updated_by = now, editor
+        words = "; ".join(f"{f}: {d['from']!r} -> {d['to']!r}" for f, d in changed.items())
+        session.add(Event(created_at=now, level="info", source="cmdb",
+                          message=f"Service {name} edited by {editor}: {words}."
+                                  + (f" Note: {note}" if note else ""),
+                          details={"service": name, "editor": editor, "note": note,
+                                   "changed": changed}))
+        session.flush()
+    return {"service": service_to_dict(row), "changed": changed}
+
+
+def incidents_for_sla(session: Session, since: datetime) -> list[dict]:
+    """Incidents opened since `since`, plus every one still open (however old).
+
+    An old incident that is still open is still eating into its fix-time
+    target, so it must not drop out of the SLA view.
+    """
+    rows = session.scalars(select(Incident).where(
+        or_(Incident.opened_at >= since, Incident.status == "open")).order_by(Incident.id))
+    return [incident_to_dict(r) for r in rows]
+
+
+def service_events(session: Session, name: str, limit: int = 20) -> list[dict]:
+    """The edit history of one service, newest first (source "cmdb" events)."""
+    rows = session.scalars(select(Event).where(Event.source == "cmdb")
+                           .order_by(Event.id.desc()).limit(500))
+    out = []
+    for r in rows:
+        if (r.details or {}).get("service") == name:
+            out.append({"id": r.id, "created_at": _iso(r.created_at), "message": r.message,
+                        "details": r.details})
+            if len(out) == limit:
+                break
+    return out
