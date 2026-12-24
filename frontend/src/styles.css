@@ -1147,3 +1147,32 @@ a.button.primary {
   align-items: center;
   gap: 4px;
 }
+
+/* ---- Phase 10: Resources (advice only) ---- */
+.badge-res-about-right { border-color: var(--good); color: var(--good); }
+.badge-res-too-big { border-color: var(--warning); }
+.badge-res-too-small { border-color: var(--critical); color: var(--critical); }
+.badge-res-no-limit-set { border-color: var(--warning); border-style: dotted; }
+.badge-res-not-enough-data { border-style: dashed; color: var(--text-secondary); }
+.mini-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+.mini-chart { margin: 0; }
+.resource-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+  gap: 12px;
+}
+.compose-lines {
+  padding: 8px 10px;
+  border: 1px solid var(--axis);
+  border-radius: 4px;
+  background: var(--page);
+  font-size: 0.85rem;
+  overflow-x: auto;
+}
+@media (max-width: 560px) {
+  .resource-grid { grid-template-columns: 1fr; }
+}

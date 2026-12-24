@@ -11,6 +11,9 @@ itself refuses every API call except the few we enabled:
     ALLOW_START=1     start (Phase 5)          POST /containers/{name}/start
     IMAGES=1          read image details       GET  /images/{tag}/json
                       (Phase 5; read-only, because POST stays 0)
+    CONTAINERS=1      also: list containers    GET  /containers/json
+                      and read usage           GET  /containers/{name}/stats
+                      (Phase 10 resource advice; both read-only, no new permission)
     POST=0            everything else that changes something: create, exec,
                       delete, pull, build ... all refused with HTTP 403
 
@@ -22,6 +25,7 @@ independent wall in front of this one.
 Docker API reference: https://docs.docker.com/reference/api/engine/
 """
 
+import json
 import re
 
 import httpx
@@ -120,6 +124,24 @@ class DockerClient:
     async def image(self, tag: str) -> dict:
         """Details of one LOCAL image (its Id). Read-only: nothing is pulled."""
         return (await self._call("GET", "/images/{name}/json", tag, kind="image")).json()
+
+    async def list_project(self, project: str) -> list[dict]:
+        """Phase 10: every container of one Compose project, running or not.
+
+        Read-only (GET /containers/json), filtered by Docker itself to the
+        project's label, so other containers on this computer are never listed.
+        """
+        filters = json.dumps({"label": [f"com.docker.compose.project={project}"]})
+        response = await self._call("GET", "/containers/json", project, all=1, filters=filters)
+        return response.json()
+
+    async def stats(self, name: str) -> dict:
+        """Phase 10: one reading of CPU and memory use (read-only).
+
+        stream=false: Docker takes two readings about a second apart, so the
+        answer has both cpu_stats and precpu_stats and CPU use can be worked out.
+        """
+        return (await self._call("GET", "/containers/{name}/stats", name, stream="false")).json()
 
     async def logs(self, name: str, tail: int = 30) -> str:
         response = await self._call(

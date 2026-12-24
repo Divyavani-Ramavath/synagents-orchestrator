@@ -9,7 +9,7 @@ ORM objects (which would need an open session to read).
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..ml.risk import risk_key
@@ -25,6 +25,7 @@ from .models import (
     Prediction,
     RemediationAction,
     Report,
+    ResourceSample,
     Service,
 )
 
@@ -893,4 +894,61 @@ def service_events(session: Session, name: str, limit: int = 20) -> list[dict]:
                         "details": r.details})
             if len(out) == limit:
                 break
+    return out
+
+
+# --- Phase 10: resource samples ---------------------------------------------------
+
+
+def add_resource_samples(session: Session, rows: list[dict]) -> int:
+    """Save one collection. A stopped container is simply not in `rows`."""
+    for row in rows:
+        session.add(ResourceSample(**row))
+    return len(rows)
+
+
+def delete_old_resource_samples(session: Session, cutoff: datetime) -> int:
+    """Delete samples older than `cutoff`, from resource_samples ONLY."""
+    result = session.execute(delete(ResourceSample).where(ResourceSample.taken_at < cutoff))
+    return result.rowcount or 0
+
+
+def resource_samples(session: Session, since: datetime, until: datetime | None = None,
+                     ) -> list[dict]:
+    """Samples since `since`, oldest first, with the time as unix seconds ("t")."""
+    query = select(ResourceSample).where(ResourceSample.taken_at > since)
+    if until is not None:
+        query = query.where(ResourceSample.taken_at <= until)
+    out = []
+    for r in session.scalars(query.order_by(ResourceSample.taken_at, ResourceSample.id)):
+        taken = r.taken_at if r.taken_at.tzinfo else r.taken_at.replace(tzinfo=timezone.utc)
+        out.append({"t": taken.timestamp(), "service": r.service, "container": r.container,
+                    "cpu": r.cpu_cores, "memory": r.memory_bytes,
+                    "cpu_limit": r.cpu_limit_cores, "memory_limit": r.memory_limit_bytes})
+    return out
+
+
+def resource_sample_stats(session: Session) -> dict:
+    """How many samples are stored, and from when to when (for the page)."""
+    count, first, last = session.execute(select(
+        func.count(ResourceSample.id), func.min(ResourceSample.taken_at),
+        func.max(ResourceSample.taken_at))).one()
+    return {"stored": count or 0, "oldest": _iso(first), "newest": _iso(last)}
+
+
+def container_fault_windows(session: Session, metrics: tuple[str, ...], since: datetime,
+                            now: datetime) -> list[dict]:
+    """Incidents on a container (e.g. container_cpu from the SIMULATED FAULT) that
+    overlap [since, now]: {incident_id, container, start, end} in unix seconds.
+    An incident still open ends "now"."""
+    rows = session.scalars(select(Incident).where(
+        Incident.metric.in_(metrics), Incident.target.is_not(None),
+        or_(Incident.resolved_at.is_(None), Incident.resolved_at >= since),
+        Incident.opened_at <= now))
+    out = []
+    for r in rows:
+        start = datetime.fromisoformat(_iso(r.opened_at))
+        end = datetime.fromisoformat(_iso(r.resolved_at)) if r.resolved_at else now
+        out.append({"incident_id": r.id, "container": r.target,
+                    "start": start.timestamp(), "end": end.timestamp()})
     return out

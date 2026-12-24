@@ -9,12 +9,15 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app import config
 from app.cmdb.service import CmdbService
-from app.main import app, get_agent, get_approver_token, get_cmdb, get_db, get_orchestrator
+from app.main import (app, get_agent, get_approver_token, get_cmdb, get_db, get_orchestrator,
+                      get_resources)
 from app.deployment.service import DeploymentService, DeploySettings
 from app.ml.model_store import ModelStore
 from app.orchestrator import OrchestratorService
 from app.remediation.service import RemediationService, Settings
 from app.reporting.service import ReportingService, ReportSettings
+from app.resources.advice import Rules
+from app.resources.service import ResourceService
 
 from .fakes import FakeDemoApps, FakeDocker, FakePrometheus, sqlite_db
 
@@ -120,6 +123,19 @@ def reporting(db, cmdb):
     return make_reporting(db, cmdb=cmdb)
 
 
+def make_resources(db, docker, cmdb, clock=None, **rules):
+    """Phase 10: the resource collector over the fake Docker. Never started in
+    the background in tests: each test calls collect_once() itself."""
+    kwargs = {"clock": clock} if clock else {}
+    return ResourceService(db, docker.client(), "synagents", cmdb, rules=Rules(**rules),
+                           **kwargs)
+
+
+@pytest.fixture
+def resources(db, docker, cmdb):
+    return make_resources(db, docker, cmdb)
+
+
 @pytest.fixture
 def orchestrator(prometheus, db, store, remediation, deployment, reporting):
     return OrchestratorService(
@@ -137,12 +153,13 @@ def orchestrator(prometheus, db, store, remediation, deployment, reporting):
 
 
 @pytest.fixture(autouse=True)
-def wire_app(db, orchestrator, prometheus, cmdb):
+def wire_app(db, orchestrator, prometheus, cmdb, resources):
     """Point the FastAPI app at the test database and orchestrator."""
     app.dependency_overrides[get_agent] = prometheus.agent
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_orchestrator] = lambda: orchestrator
     app.dependency_overrides[get_cmdb] = lambda: cmdb
+    app.dependency_overrides[get_resources] = lambda: resources
     app.dependency_overrides[get_approver_token] = lambda: APPROVER_TOKEN
     yield
     app.dependency_overrides.clear()

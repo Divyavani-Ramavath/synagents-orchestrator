@@ -188,6 +188,25 @@ dependencies, and whether it met its targets."* Point at:
 
 The newest incident report also has a **Service level (SLA)** section.
 
+### Optional: Resources (about 1 extra minute)
+
+Needs at least 2 hours of collected samples, so start the stack well before
+the audience arrives. With less, every row honestly says "not enough data";
+show that instead and explain why.
+
+**Click:** the **Resources** tab.
+
+1. Point at the notice. *"Advice only. Nothing is changed automatically. The
+   backend only reads CPU and memory through the same locked-down socket
+   proxy."*
+2. The table. *"Average, 95th percentile and highest, for 24 hours and 7 days,
+   and how much of that was really measured. A stopped version has no sample,
+   never a zero."*
+3. **Click a service.** Read its reason and risk. *"If I agreed, I would copy
+   these lines into docker-compose.yml myself."*
+4. Point at **Could be saved** and at the small charts, which show one line per
+   container with the limit as a dashed line.
+
 ## 7. Resilience and close (9:00 - 10:00)
 
 *"We tested failures: Prometheus stopped, the database stopped, the backend

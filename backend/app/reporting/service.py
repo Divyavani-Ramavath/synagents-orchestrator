@@ -104,11 +104,13 @@ class ReportSettings:
 
 class ReportingService:
     def __init__(self, db: Database, settings: ReportSettings | None = None, clock=utcnow,
-                 cmdb=None):
+                 cmdb=None, resource_rules=None):
         self.db = db
         # Phase 9: the CMDB, for the SLA section (uptime from Prometheus). Without
         # it the section says uptime was not fetched; nothing else changes.
         self.cmdb = cmdb
+        # Phase 10: the advice rules (headroom, minimum hours ...) for the resource section.
+        self.resource_rules = resource_rules
         self.settings = settings or ReportSettings()
         periods.zone(self.settings.timezone)  # fail at startup on a typo, not at midnight
         self.settings.daily_at = periods.parse_daily_at(self.settings.daily_at)
@@ -212,7 +214,8 @@ class ReportingService:
                 return data, builder.incident_summary(data)
             data = builder.build_period_report(session, period, now,
                                                settings.poll_interval_seconds,
-                                               settings.window_minutes, sla_input=sla_input)
+                                               settings.window_minutes, sla_input=sla_input,
+                                               resource_rules=self.resource_rules)
             return data, builder.period_summary(data)
 
         try:
@@ -348,11 +351,12 @@ def _older_than(iso: str | None, cutoff: datetime) -> bool:
     return iso is None or datetime.fromisoformat(iso) < cutoff
 
 
-def build_from_config(db: Database, cmdb=None) -> ReportingService:
+def build_from_config(db: Database, cmdb=None, resource_rules=None) -> ReportingService:
     from .. import config
 
     return ReportingService(db, ReportSettings(
         timezone=config.REPORT_TIMEZONE, daily_enabled=config.REPORT_DAILY_ENABLED,
         daily_at=config.REPORT_DAILY_AT, incident_auto=config.REPORT_INCIDENT_AUTO,
         window_minutes=config.REPORT_PREDICTION_WINDOW_MINUTES,
-        poll_interval_seconds=config.POLL_INTERVAL_SECONDS), cmdb=cmdb)
+        poll_interval_seconds=config.POLL_INTERVAL_SECONDS), cmdb=cmdb,
+        resource_rules=resource_rules)

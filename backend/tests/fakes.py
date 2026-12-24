@@ -238,6 +238,41 @@ class FakeDocker:
         self.deleted_images: set[str] = set()
         self.on_start: Callable[[str], None] | None = None
         self.on_stop: Callable[[str], None] | None = None
+        # Phase 10: MADE-UP usage per container: (CPU in cores, memory in use
+        # without cache, file cache), all bytes. Its limits are in "limits".
+        self.usage: dict[str, tuple[float, float, float]] = {}
+        self.refused: set[str] = set()  # operations the (fake) proxy answers 403, e.g. "stats"
+
+    def set_usage(self, name: str, cores: float, memory: float, cache: float = 0.0,
+                  cpu_limit: float | None = None, memory_limit: float | None = None) -> None:
+        """MADE-UP usage and limits. A limit of None = no limit set (Docker's 0)."""
+        self.usage[name] = (cores, memory, cache)
+        self.containers[name]["limits"] = {
+            "NanoCpus": int(cpu_limit * 1e9) if cpu_limit else 0,
+            "Memory": int(memory_limit) if memory_limit else 0}
+
+    def _stats(self, name: str, container: dict) -> httpx.Response:
+        """Shaped like Docker's stats?stream=false answer (cgroup v2)."""
+        if not container["running"]:
+            # Real Docker answers 200 for a stopped container, with nothing in it.
+            return httpx.Response(200, json={"name": f"/{name}", "memory_stats": {},
+                                             "cpu_stats": {"cpu_usage": {"total_usage": 0}},
+                                             "precpu_stats": {"cpu_usage": {"total_usage": 0}}})
+        cores, memory, cache = self.usage.get(name, (0.0, 0.0, 0.0))
+        online, system_delta = 4, 4_000_000_000  # 4 CPUs, 1 second apart
+        return httpx.Response(200, json={
+            "name": f"/{name}",
+            "precpu_stats": {"cpu_usage": {"total_usage": 1_000_000_000},
+                             "system_cpu_usage": 100_000_000_000, "online_cpus": online},
+            "cpu_stats": {"cpu_usage": {"total_usage": 1_000_000_000
+                                        + int(cores * system_delta / online)},
+                          "system_cpu_usage": 100_000_000_000 + system_delta,
+                          "online_cpus": online},
+            # With no limit set, real Docker reports the whole machine's memory here.
+            "memory_stats": {"usage": int(memory + cache), "limit": 8_059_691_008,
+                             "stats": {"file": int(cache), "inactive_file": int(cache / 2),
+                                       "anon": int(memory)}},
+        })
 
     def add(self, name: str, remediable: bool = True, service: str = "demo-app",
             image: str = "synagents-demo-app:latest", labels: dict | None = None,
@@ -273,6 +308,13 @@ class FakeDocker:
         if self.down:
             raise httpx.ConnectError("connection refused")
         self.calls.append((request.method, request.url.path))
+        if request.url.path == "/containers/json":  # Phase 10: the list (all=1)
+            if "list" in self.refused:
+                return httpx.Response(403, text="Forbidden by the (fake) socket proxy")
+            return httpx.Response(200, json=[
+                {"Names": [f"/{n}"], "State": "running" if c["running"] else "exited",
+                 "Labels": {"com.docker.compose.project": "synagents", **c["labels"]}}
+                for n, c in self.containers.items()])
         kind, name, operation = request.url.path.strip("/").split("/", 2)
         if kind == "images":
             # Looked up by tag (synagents-demo-app:v2) or by id (sha256:...).
@@ -293,7 +335,12 @@ class FakeDocker:
                 "State": {"Running": container["running"],
                           "Status": "running" if container["running"] else "exited",
                           "StartedAt": container["started_at"]},
+                "HostConfig": container.get("limits", {"NanoCpus": 0, "Memory": 0}),
             })
+        if request.method == "GET" and operation == "stats":
+            if "stats" in self.refused:
+                return httpx.Response(403, text="Forbidden by the (fake) socket proxy")
+            return self._stats(name, container)
         if request.method == "GET" and operation == "logs":
             text = b"SIMULATED log line\n"
             return httpx.Response(200, content=bytes([1, 0, 0, 0]) + len(text).to_bytes(4, "big") + text)
