@@ -103,10 +103,21 @@ def decide(
     approval_minutes: int,
     verify_wait_seconds: float,
     dry_run: bool,
+    below_min_risk: Rule | None = None,
 ) -> Decision:
-    """The rules, in order. Pure: no database, no Docker, so it is easy to test."""
+    """The rules, in order. Pure: no database, no Docker, so it is easy to test.
+
+    `below_min_risk` is the rule that would match if the risk were higher
+    (Playbook.below_min_risk); only looked at when `rule` is None.
+    """
     label = candidate["label"]
     if rule is None:
+        if below_min_risk is not None:
+            # Still open (risk 50 or more) but under the rule's bar: not a human's
+            # job yet. It is proposed by itself if the risk climbs back.
+            risk = round(candidate.get("risk") or 0, 1)
+            return Decision("wait", f"{label}: risk is {risk:g}, below the "
+                                    f"{below_min_risk.min_risk:g} needed to act. Watching it.")
         return Decision("human", f"No playbook rule matches {label}. Left for a human.")
 
     mine = [h for h in history
@@ -235,6 +246,7 @@ class RemediationAgent:
                     approval_minutes=settings.approval_minutes,
                     verify_wait_seconds=settings.verify_wait_seconds,
                     dry_run=settings.dry_run,
+                    below_min_risk=None if rule else playbook.below_min_risk(candidate),
                 )
             if decision.kind == "propose":
                 decision = await self._propose(decision)
@@ -281,6 +293,25 @@ class RemediationAgent:
                              "status": "completed", "details": summary}],
             "notes": notes,
         }
+
+    async def still_left_for_human(self) -> list[dict]:
+        """The "left for a human" notes whose incident or prediction is still open.
+
+        The list is rebuilt only when this agent runs, and it stops running once
+        nothing critical or predicted is open. So a closed incident would stay
+        listed for ever; here it is dropped, from the list as well.
+        """
+        current = self.left_for_human
+        if not current:
+            return []
+        still_open = await self.service.db.run(lambda s: {
+            "incident": {i["id"] for i in repository.open_incidents(s)},
+            "predicted": {p["id"] for p in repository.open_predicted_incidents(s)},
+        })
+        kept = [h for h in current if h["incident_id"] in still_open[h["source"]]]
+        if self.left_for_human is current:  # a run may have replaced it meanwhile
+            self.left_for_human = kept
+        return kept
 
     async def _propose(self, decision: Decision) -> Decision:
         """Check the target, save the proposal, start its workflow."""

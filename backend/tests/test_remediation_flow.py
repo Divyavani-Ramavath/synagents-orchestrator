@@ -136,6 +136,36 @@ def test_reject_never_runs_and_is_left_for_a_human(orchestrator, db, docker):
     assert "alice rejected" in left["message"]
 
 
+def test_left_for_a_human_is_cleared_once_its_incident_closes(orchestrator, db, prometheus):
+    """The agent stops running when nothing is open, so its own list never changes."""
+    async def scenario():
+        pending = await propose(orchestrator)
+        await orchestrator.remediation.reject(pending["id"], "alice", "not now")
+        await orchestrator.remediation.drive(pending["id"])
+        await cycle(orchestrator)  # left for a human
+        before = client.get("/api/remediation/pending").json()["left_for_human"]
+        prometheus.containers[APP] = 4.0  # the fault ends by itself
+        for _ in range(5):
+            await cycle(orchestrator)
+        return before
+
+    before = asyncio.run(scenario())
+    assert "alice rejected" in before[0]["message"]  # listed while the incident is open
+    assert rows(db, Incident)[0].status == "resolved"
+    assert client.get("/api/remediation/pending").json()["left_for_human"] == []
+    assert orchestrator.remediation_agent.left_for_human == []  # cleared, not just hidden
+
+
+def test_a_prediction_below_its_rules_risk_is_waiting_not_left_for_a_human(orchestrator):
+    state = {"active_incidents": [], "monitoring": {"containers": []},
+             "predicted_incidents": [{"id": 7, "metric": "cpu", "target": None,
+                                      "severity": "warning", "risk": 58.0}]}
+    out = asyncio.run(orchestrator.remediation_agent.run(state))["remediation"]
+    assert out["waiting"] == [
+        "predicted cpu: risk is 58, below the 70 needed to act. Watching it."]
+    assert out["left_for_human"] == [] and out["proposed"] == []
+
+
 def test_an_expired_proposal_never_runs(orchestrator, docker):
     async def scenario():
         pending = await propose(orchestrator)
