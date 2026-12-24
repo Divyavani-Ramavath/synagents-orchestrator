@@ -36,6 +36,9 @@ class FakePrometheus:
         # Phase 4: per-container CPU, in percent of the container's own limit.
         # A name missing from the dict = that container is not being scraped.
         self.containers: dict[str, float] = {}
+        # The last few minutes per container, oldest first, 15 seconds apart. A
+        # container that is not listed was flat at its current value.
+        self.container_history: dict[str, list[float]] = {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -46,6 +49,16 @@ class FakePrometheus:
             wanted = re.search(r'container="([^"]+)"', query).group(1)
             return _success([{"metric": {"container": wanted}, "value": [0, "1"]}]
                             if wanted in self.containers else [])
+        if request.url.path.endswith("query_range"):
+            end = int(request.url.params["end"])
+            series = {n: self.container_history.get(n, [v] * 20)
+                      for n, v in self.containers.items()}
+            return _success([
+                {"metric": {"container": name},
+                 "values": [[end - 15 * (len(values) - 1 - i), str(v)]
+                            for i, v in enumerate(values)]}
+                for name, values in series.items()
+            ])
         if "synagents_container_cpu" in query:
             wanted = re.search(r'container="([^"]+)"', query)
             return _success([

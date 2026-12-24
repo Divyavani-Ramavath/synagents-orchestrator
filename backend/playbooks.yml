@@ -73,6 +73,27 @@ rules:
       of {target}, the busiest labelled container, before anything fails.
     expected_effect: Nothing changes. Read-only, so it runs without approval.
 
+  - id: restart-container-before-overload
+    description: A labelled container's CPU is climbing and will soon reach its limit.
+    when:
+      source: predicted
+      metric: container_cpu
+      min_risk: 70
+    action: restart_container
+    target: incident_target
+    risk: medium
+    reason: >-
+      Container {target} is using {value}% of its CPU limit and climbing (risk
+      {risk}/100). Nothing has failed yet. A restart now clears a building-up
+      task before the limit is reached.
+    expected_effect: >-
+      {target} is unavailable for a few seconds while it restarts. Within
+      {verify_wait} seconds its CPU use should fall below {recover_below}%.
+    # Lower than the 70 used after a real overload: at the time of a warning the
+    # container is often still below 70%, so 70 would prove nothing.
+    verify:
+      recovered_below: 20
+
   - id: clean-demo-temp-folder
     description: Disk is critical. Empty the one folder the agent is allowed to clean.
     when:

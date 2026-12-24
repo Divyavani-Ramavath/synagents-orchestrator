@@ -28,6 +28,11 @@ RANGES: dict[str, tuple[int, int]] = {
     "24h": (24 * 60 * 60, 720),
 }
 
+# How much recent CPU history each container reading carries, and how far apart
+# its points are. The Predictive Agent fits its trend line through these.
+CONTAINER_HISTORY_SECONDS = 5 * 60
+CONTAINER_HISTORY_STEP = 15
+
 EXPORTER_HINT = "Check it with: docker compose ps, then: docker compose logs node-exporter"
 
 
@@ -45,15 +50,27 @@ class MonitoringAgent:
     async def containers(self) -> list[dict[str, Any]]:
         """CPU use of each measured container, in percent of its own CPU limit.
 
+        Each entry also carries "recent", the last few minutes as (unix time,
+        percent) pairs, oldest first. Prometheus already has that history, so
+        nothing extra is stored for it.
+
         Returns [] when no container exports metrics (for example, the demo-app
         is not started). That is normal, not an error.
         """
-        rows = await self._prometheus.query(queries.container_cpu())
+        promql = queries.container_cpu()
+        end = int(time.time())
+        rows, series = await asyncio.gather(
+            self._prometheus.query(promql),
+            self._prometheus.query_range_all(
+                promql, end - CONTAINER_HISTORY_SECONDS, end, CONTAINER_HISTORY_STEP),
+        )
+        recent = {labels.get("container"): sorted(points.items()) for labels, points in series}
         out = []
         for row in rows:
             name = row["metric"].get("container")
             if name:  # a series without the label cannot be acted on, so skip it
-                out.append({"name": name, "cpu_percent": parse_value(row["value"][1])})
+                out.append({"name": name, "cpu_percent": parse_value(row["value"][1]),
+                            "recent": recent.get(name, [])})
         return sorted(out, key=lambda c: c["name"])
 
     async def health(self) -> HealthReport:

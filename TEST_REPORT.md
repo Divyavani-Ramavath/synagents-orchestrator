@@ -259,3 +259,28 @@ failure would have refused deployments; it now checks for that.
   stored history from earlier phases.
 - The screenshots listed as "still to take" in
   [docs/screenshots/README.md](docs/screenshots/README.md).
+
+## Phase 8: early warning for containers
+
+Tested 2026-12-24 on Windows 11, Docker Desktop, after applying the patch
+`early-warning.patch` (commit `e74eead`).
+
+| Check | Result |
+|---|---|
+| Patch | `git apply --check` passed; applied with `git am`, 31 files changed |
+| Backend tests | `cd backend; .venv\Scripts\python -m pytest -q`  ->  **381 passed in 111.36s** |
+| Rebuild | `docker compose up -d --build --force-recreate` succeeded |
+| Live version | v1 (from `/api/deployments/versions`); v2 and v3-broken were already stopped (exited) |
+| Health | backend, Prometheus, node-exporter and database all "up"; dashboard (5173), demo app (8088), Prometheus (9090) and Grafana (3000) answered HTTP 200 |
+| New score | `/api/predictions/current` lists `container_cpu` for `synagents-demo-v1` (4.6%, risk 5.5, normal) |
+| Demo app | The SIMULATED SLOW FAULT button is on the v1 page |
+
+**Live early-warning test: not run yet.** The SIMULATED SLOW FAULT was not
+pressed on this machine, so there is no measured warning time, restart or
+recovery here. The only measured figures are the ones in the README, from a
+4-core Linux test machine.
+
+The container early warning comes from the trend line fitted to the last
+5 minutes of the container's CPU, not from the Isolation Forest. The model
+was not changed or improved; it is now scored only on incidents for metrics it
+reads (host metrics).

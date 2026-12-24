@@ -62,7 +62,8 @@ def test_predictions_followed_by_a_real_incident(day_report):
     assert (pred["opened"], pred["followed_by_incident"], pred["not_followed"]) == (3, 2, 1)
     # P3 (23:30) is matched to incident #4, which opened AFTER the day ended.
     assert {p["id"]: p["followed_by_incident"] for p in pred["list"]} == {1: 1, 2: None, 3: 4}
-    assert pred["incidents_without_warning"] == 1  # #2 memory at 12:00
+    # #2 memory at 12:00, and #3 container_cpu (forecast too since early warnings).
+    assert pred["incidents_without_warning"] == 2
     assert pred["risk_scores"] == {"scores": 4, "average_risk": 35.0, "peak_risk": 80.0,
                                    "runs_scored": 2}
 
@@ -175,12 +176,14 @@ def test_open_container_incident_report_is_labelled_and_says_no_data(db):
     report = incident_report(db, 3)
     assert report["incident"]["simulated"] is True and "SIMULATED" in report["simulated"][0]
     assert report["metric_during_incident"]["no_data"] == "No data for this period"
-    assert report["prediction"]["applicable"] is False  # container CPU is not forecast
+    assert report["prediction"]["applicable"] is True  # container CPU is forecast too
+    assert report["prediction"]["predicted"] == []
     assert report["timeline"][-1]["stage"] == "open" and report["period"]["partial"] is True
     assert [e["stage"] for e in report["timeline"]] == ["detection", "proposal", "approval",
                                                         "open"]
     assert "Expired: nobody answered" in report["timeline"][2]["text"]
-    assert {r["rule"] for r in report["recommendations"]} == {"still-open", "approval-expired"}
+    assert {r["rule"] for r in report["recommendations"]} == {
+        "still-open", "approval-expired", "not-predicted"}
 
 
 def test_unknown_incident_gives_none(db):

@@ -123,7 +123,11 @@ def train(
     ).fit(scaler.transform(train_x))
 
     # --- 6. Measure -------------------------------------------------------
-    evaluation, note = _evaluate(forest, scaler, test_x, test_times, incidents)
+    # Only incidents on metrics this model reads. It is never shown a container's
+    # CPU, so a container incident is not something it could have warned about.
+    # (Containers get their early warning from the trend line, see risk.py.)
+    visible = [i for i in incidents if i.get("metric") in (None, *table.metrics_used)]
+    evaluation, note = _evaluate(forest, scaler, test_x, test_times, visible)
 
     # --- 7. Refit on everything and save ----------------------------------
     final_scaler = StandardScaler().fit(table.matrix)
@@ -155,7 +159,8 @@ def train(
             "last_sample": table.timestamps[-1].isoformat(),
             "metrics_used": list(table.metrics_used),
             "metrics_dropped_mostly_missing": list(table.metrics_dropped),
-            "incidents_available": len(incidents),
+            "incidents_available": len(visible),
+            "incidents_not_visible_to_model": len(incidents) - len(visible),
             "trees": TREES,
             "random_state": RANDOM_STATE,
             # Features that never changed during training. These contribute

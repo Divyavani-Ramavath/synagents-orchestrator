@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
+from ..ml.risk import risk_key
 from .models import (
     ACTIVE_STATUSES,
     DEPLOYMENT_ACTIVE_STATUSES,
@@ -166,6 +167,7 @@ def _prediction_to_dict(row: Prediction) -> dict:
         "created_at": _iso(row.created_at),
         "run_id": row.run_id,
         "metric": row.metric,
+        "target": row.target,
         "risk": row.risk,
         "predicted_time_to_failure": row.predicted_time_to_failure,
         "model_version": row.model_version,
@@ -178,6 +180,7 @@ def predicted_incident_to_dict(row: PredictedIncident) -> dict:
     return {
         "id": row.id,
         "metric": row.metric,
+        "target": row.target,
         "severity": row.severity,
         "risk": row.risk,
         "reason": row.reason,
@@ -219,23 +222,27 @@ def list_predictions(session: Session, since: timedelta, metric: str | None = No
 
 
 def recent_risks(session: Session, runs: int) -> dict[str, list[float]]:
-    """Risk per metric from the last `runs` saved runs, newest first.
+    """Risk from the last `runs` scored runs, newest first, per risk_key().
 
     Used to confirm that a predicted failure has been high (or low) for
-    several runs before it is opened (or closed).
+    several runs before it is opened (or closed). A key that is missing was
+    not scored in any of those runs.
     """
     if runs <= 0:
         return {}
-    # Eight metrics' worth of headroom, so adding a metric does not silently
-    # shorten the history each one gets.
+    # Each run writes one row per metric and per running container; 16 leaves
+    # plenty of room for both.
     rows = session.scalars(
-        select(Prediction).order_by(Prediction.id.desc()).limit(runs * 8)
+        select(Prediction).order_by(Prediction.id.desc()).limit(runs * 16)
     )
+    seen_runs: list[str | None] = []
     out: dict[str, list[float]] = {}
     for row in rows:
-        risks = out.setdefault(row.metric, [])
-        if len(risks) < runs:
-            risks.append(row.risk)
+        if row.run_id not in seen_runs:
+            if len(seen_runs) == runs:
+                break  # this row, and all older ones, belong to earlier runs
+            seen_runs.append(row.run_id)
+        out.setdefault(risk_key(row.metric, row.target), []).append(row.risk)
     return out
 
 

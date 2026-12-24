@@ -337,7 +337,7 @@ def _pdf_period(story: list, data: dict, tz: str, h2, body) -> None:
     story.append(Paragraph(escape(
         f"{pred['opened']} predicted failure(s); {pred['followed_by_incident']} followed by a "
         f"real incident within {pred['window_minutes']} minutes; "
-        f"{pred['incidents_without_warning']} host incident(s) with no prediction before them; "
+        f"{pred['incidents_without_warning']} incident(s) with no prediction before them; "
         f"{pred['risk_scores']['scores']:,} risk scores computed."
         if not pred["no_data"] else NO_DATA), body))
 

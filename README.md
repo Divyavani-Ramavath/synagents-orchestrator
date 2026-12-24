@@ -757,7 +757,7 @@ that may never come true. Keeping them in one table would make it easy to show
 a guess as a fact; the dashboard shows them on different pages.
 
 **`predictions` grows quickly**: five rows per run, which at the default
-15-second interval is about 29,000 rows a day. Nothing breaks, but to trim it:
+15-second interval is about 29,000 rows a day (plus 5,800 per running demo version). Nothing breaks, but to trim it:
 
 ```powershell
 docker compose exec postgres psql -U synagents -d synagents -c "DELETE FROM predictions WHERE created_at < now() - interval '7 days';"
@@ -1090,6 +1090,15 @@ the readings are too scattered for the line to mean anything, so no arrival
 time is reported at all. The same applies to a metric that is flat or falling,
 and to a crossing more than a week away.
 
+**Containers get the same trend check, tuned for speed.** For every running demo
+version the agent also fits a line to the last **5 minutes** of the container's
+own CPU (Prometheus already has that history, so nothing extra is stored). A
+line through 5 minutes should not be stretched over a day, so here the urgency
+reaches 0 at **30 minutes** away instead of 24 hours. A risk of 70 therefore
+means "at the limit within about 9 minutes". A predicted failure on a container
+opens only when the trend itself is heading for the limit: a container that
+sits steadily at 65% is not restarted for nothing.
+
 ### 3. "Is this unusual for this machine?" (anomaly detection)
 
 This is the machine-learning part: a scikit-learn **IsolationForest**, trained
@@ -1322,6 +1331,25 @@ Predictions page. What to expect, measured on a 14-core Docker VM:
 If a load container is ever left behind, find it with `docker ps` and stop it
 with `docker stop <id>`.
 
+### Seeing an early warning: the SIMULATED SLOW FAULT
+
+`demo-load.ps1` and the demo app's first button switch the load on at once, so
+there is nothing to predict. The second button on the demo app page,
+**SIMULATED SLOW FAULT: start climbing load**, climbs to the container's CPU
+limit in a straight line over 8 minutes (`FAULT_RAMP_SECONDS`). The load is
+artificial; the CPU use, the trend and the prediction are real.
+
+What happens: a *predicted* failure opens on `container_cpu`, the Remediation
+Agent proposes a restart, and it waits for approval as always. Approve it and
+the limit is never reached. Leave it, and a real incident opens later, which
+shows how much warning there was. Measured on a 4-core Linux
+test machine: the warning opened 2 min 21 s after the button was pressed, and the
+critical limit was crossed 4 min 42 s after that. In a second run the restart was
+approved at once, and no incident opened at all.
+
+After pulling this change, rebuild the demo app once:
+`docker compose up -d --build --force-recreate`.
+
 ## Using the Orchestrator page
 
 - **Agent graph**: the real graph, read from LangGraph. The boxes and arrows
@@ -1551,6 +1579,7 @@ real connection to a closed port to prove the "database down" messages.
 | File | What it covers |
 |---|---|
 | `test_rules.py` | Limits, incident opening / updating / resolving, every routing rule, including "critical beats a manual request" and "missing data never resolves" |
+| `test_container_early_warning.py` | A slowly climbing container: warned about before any incident, restart proposed, steady containers left alone, forecasts closed when the container is gone |
 | `test_orchestrator.py` | The whole graph: path taken for each route, rows saved, every node real (no stubs), Prometheus down, database down, overlapping runs |
 | `test_orchestrator_api.py` | The Phase 2 endpoints and their error codes |
 | `test_features.py` | Feature engineering: missing readings dropped not filled, gaps breaking the series, a mostly-missing metric dropped, warm-up rows counted |

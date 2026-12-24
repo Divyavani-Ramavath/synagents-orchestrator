@@ -145,13 +145,14 @@ def build_graph(
         """The real Predictive Failure Agent, plus the predicted-incident plan."""
         update = await predictive.run(state)
         plan = rules.plan_predicted_incidents(
-            update["prediction"], await load_open_predicted(), await load_recent_risks()
+            update["prediction"], await load_open_predicted(), await load_recent_risks(),
+            state.get("active_incidents"),
         )
         notes = [
             {"level": "warning" if p["severity"] == "warning" else "error",
              "source": "predict",
              "message": (
-                 f"Predicted failure opened: {p['metric']} at risk {p['risk']:.0f}/100 "
+                 f"Predicted failure opened: {rules.incident_label(p)} at risk {p['risk']:.0f}/100 "
                  f"({p['severity']}). {p['reason']}"
              ),
              "details": p}
@@ -159,7 +160,7 @@ def build_graph(
         ] + [
             {"level": "info", "source": "predict",
              "message": (
-                 f"Predicted failure closed: {p['metric']} risk fell to {p['risk']:.0f}/100."
+                 f"Predicted failure closed: {rules.incident_label(p)}, risk {p['risk']:.0f}/100."
              )}
             for p in plan["resolve"]
         ]
@@ -185,7 +186,7 @@ def build_graph(
              "severity": i["severity"], "value": i["value"]}
             for i in state["active_incidents"]
         ] + [
-            {"agent": choice, "kind": "predicted", "metric": p["metric"],
+            {"agent": choice, "kind": "predicted", "metric": p["metric"], "target": p.get("target"),
              "severity": p["severity"], "risk": p["risk"],
              "predicted_time_to_failure_seconds": p.get("predicted_time_to_failure_seconds")}
             for p in state.get("predicted_incidents", [])

@@ -307,7 +307,7 @@ async def current_predictions(orchestrator: Orchestrator) -> dict:
 async def predictions_history(
     db: Db,
     range: Literal["15m", "1h", "6h", "24h", "7d"] = "1h",
-    metric: Literal["cpu", "memory", "disk", "network", "load"] | None = None,
+    metric: Literal["cpu", "memory", "disk", "network", "load", "container_cpu"] | None = None,
 ) -> dict:
     """Stored risk scores, oldest first. Leave out `metric` to get them all."""
     rows = await db.run(lambda s: repository.list_predictions(s, STORED_RANGES[range], metric))

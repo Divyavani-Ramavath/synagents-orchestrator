@@ -139,7 +139,7 @@ def for_period(report: dict[str, Any]) -> list[dict[str, Any]]:
     if pred["incidents_without_warning"]:
         recs.append(_rec(
             "incidents-unpredicted", "info",
-            f"{pred['incidents_without_warning']} host incident(s) opened with no prediction "
+            f"{pred['incidents_without_warning']} incident(s) opened with no prediction "
             f"in the {pred['window_minutes']} minutes before. Sudden spikes cannot be "
             "forecast from a trend; this is expected for short bursts.",
             incidents_without_warning=pred["incidents_without_warning"],

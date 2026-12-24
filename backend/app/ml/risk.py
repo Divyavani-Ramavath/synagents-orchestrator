@@ -52,6 +52,12 @@ CRITICAL_AT = 85.0
 # Urgency reaches 0 at this distance: a crossing a day away is not urgent.
 URGENCY_HORIZON_MINUTES = 24 * 60
 
+# A container's trend line is drawn through 5 minutes of readings, not 30, so it
+# is not stretched as far ahead: its urgency reaches 0 at half an hour. With this
+# horizon, a risk of 70 (OPEN_AT) means "at the limit within 9 minutes".
+CONTAINER_LOOKBACK_MINUTES = 5
+CONTAINER_HORIZON_MINUTES = 30
+
 # Points of deviation score per standard deviation away from the recent mean.
 POINTS_PER_SIGMA = 25.0
 
@@ -62,7 +68,12 @@ POINTS_PER_SIGMA = 25.0
 STD_FLOOR = {"cpu": 0.5, "memory": 0.5, "disk": 0.5, "load": 0.05, "network": 1024.0}
 
 # Metrics measured in percent, for wording the reasons.
-PERCENT_METRICS = ("cpu", "memory", "disk")
+PERCENT_METRICS = ("cpu", "memory", "disk", "container_cpu")
+
+
+def risk_key(metric: str, target: str | None = None) -> str:
+    """One name per scored thing: "cpu", or "container_cpu:synagents-demo-v1"."""
+    return f"{metric}:{target}" if target else metric
 
 
 def proximity_score(value: float | None, threshold: float | None) -> float | None:
@@ -72,16 +83,18 @@ def proximity_score(value: float | None, threshold: float | None) -> float | Non
     return min(100.0, max(0.0, 100.0 * value / threshold))
 
 
-def urgency_score(trend: Trend) -> float | None:
-    """How soon the trend crosses the limit, as 0-100."""
+def urgency_score(
+    trend: Trend, horizon_minutes: float = URGENCY_HORIZON_MINUTES
+) -> float | None:
+    """How soon the trend crosses the limit, as 0-100. 0 at `horizon_minutes` or more."""
     if trend.threshold is None:
         return None
     if trend.already_over:
         return 100.0
     if trend.minutes_to_threshold is None:
         return 0.0  # not heading for the limit, or the trend does not fit
-    share_of_horizon = min(trend.minutes_to_threshold, URGENCY_HORIZON_MINUTES)
-    return 100.0 * (1.0 - share_of_horizon / URGENCY_HORIZON_MINUTES)
+    share_of_horizon = min(trend.minutes_to_threshold, horizon_minutes)
+    return 100.0 * (1.0 - share_of_horizon / horizon_minutes)
 
 
 def deviation_score(
@@ -117,10 +130,15 @@ def metric_risk(
     trend: Trend,
     mean: float | None = None,
     std: float | None = None,
+    target: str | None = None,
+    horizon_minutes: float = URGENCY_HORIZON_MINUTES,
 ) -> dict[str, Any]:
-    """The 0-100 risk for one metric, with every part shown and a plain reason."""
+    """The 0-100 risk for one metric, with every part shown and a plain reason.
+
+    `target` is the container a container_cpu score is about, None for the host.
+    """
     proximity = proximity_score(value, trend.threshold)
-    urgency = urgency_score(trend)
+    urgency = urgency_score(trend, horizon_minutes)
     deviation, z = deviation_score(metric, value, mean, std)
 
     # Ordered by how much the signal explains, because max() returns the first
@@ -133,6 +151,7 @@ def metric_risk(
 
     return {
         "metric": metric,
+        "target": target,
         "value": _round(value),
         "risk": round(risk, 1),
         "level": "critical" if risk >= CRITICAL_AT else "warning" if risk >= OPEN_AT else "normal",
@@ -144,7 +163,7 @@ def metric_risk(
         "components": {name: _round(score, 1) for name, score in parts.items()},
         "z_score": _round(z),
         "trend": trend.to_dict(),
-        "reason": _reason(metric, value, risk, driver, trend, z, mean),
+        "reason": _reason(metric, value, risk, driver, trend, z, mean, target),
         "predicted_time_to_failure_seconds": (
             None if trend.minutes_to_threshold is None else round(trend.minutes_to_threshold * 60)
         ),
@@ -155,10 +174,10 @@ def overall_risk(
     metric_risks: list[dict[str, Any]], anomaly: float, anomaly_available: bool
 ) -> dict[str, Any]:
     """The worst per-metric risk, together with the whole-system anomaly score."""
-    scores = {r["metric"]: r["risk"] for r in metric_risks}
+    scores = [r["risk"] for r in metric_risks]
     if anomaly_available:
-        scores["_anomaly"] = anomaly
-    risk = max(scores.values()) if scores else 0.0
+        scores.append(anomaly)
+    risk = max(scores, default=0.0)
     worst = max(
         (r for r in metric_risks), key=lambda r: r["risk"], default=None
     )
@@ -177,6 +196,7 @@ def overall_risk(
         "risk": round(risk, 1),
         "level": "critical" if risk >= CRITICAL_AT else "warning" if risk >= OPEN_AT else "normal",
         "worst_metric": None if worst is None else worst["metric"],
+        "worst_target": None if worst is None else worst.get("target"),
         "anomaly_score": round(anomaly, 1) if anomaly_available else None,
         "reason": reason,
     }
@@ -190,9 +210,10 @@ def _reason(
     trend: Trend,
     z: float | None,
     mean: float | None,
+    target: str | None = None,
 ) -> str:
     """One sentence explaining the score, in words rather than numbers alone."""
-    name = metric.capitalize()
+    name = f"Container {target} CPU" if target else metric.capitalize()
     unit = "%" if metric in PERCENT_METRICS else ""
     now = "no reading" if value is None else f"{value:.1f}{unit}"
 

@@ -39,6 +39,12 @@ MIN_FIT = 0.3
 # future" instead of a number: a straight line does not hold for a whole week.
 MAX_HORIZON_MINUTES = 7 * 24 * 60
 
+# Until there are readings for the whole lookback window, a line is not extended
+# further than this many times the period it was drawn through. Right after a
+# start, one minute of rising memory would otherwise "predict" a full memory in
+# two hours, and that false alarm blocked deployments.
+MAX_STRETCH = 12
+
 
 class Trend(NamedTuple):
     """What the straight line says about one metric."""
@@ -105,6 +111,10 @@ def fit_trend(
     # to JSON or to the database.
     already_over = bool(threshold is not None and y[-1] >= threshold)
     minutes = _minutes_to_cross(fitted_now, slope, threshold, r_squared, already_over)
+    span = float(x[-1] - x[0])
+    window_is_full = span >= 0.9 * lookback_minutes
+    if minutes is not None and not window_is_full and minutes > MAX_STRETCH * span:
+        minutes = None
 
     return Trend(metric, slope, r_squared, quality, fitted_now, threshold, minutes,
                  already_over, len(points))

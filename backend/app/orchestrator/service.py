@@ -57,6 +57,14 @@ RUN_EVENT = "run_finished"  # event message that marks the end of a saved run
 FIRST_RETRAIN_DELAY_SECONDS = 30
 
 
+# When a run finds a NEW problem, the next automatic run comes after this many
+# seconds instead of the full interval. The Remediation Agent can only propose a
+# fix for a problem that is already saved, so without this every proposal would
+# wait a whole interval for nothing. Prometheus scrapes every 5 seconds, so the
+# extra run still sees a fresh reading.
+FOLLOW_UP_SECONDS = 5
+
+
 class RunInProgress(Exception):
     """A second run was requested while one is still going."""
 
@@ -267,15 +275,24 @@ class OrchestratorService:
         await self.deployment.stop()
         await self.reporting.stop()
 
+    def _seconds_to_next_run(self, record: dict[str, Any] | None) -> float:
+        """Usually the interval; sooner when this run opened something to act on."""
+        saved = (record or {}).get("saved") or {}
+        new = saved.get("incidents_opened", 0) + saved.get("predicted_opened", 0)
+        if new and record["route"] == "remediate":
+            return min(FOLLOW_UP_SECONDS, self.interval_seconds)
+        return self.interval_seconds
+
     async def _loop(self) -> None:
         while True:
+            record = None
             try:
                 record = await self.run_once("schedule")
                 if record["status"] == "failed":
                     log.warning("Scheduled run failed: %s", record["error"]["message"])
             except RunInProgress:
                 pass  # a manual run is going; skip this tick
-            await asyncio.sleep(self.interval_seconds)
+            await asyncio.sleep(self._seconds_to_next_run(record))
 
     async def _retrain_loop(self) -> None:
         """Retrain every few hours, and once shortly after startup.
@@ -467,7 +484,7 @@ class OrchestratorService:
             "prediction": {
                 "model_version": rows[0]["model_version"],
                 "metrics": [
-                    {"metric": r["metric"], "risk": r["risk"], "driver": r["driver"],
+                    {"metric": r["metric"], "target": r["target"], "risk": r["risk"], "driver": r["driver"],
                      "reason": r["reason"],
                      "predicted_time_to_failure_seconds": r["predicted_time_to_failure"]}
                     for r in rows
@@ -551,7 +568,8 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
     if prediction is not None:
         for result in prediction["metrics"]:
             session.add(Prediction(
-                created_at=now, run_id=run_id, metric=result["metric"], risk=result["risk"],
+                created_at=now, run_id=run_id, metric=result["metric"],
+                target=result["target"], risk=result["risk"],
                 predicted_time_to_failure=result["predicted_time_to_failure_seconds"],
                 model_version=prediction["model_version"], driver=result["driver"],
                 reason=result["reason"],
@@ -561,7 +579,8 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
     # 4. Predicted incidents: forecasts, kept apart from real incidents.
     for new in predicted_plan.get("open", []):
         session.add(PredictedIncident(
-            metric=new["metric"], severity=new["severity"], risk=new["risk"],
+            metric=new["metric"], target=new["target"], severity=new["severity"],
+            risk=new["risk"],
             reason=new["reason"],
             predicted_time_to_failure=new["predicted_time_to_failure_seconds"],
             model_version=new["model_version"], status="open", opened_at=now,
