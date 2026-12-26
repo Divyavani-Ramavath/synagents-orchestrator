@@ -1187,3 +1187,12 @@ a.button.primary {
 .messages li { padding: 0.5rem 0; border-bottom: 1px solid var(--grid); }
 .messages li:last-child { border-bottom: none; }
 .message-head { margin-bottom: 0.25rem; }
+
+/* Phase 12: learning (advice only) */
+.past-results { border-left: 3px solid var(--series-1); padding: 0.5rem 0.75rem; margin: 0.75rem 0; background: var(--page); }
+.past-results ul { margin: 0.25rem 0; padding-left: 1.25rem; }
+.learning-situation { margin-bottom: 1rem; }
+.learning-situation h3 { margin-top: 0; font-size: 1rem; }
+.learning-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; }
+.learning-chart { margin: 0; }
+.learning-chart figcaption { font-weight: 600; margin-bottom: 0.25rem; }

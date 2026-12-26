@@ -1,7 +1,8 @@
 import { useCallback, useState } from 'react'
-import { getPendingRemediation, getRemediationActions } from '../api.js'
+import { getLearning, getPendingRemediation, getRemediationActions } from '../api.js'
 import ActionHistory from '../components/ActionHistory.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
+import LearningSection from '../components/LearningSection.jsx'
 import PendingApprovals from '../components/PendingApprovals.jsx'
 import { usePolling } from '../hooks/usePolling.js'
 
@@ -15,6 +16,8 @@ export default function RemediationPage() {
   const loadActions = useCallback((signal) => getRemediationActions(signal), [version])
   const pending = usePolling(loadPending, REFRESH_MS)
   const actions = usePolling(loadActions, REFRESH_MS)
+  const loadLearning = useCallback((signal) => getLearning(signal), [version])
+  const learning = usePolling(loadLearning, 15_000)
   const settings = pending.data?.settings
 
   function decided(text) {
@@ -72,6 +75,12 @@ export default function RemediationPage() {
           </ul>
         </section>
       )}
+
+      <section aria-labelledby="learning-heading">
+        <h2 id="learning-heading">Learning (what past fixes did)</h2>
+        {learning.error && <ErrorNote error={learning.error} />}
+        {learning.data && <LearningSection data={learning.data} />}
+      </section>
 
       <section aria-labelledby="history-heading">
         <h2 id="history-heading">Action history</h2>

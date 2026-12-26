@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { approveAction, rejectAction } from '../api.js'
 import ErrorNote from './ErrorNote.jsx'
+import PastResults from './PastResults.jsx'
 
 // Proposals waiting for a human. Nothing here runs anything by itself: the
 // backend decides, and it accepts only ONE decision per proposal (a second
@@ -114,6 +115,7 @@ function Proposal({ action, deadline, now, approvalsEnabled, onDecided }) {
           {action.metric}) · attempt {action.attempt} · rule {action.playbook_id}
         </dd>
       </dl>
+      <PastResults learning={action.learning} />
       {asking ? (
         <Confirm action={action} verb={asking} onCancel={() => setAsking(null)}
           onDone={(message) => { setAsking(null); onDecided(message) }} />

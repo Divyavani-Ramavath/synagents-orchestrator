@@ -487,3 +487,103 @@ What it means:
   answered through its nginx, but the page was not opened in a browser by me.
 - Memory and disk event rules: only container_cpu was crossed live. The other
   six rules were loaded by Prometheus (checked) but did not fire.
+
+## Phase 12: adaptive learning for remediation decisions
+
+Tested 2026-12-26 on Windows 11, Docker Desktop, branch
+`phase-12-adaptive-learning` (from `main` at `4387d71`, after PR #11 was
+merged). `.env` was not edited or printed. **Much of the history used here
+comes from tests with the SIMULATED FAULT on the demo app.**
+
+| Check | Result |
+|---|---|
+| Backend tests | `cd backend; python -m pytest -q`  ->  **555 passed in 104.87s** (all 524 older tests still pass, plus 31 new in `test_learning.py`). No older test was changed |
+| Test data | Rankings between several rules use a separate test playbook (3 rules, written to pytest's temporary folder) and an in-memory SQLite test database. No invented result was written to the real database |
+| Dashboard | `npm run build` succeeded (only Vite's chunk-size warning); `npm test`  ->  5 passed, 0 failed |
+| Rebuild | `docker compose up -d --build` succeeded first time. alertmanager, backend, frontend, postgres, prometheus and demo-v1 "healthy"; grafana, node-exporter and socket-proxy up (no health check); demo-v2 and demo-v3-broken exit after starting, as before |
+| New table | `learning_decisions` created by the backend at start-up. No existing table was changed |
+| API | `GET /api/learning`  ->  200, directly and through the dashboard's nginx (5173) |
+| History kept | incidents 50 (oldest 2026-12-21 15:51), predicted_incidents 47, remediation_actions 29, agent_messages 689. learning_decisions: 1 (the live test's proposal) |
+
+### Checked by hand: one real situation
+
+**incident / container_cpu / critical / demo-app**, action `restart_container`,
+before the live test (read from the database, then from `/api/learning`):
+
+- Verified successes: 8 (actions 1, 37, 39, 40, 51, 52, 54, 55; each
+  `succeeded` with `verification.passed = true`). Verified failures: 0.
+- Not scored: 4 rejected (2, 38, 53, 57; shown separately), 3 expired (3, 42, 60).
+- Score = (8 + 1) / (8 + 2) = **0.9000**.
+- 95% range = 0.9 +/- 1.96 x sqrt(0.9 x 0.1 / 10) = 0.9 +/- 0.1859 = **0.7141 to
+  1.0859, kept at 1.0**.
+- The API gave score 0.9, low 0.7141, high 1.0, which is the same.
+
+### Live test: one SIMULATED FAULT, approved by a person
+
+`POST /fault/start` on demo-v1 at about 04:52:50 UTC. Incident #146 (critical,
+container_cpu) opened at 04:52:57; proposal **#61** (`restart_container`,
+medium risk) was made at 04:52:58 with its advice saved in
+`learning_decisions`. The pending approval showed: *"restart_container worked 8
+of 8 times in this situation (score 0.90, 95% range 0.71-1.00)"* and *"Consider
+watching first: 19 of 27 past incidents like this cleared with no fix (median
+10 s)"*. The same text was in the Remediation agent's messages. **The user
+approved #61 on the Remediation tab with their own token** at 05:07:42; it was
+verified at 05:08:12 (passed: running, restarted, CPU 5.4% < 70%).
+
+| restart_container, incident / container_cpu / critical / demo-app | Before | After |
+|---|---|---|
+| Verified successes / failures | 8 / 0 | **9 / 0** |
+| Rejected (not scored) | 4 | 4 |
+| Expired (not counted) | 3 | 3 |
+| Score | 0.9000 | **0.9091** = 10 / 11 |
+| 95% range | 0.7141 to 1.0 | **0.7392** to 1.0 |
+| Came back within 10 min | 3 of 8 | 3 of 9 |
+| Watch first: cleared with no fix | 19 of 27 (median 10 s) | 19 of 28 (median 10 s) |
+| learning_decisions: total / changed / ranked | 0 / 0 / 0 | 1 / 0 / 0 |
+
+**Honest note about this result.** The SIMULATED FAULT stops by itself after
+`FAULT_MAX_SECONDS` (600 s). It stopped at about 05:02:50, and the incident
+closed at 05:02:54, about 5 minutes before the approval. When the restart ran,
+the CPU was already 4.7%. The restart was still "verified", because the
+verification checks the state after the fix, not what caused it. Looking back,
+3 of the 10 verified restarts (#52 at 37.5%, #58 at 3.1% and #61 at 4.7%)
+began below their recovery level. These still count as successes; the rule
+was not changed in this phase. After the restart, `/status` said
+`fault_active: false`.
+
+### Replay of the real history
+
+`docker compose exec backend python -m app.learning.replay` (read-only).
+Every past proposal, in time order, with only what was known just before it:
+
+| | |
+|---|---|
+| Proposals replayed | 28 (before the live test) |
+| Would have changed the choice | **0** |
+| Ranked between rules / blocked | 0 / 0 |
+| Had enough data for a score | 6 (restart_container from action 52 onwards) |
+| Would have advised "watch first" | 6 (all on read-only diagnostics) |
+| Most enabled rules matching one problem | 1 |
+
+So the honest answer is **no**: with today's playbook, learning would not have
+changed any decision, because no problem has two enabled rules to rank. The
+replay uses today's `playbooks.yml` (its history is not stored).
+
+### Bug found while checking, and fixed
+
+The service of a situation came from the incident's target and fell back to
+the action's target. Predicted "load" problems have no target, so those with a
+diagnostics action were filed under `demo-app` and the others under "no
+service". Now the action's target is used only when the incident row itself
+is missing, the same as the advisor. Read-only diagnostics are never scored,
+so no score changed.
+
+### Not tested live
+
+- A ranking between several enabled rules (the real playbook has none; tested
+  with the test playbook only).
+- A rejection followed by a new proposal for the same incident, and a
+  database error during a real proposal (unit tests only).
+- A headless-browser check of the new Learning section and the "What past
+  results say" box for console errors. The dashboard was built and the API
+  answered through its nginx; the user saw the box when approving #61.

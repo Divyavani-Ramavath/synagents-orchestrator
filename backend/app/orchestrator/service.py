@@ -46,6 +46,8 @@ from ..db import repository
 from ..ml import risk, trainer
 from ..deployment.service import DeploymentBlocked, DeploymentService
 from ..deployment.service import build_from_config as build_deployment
+from ..learning.service import LearningService
+from ..learning.service import build_from_config as build_learning
 from ..ml.model_store import ModelStore
 from ..remediation.service import RemediationService, build_from_config
 from ..reporting.service import ReportingService
@@ -114,6 +116,7 @@ class OrchestratorService:
         event_coalesce_seconds: float = 1.0,
         event_min_gap_seconds: float = 5.0,
         message_retention_days: int = MESSAGE_RETENTION_DAYS,
+        learning: LearningService | None = None,
     ):
         self._db = db
         self.interval_seconds = interval_seconds
@@ -131,7 +134,9 @@ class OrchestratorService:
         # Phase 4. The service runs the approval workflows; the agent is the
         # node in this graph that proposes them.
         self.remediation = remediation or build_from_config(db, monitoring.prometheus)
-        self.remediation_agent = RemediationAgent(self.remediation)
+        # Phase 12: learning ranks matching rules and advises. Never approves.
+        self.learning = learning or build_learning(db)
+        self.remediation_agent = RemediationAgent(self.remediation, self.learning)
         # Phase 5. Same split: the service runs the workflows, the agent is the node.
         self.deployment = deployment or build_deployment(db, monitoring.prometheus)
         self.deployment_agent = DeploymentAgent(self.deployment)

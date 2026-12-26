@@ -21,6 +21,7 @@ from .models import (
     Deployment,
     Event,
     Incident,
+    LearningDecision,
     MetricsSnapshot,
     PredictedIncident,
     Prediction,
@@ -1045,3 +1046,70 @@ def list_runs(session: Session, limit: int, run_event: str = "run_finished") -> 
             "monitoring_ok": d.get("monitoring_ok"),
         })
     return out
+
+
+# --- Phase 12: what the learning reads (read-only, from the existing tables) -----
+
+
+def learning_rows(session: Session) -> dict[str, list[dict]]:
+    """The raw facts the learning computes from. Nothing is copied or stored:
+    every call reads remediation_actions, incidents and predicted_incidents as
+    they are now."""
+    actions = [{
+        "id": a.id, "source": a.source, "incident_id": a.incident_id, "metric": a.metric,
+        "playbook_id": a.playbook_id, "action": a.action, "target": a.target,
+        "read_only": a.read_only, "dry_run": a.dry_run, "risk": a.risk, "status": a.status,
+        "verified": (a.verification or {}).get("passed") if a.verification else None,
+        "proposed_at": _iso(a.proposed_at), "decided_at": _iso(a.decided_at),
+        "started_at": _iso(a.started_at), "finished_at": _iso(a.finished_at),
+    } for a in session.scalars(select(RemediationAction).order_by(RemediationAction.id))]
+    incidents = [{
+        "id": i.id, "metric": i.metric, "target": i.target, "severity": i.severity,
+        "status": i.status, "opened_at": _iso(i.opened_at), "resolved_at": _iso(i.resolved_at),
+    } for i in session.scalars(select(Incident).order_by(Incident.id))]
+    predicted = [{
+        "id": p.id, "metric": p.metric, "target": p.target, "severity": p.severity,
+        "status": p.status, "opened_at": _iso(p.opened_at), "resolved_at": _iso(p.resolved_at),
+    } for p in session.scalars(select(PredictedIncident).order_by(PredictedIncident.id))]
+    return {"actions": actions, "incidents": incidents, "predicted": predicted}
+
+
+def learning_decision_to_dict(row: LearningDecision) -> dict:
+    return {"id": row.id, "created_at": _iso(row.created_at), "action_id": row.action_id,
+            "situation": row.situation, "options": row.options,
+            "playbook_choice": row.playbook_choice, "learned_choice": row.learned_choice,
+            "changed": row.changed, "used_learning": row.used_learning,
+            "watch_first": row.watch_first, "reason": row.reason,
+            "min_results": row.min_results}
+
+
+def add_learning_decision(session: Session, fields: dict) -> dict:
+    row = LearningDecision(**fields)
+    session.add(row)
+    session.flush()
+    return learning_decision_to_dict(row)
+
+
+def learning_decisions_for(session: Session, action_ids: list[int]) -> dict[int, dict]:
+    """The (newest) advice saved for each of these actions."""
+    if not action_ids:
+        return {}
+    rows = session.scalars(select(LearningDecision)
+                           .where(LearningDecision.action_id.in_(action_ids))
+                           .order_by(LearningDecision.id))
+    return {r.action_id: learning_decision_to_dict(r) for r in rows}
+
+
+def recent_learning_decisions(session: Session, limit: int) -> list[dict]:
+    rows = session.scalars(select(LearningDecision).order_by(LearningDecision.id.desc())
+                           .limit(limit))
+    return [learning_decision_to_dict(r) for r in rows]
+
+
+def learning_decision_counts(session: Session) -> dict[str, int]:
+    total = session.scalar(select(func.count(LearningDecision.id))) or 0
+    changed = session.scalar(select(func.count(LearningDecision.id))
+                             .where(LearningDecision.changed.is_(True))) or 0
+    ranked = session.scalar(select(func.count(LearningDecision.id))
+                            .where(LearningDecision.used_learning.is_(True))) or 0
+    return {"total": total, "changed": changed, "ranked": ranked}

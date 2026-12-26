@@ -304,6 +304,63 @@ read-only skill: "current health" and "latest incident report". Every call
 needs its own `A2A_TOKEN`, and it is only reachable on 127.0.0.1. There is no
 skill to fix, deploy or approve anything.
 
+### Adaptive learning (Phase 12)
+
+**P12.1. What does the system learn?**
+For each situation (incident or predicted / metric / severity / CMDB service)
+and each action, it counts verified successes and verified failures from the
+existing tables. Nothing is copied into a new table; the numbers are computed
+when needed.
+
+**P12.2. What is the formula, and why not a neural network?**
+Score = (successes + 1) / (tries + 2), with a 95% range of score +/- 1.96 x
+sqrt(score x (1 - score) / (tries + 2)). It is easy to explain and check by
+hand, and with a few dozen results a neural network would learn nothing
+useful. The "+1 / +2" stops 1 success from 1 try looking like 100%.
+
+**P12.3. Work one out.**
+restart_container on critical container_cpu incidents had 8 successes and 0
+failures: (8 + 1) / (8 + 2) = 0.90, range 0.71 to 1.0. After one more verified
+restart: 10 / 11 = 0.91, range 0.74 to 1.0.
+
+**P12.4. What is not counted, and why?**
+Dry runs (nothing ran), expired actions (nobody decided), unknown results,
+and read-only diagnostics (they cannot fix anything). Rejections are shown
+separately and never scored: a person saying "no" says nothing about whether
+the fix works.
+
+**P12.5. When is there no score?**
+With fewer than 5 verified results (`LEARNING_MIN_RESULTS`). The dashboard
+then says "Not enough data yet" instead of a number.
+
+**P12.6. Can learning approve or run a fix?**
+No. It only chooses the order of rules, and only when several enabled rules
+match. It never chooses an action riskier than the playbook's first choice,
+and every disruptive action still waits for a person with the approver token.
+A test checks that the learning code never calls approve, run or the Docker
+client, and that an approval without the token is still refused.
+
+**P12.7. Did learning change any real decision?**
+No. A replay of the 28 real proposals, in time order, with only what was
+known each time, gave 0 changes: today's playbook has only one enabled rule
+per problem, so there is nothing to rank. It adds advice only.
+
+**P12.8. What is "watch first", and why be careful with it?**
+How often a closed incident of this kind cleared with no fix, and how long it
+took. If it usually did, the approver is told to consider waiting, but the
+proposal is still made. A stopped SIMULATED FAULT also looks like "cleared by
+itself", so on this project the number is too high.
+
+**P12.9. What if learning breaks?**
+The playbook works exactly as before and the advice says "Learning was
+unavailable". This is tested with a database error and with a bug in the advisor.
+
+**P12.10. What is the weakness you found?**
+"Verified" checks the state after the fix, not what caused it. In the live
+test the SIMULATED FAULT stopped by itself before the restart was approved,
+and the restart still counted as a success. 3 of 10 verified restarts began
+with the CPU already low.
+
 ### Testing and engineering
 
 **23. How did you test it?**

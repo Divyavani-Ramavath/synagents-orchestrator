@@ -314,11 +314,16 @@ def build_graph(
         rid, replies = state["run_id"], []
         for d in update.pop("remediation_decisions", []):
             question = asked.get((d["source"], d["incident_id"]))
+            advice = d.get("advice")  # Phase 12: information only
+            text = d["message"] + (f" Past results: {advice['summary']}" if advice else "")
             replies.append(messages.make(
-                "remediation", "orchestrator", "decision", d["message"], run_id=rid,
+                "remediation", "orchestrator", "decision", text, run_id=rid,
                 conversation=messages.conversation_for(d["source"], d["incident_id"], rid),
                 data={"kind": d["kind"], "source": d["source"], "incident_id": d["incident_id"],
-                      "action_id": d["action_id"]},
+                      "action_id": d["action_id"],
+                      "learning": ({k: advice[k] for k in ("summary", "playbook_choice",
+                                                          "learned_choice", "changed", "reason")}
+                                   if advice else None)},
                 reply_to=question["message_id"] if question else None,
                 message_id=messages.decision_id(d["action_id"]) if d["action_id"] else None,
                 important=d["changed"]))

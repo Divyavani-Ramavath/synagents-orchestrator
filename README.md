@@ -29,6 +29,11 @@ messages you can read per incident), and a small, **read-only A2A** server for
 the Monitoring and Reporting agents. See
 [Events, agent messages and A2A](#events-agent-messages-and-a2a-phase-11).
 
+Phase 12 adds **adaptive learning**: the system counts what past fixes really
+did and shows it to the approver ("restart_container worked 9 of 9 times in
+this situation"). It can only **advise and rank**; it never approves, runs,
+skips or hides anything. See [Adaptive learning](#adaptive-learning-phase-12).
+
 ![The dashboard](docs/screenshots/01-monitor.png)
 
 ## Quick start (Windows, Docker Desktop)
@@ -1088,6 +1093,116 @@ async def ask(agent, question, token):
 asyncio.run(ask("monitoring", "current health", "<your A2A_TOKEN>"))
 ```
 
+## Adaptive learning (Phase 12)
+
+The system learns from the **real, verified results** of past fixes and uses
+them to **advise the approver**. It can only advise and rank. It can never
+approve, run, skip or hide an action, lower a risk level, change a limit, edit
+`playbooks.yml`, enable a disabled rule or add an action to the allowlist.
+Every disruptive action still needs a person with the approver token.
+
+> **Read this first: much of this history comes from tests with the
+> SIMULATED FAULT on the demo app**, not from real problems. A SIMULATED FAULT
+> that is stopped (by the button, or by itself after `FAULT_MAX_SECONDS`, 10
+> minutes) also looks like a problem that "cleared by itself".
+
+### What it learns from
+
+Nothing is copied: every number is computed when asked, from the existing
+`remediation_actions`, `incidents` and `predicted_incidents` tables.
+
+- **Situation** = source (incident or predicted) / metric / severity /
+  service. The service is the CMDB name, so demo-v1, demo-v2 and
+  demo-v3-broken all count as `demo-app`.
+- **Counted:** a `succeeded` action whose verification passed (a success)
+  and a `failed` action whose verification failed (a failure).
+- **Never counted:** dry runs, expired actions, results that are not known
+  (for example "succeeded" with no passing verification) and read-only
+  diagnostics. **Rejections are shown separately and never scored.**
+- **"Came back"**: how often the same problem (source, metric, service)
+  opened again within `LEARNING_RECURRENCE_MINUTES` (10) of a successful fix.
+  Shown on its own and **not** mixed into the score.
+- **"Watch first"**: of the closed incidents of this kind where no fix ran,
+  how many there were and the median time they took to clear. Open incidents
+  and incidents where a fix ran are left out.
+
+### The method
+
+```
+score     = (successes + 1) / (tries + 2)          (a smoothed success rate)
+95% range = score +/- 1.96 * sqrt(score * (1 - score) / (tries + 2)),  kept inside 0..1
+```
+
+No neural network. With fewer than `LEARNING_MIN_RESULTS` (5) verified
+results there is no score: the dashboard says **"Not enough data yet"**. The
+numbers are recalculated from the database each time a proposal is made, so a
+new verified result is used by the very next proposal.
+
+### How it changes decisions
+
+1. Only when **several enabled** playbook rules match one problem. Then only
+   disruptive actions are compared with disruptive actions, and the ranking
+   is used only if **every** compared action has enough data. Otherwise the
+   playbook order stays.
+2. An action **riskier than the playbook's first choice** is never chosen.
+3. Once an action has been proposed for an incident that choice is kept. If a
+   person **rejected** it, no other disruptive action is proposed for the same
+   incident (it is left for a human).
+4. If incidents of this kind usually (more than half, with enough data)
+   cleared without a fix, the proposal is **still made**, with the advice
+   "Consider watching first".
+5. Each piece of advice is stored in the new table **`learning_decisions`**
+   (time, action id, the options with their counts and scores, the playbook's
+   choice, the learned choice and the reason), so you can see later what the
+   system knew at that moment.
+6. The advice is added to the Remediation agent's messages, for information.
+
+**If learning fails** (a database error, a bug), the playbook works exactly as
+before and the advice says "Learning was unavailable". `LEARNING_ENABLED=false`
+switches it off.
+
+**In today's playbook, ranking never applies:** every problem has only one
+enabled rule (`stop-runaway-container` is disabled). So learning only adds the
+"What past results say" box and the watch-first advice.
+
+### On the dashboard
+
+- Each **pending approval** has a "What past results say" box: "restart_container
+  worked X of Y times in this situation", the number of samples and the range
+  (or "Not enough data yet"), rejections, "came back" and the watch-first advice.
+- The **Remediation** tab has a **Learning** section: a table per situation, a
+  chart of the score over time for each action (the shaded band is the 95%
+  range), and whether learning changed any choice.
+- `GET /api/learning` returns the same data.
+
+### Real results (2026-12-26)
+
+Checked by hand for **incident / container_cpu / critical / demo-app**,
+action `restart_container`:
+
+| | Successes | Failures | Rejected (not scored) | Expired (not counted) | Score | 95% range | Came back in 10 min |
+|---|---|---|---|---|---|---|---|
+| Before the Phase 12 live test | 8 | 0 | 4 | 3 | (8+1)/(8+2) = **0.9000** | 0.9 - 1.96 x sqrt(0.9 x 0.1 / 10) = **0.7141** to 1.0 | 3 of 8 |
+| After it (action #61, approved by a person) | 9 | 0 | 4 | 3 | (9+1)/(9+2) = **0.9091** | **0.7392** to 1.0 | 3 of 9 |
+
+The API gave exactly these numbers. Watch first for the same situation: 19 of
+27 closed incidents cleared with no fix (median 10 s) before, 19 of 28 after.
+
+**Replay of the real history** (`docker compose exec backend python -m
+app.learning.replay`, read-only): every one of the **28** past proposals was
+replayed in time order, using only what was known at that moment. Learning
+would have changed **0** decisions (ranked 0, blocked 0); 6 proposals had
+enough data for a score, and 6 would have carried the watch-first advice
+(all on read-only diagnostics). The most rules that ever matched one problem
+was 1, so the answer is honestly "no change".
+
+**Be careful with these successes.** 3 of the 10 verified restarts (#52, #58
+and #61) started when the CPU was already below the recovery level. In the
+live test the SIMULATED FAULT stopped by itself after 10 minutes, about 5
+minutes before the restart was approved; the restart was still "verified"
+because the CPU was low afterwards. The verification checks the result, not
+whether the fix caused it.
+
 ## Database tables
 
 Created automatically by the backend the first time it connects (SQLAlchemy
@@ -1111,6 +1226,7 @@ table (`incidents.target`); `Database.ensure_schema` adds it with one
 | `services` (Phase 9) | id, name (**UNIQUE**), maps_to, **type**, owner, importance, depends_on (JSON list of names), uptime_target_percent, fix_target_critical_minutes, fix_target_warning_minutes, notes, created_at, updated_at, updated_by. Added from `services.yml` only when the name is new; rows are edited, never deleted. A new table: no existing table was changed |
 | `resource_samples` (Phase 10) | id, taken_at, service (CMDB name), container, cpu_cores, memory_bytes (without file cache), cpu_limit_cores, memory_limit_bytes (NULL = no limit set). One row per running container per minute; a stopped container has no row. Rows older than 7 days are deleted from **this table only**. A new table: no existing table was changed |
 | `agent_messages` (Phase 11) | id, message_id (**UNIQUE**), created_at, run_id, conversation_id (`incident:12`, `predicted:4`, `run:<id>` ...), sender, receiver, type, text (short), data (JSON: what the receiver reads), reply_to (the message_id it answers). A calm scheduled run stores one `run_summary`. Rows older than 7 days are deleted from **this table only**. A new table: no existing table was changed |
+| `learning_decisions` (Phase 12) | id, created_at, action_id, situation, options (JSON: each rule with its counts, score and range), playbook_choice, learned_choice, changed, used_learning, watch_first (JSON), reason (plain English), min_results. One row per proposal: what the system knew at that moment. Never deleted. A new table: no existing table was changed |
 | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow (remediation and deployment) |
 
 A missing reading is stored as `NULL`, never as 0. No snapshot is written when
@@ -1778,6 +1894,7 @@ seconds a **critical** incident opens and the path becomes
 | `GET /api/agent-messages/conversations` | Phase 11: the newest conversations, with message counts |
 | `POST /api/events/alertmanager` | Phase 11, **only for Alertmanager inside Docker** (nginx blocks it): header `Authorization: Bearer <EVENT_WEBHOOK_SECRET>`, an Alertmanager v4 payload. 202 = accepted (a run starts a moment later); 401/403 wrong or missing secret; 422 bad data; 503 no secret set |
 | `POST /a2a/monitoring/`, `POST /a2a/reporting/` | Phase 11: A2A JSON-RPC (`SendMessage`), header `Authorization: Bearer <A2A_TOKEN>`. Read-only answers. Agent Cards at `.../.well-known/agent-card.json` |
+| `GET /api/learning` | Phase 12: what past fixes did, per situation (counts, score, 95% range, rejections, came back, watch first), the score over time, and the saved advice. Read-only. Each item of `GET /api/remediation/pending` also has `learning`: the advice saved for it |
 
 A missing reading is `null`, never `0`. Every error has the same format:
 
@@ -1877,6 +1994,10 @@ to `127.0.0.1`, so other computers cannot reach it.
 The two training minimums are deliberately low so the project can be
 demonstrated in one sitting. They are a floor, not a recommendation: see
 [Limitations](#limitations-read-this-before-quoting-the-accuracy).
+
+Learning (Phase 12): `LEARNING_ENABLED` (true), `LEARNING_MIN_RESULTS` (5
+verified results before a score is given) and `LEARNING_RECURRENCE_MINUTES`
+(10, the "came back" window).
 
 Advanced: `PROMETHEUS_URL`, `PROMETHEUS_TIMEOUT_SECONDS`, `DATABASE_URL`,
 `POSTGRES_HOST`, `DOCKER_PROXY_URL`, `PLAYBOOK_PATH` and `DEMO_TEMP_DIR`
@@ -1985,11 +2106,12 @@ real connection to a closed port to prove the "database down" messages.
 | `test_events.py` | Phase 11: **event rules equal limits.py** (and the backend's queries), the old alerts kept, Prometheus -> Alertmanager -> backend wiring, pinned image on 127.0.0.1, nginx block, **wrong or missing secret**, the approver token refused, a proxied call refused, **bad data**, a huge body, one normal run per alert, **alert values never used**, **repeats ignored**, **an alert storm -> one run**, the gap between event runs, **Alertmanager down (the schedule still runs)**, a failing event run, the follow-up trigger, and **no event can approve an action** |
 | `test_agent_messages.py` | Phase 11: a calm run stores one summary, **messages in the right order** with replies, the Predictive and Remediation agents read **only** their messages, a changed message changes the decision, a whole incident conversation (opened -> work order -> decision -> fix finished -> report made), answered messages not read again, **forged messages cannot approve**, 7-day deletion from this table only, and the runs endpoint |
 | `test_a2a.py` | Phase 11: each Agent Card has **one read-only skill**, the **official SDK client** asks "current health" and "latest incident report", Prometheus down (nothing invented), missing / wrong / approver token refused, no token set = 503, a raw JSON-RPC call, and "restart" / "approve" / "deploy" requests answered read-only with nothing changed |
+| `test_learning.py` | Phase 12: the score formula, **no data, too little data**, the setting, **only successes, only failures**, **excluded results** (dry run, expired, rejected, unknown, read-only), demo versions as one service, watch first, came back, only what was known at the time, **several matching rules** (a separate test playbook and test database), **a riskier choice refused**, a tie, the earlier choice kept, **a rejection respected**, the real playbook, the replay, **learning never approves or runs anything**, **a database error (the playbook still works)**, learning off, and a new result used at once |
 
 With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
 `requirements-dev.txt`). Phase 7 result: **363 passed**; Phase 9 result:
-**431 passed**; Phase 10 result: **466 passed**; Phase 11 result: **524 passed**
-(see [TEST_REPORT.md](TEST_REPORT.md)).
+**431 passed**; Phase 10 result: **466 passed**; Phase 11 result: **524 passed**;
+Phase 12 result: **555 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
 
 The unit tests need Python 3.11+ on the computer, once:
 `cd backend; python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt`.
@@ -2330,6 +2452,20 @@ without the fix):
   just a summary (the event log does the same).
 - **Phase 11: A2A uses the SDK's in-memory task store**, and the SDK prints
   a deprecation warning about its own legacy tracing.
+- **Phase 12: the learning has little real data.** Most of it comes from
+  SIMULATED FAULT tests, and only `restart_container` on critical
+  container_cpu incidents has enough results for a score.
+- **Phase 12: a "verified" success does not prove the fix caused it.** 3 of
+  10 verified restarts began when the CPU was already low (see
+  [Real results](#real-results-2026-12-26)).
+- **Phase 12: a stopped SIMULATED FAULT looks like "cleared by itself"**, so
+  the watch-first numbers are too high.
+- **Phase 12: ranking never applies with today's playbook** (one enabled rule
+  per problem). It is tested only with a separate test playbook.
+- **Phase 12: the replay uses today's `playbooks.yml`** (its history is not
+  stored), and a predicted failure's risk at the time is not stored.
+- **Phase 12: the severity used is the incident's stored severity**, as saved
+  in the database.
 
 The older per-phase limitations below still apply.
 
