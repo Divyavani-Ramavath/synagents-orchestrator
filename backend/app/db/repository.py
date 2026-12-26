@@ -1060,6 +1060,10 @@ def learning_rows(session: Session) -> dict[str, list[dict]]:
         "playbook_id": a.playbook_id, "action": a.action, "target": a.target,
         "read_only": a.read_only, "dry_run": a.dry_run, "risk": a.risk, "status": a.status,
         "verified": (a.verification or {}).get("passed") if a.verification else None,
+        # Phase 13: the reading just before the action, to spot a problem that
+        # had already recovered before the fix.
+        "before": (a.metrics_before or {}).get("value") if a.metrics_before else None,
+        "recover_below": a.recover_below,
         "proposed_at": _iso(a.proposed_at), "decided_at": _iso(a.decided_at),
         "started_at": _iso(a.started_at), "finished_at": _iso(a.finished_at),
     } for a in session.scalars(select(RemediationAction).order_by(RemediationAction.id))]

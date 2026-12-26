@@ -687,6 +687,7 @@ button.primary:disabled {
 .badge-approved,
 .badge-running { border-color: var(--series-1); color: var(--series-1); }
 .badge-rejected,
+.badge-not_needed,
 .badge-expired { color: var(--text-secondary); }
 .badge-dry_run { border-style: dashed; border-color: var(--warning); margin-left: 6px; }
 .badge-risk-none,

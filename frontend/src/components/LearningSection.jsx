@@ -31,6 +31,7 @@ function ActionRow({ a }) {
         {a.enough_data ? `${pct(a.score)} (${pct(a.low)}\u2013${pct(a.high)})` : 'Not enough data yet'}
       </td>
       <td>{a.successes ? `${a.came_back} of ${a.came_back_of}` : '\u2014'}</td>
+      <td className="num">{a.already_recovered ?? 0}</td>
     </tr>
   )
 }
@@ -99,7 +100,9 @@ export default function LearningSection({ data }) {
       <p className="subtitle">
         Score = (successes + 1) / (tries + 2), with a 95% range. A score needs at least{' '}
         {data.min_results} verified results; rejected, expired, dry-run and read-only actions are
-        never scored. &ldquo;Came back&rdquo; = the same problem again within{' '}
+        never scored. &ldquo;Already recovered before the fix&rdquo; = the metric was
+        already below its recovery level just before the action (or the action was not run
+        for that reason); these are not counted as successes. &ldquo;Came back&rdquo; = the same problem again within{' '}
         {data.recurrence_minutes} minutes of a successful fix (not part of the score).
       </p>
       <p>
@@ -127,6 +130,7 @@ export default function LearningSection({ data }) {
                     <th className="num">Not counted</th>
                     <th>Score (95% range)</th>
                     <th>Came back in 10 min</th>
+                    <th className="num">Already recovered before the fix</th>
                   </tr>
                 </thead>
                 <tbody>

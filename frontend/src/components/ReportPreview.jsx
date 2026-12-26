@@ -203,6 +203,7 @@ function PeriodReport({ data }) {
         <Stats items={[
           ['Approved', rem.approved], ['Rejected', rem.rejected], ['Expired', rem.expired],
           ['Succeeded', rem.succeeded], ['Failed', rem.failed], ['Dry runs', rem.dry_run],
+          ['Not needed (already recovered)', rem.not_needed ?? 0],
         ]} />
       </Section>
 

@@ -131,7 +131,8 @@ def _csv_period(w, data: dict, tz: str) -> None:
     w.writerow(["predictions", "risk scores computed", pred["risk_scores"]["scores"], "", ""])
 
     rem = data["remediation"]
-    for key in ("total", "approved", "rejected", "expired", "succeeded", "failed", "dry_run"):
+    for key in ("total", "approved", "rejected", "expired", "succeeded", "failed", "dry_run",
+                "not_needed"):
         w.writerow(["remediation", key, rem[key], "", rem["no_data"] or ""])
     dep = data["deployments"]
     for key in ("total", "deployments", "manual_rollbacks", "automatic_rollbacks",
@@ -411,8 +412,9 @@ def _pdf_period(story: list, data: dict, tz: str, h2, body) -> None:
     story.append(Paragraph("Remediation and deployments", h2))
     story.append(_bar_chart(
         "Remediation actions (proposed in this period)",
-        ["approved", "rejected", "expired", "succeeded", "failed"],
-        [rem["approved"], rem["rejected"], rem["expired"], rem["succeeded"], rem["failed"]]))
+        ["approved", "rejected", "expired", "succeeded", "failed", "not needed"],
+        [rem["approved"], rem["rejected"], rem["expired"], rem["succeeded"], rem["failed"],
+         rem["not_needed"]]))
     if rem["no_data"]:
         story.append(Paragraph(f"Remediation: {NO_DATA}.", body))
     story.append(_bar_chart(

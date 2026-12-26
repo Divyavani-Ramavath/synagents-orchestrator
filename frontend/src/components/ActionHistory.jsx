@@ -61,7 +61,7 @@ export default function ActionHistory({ actions }) {
                   <span className={`badge badge-risk-${a.risk}`}>{a.risk}</span>
                 </td>
                 <td>
-                  <span className={`badge badge-${a.status}`}>{a.status.replace('_', ' ')}</span>
+                  <span className={`badge badge-${a.status}`}>{a.status.replaceAll('_', ' ')}</span>
                 </td>
                 <td>{a.approver ?? NONE}</td>
                 <td>{reading(a.metrics_before)}</td>

@@ -169,6 +169,7 @@ def _remediation_section(counts: dict[str, Any]) -> dict[str, Any]:
         "total": total, "by_status": by_status, "approved": counts["approved"],
         "rejected": by_status["rejected"], "expired": by_status["expired"],
         "succeeded": by_status["succeeded"], "failed": by_status["failed"],
+        "not_needed": by_status["not_needed"],
         "dry_run": counts["dry_run"], "auto_run_read_only": counts["auto_run_read_only"],
         "by_target": counts["by_target"],
         "no_data": NO_DATA if not total else None,
@@ -359,7 +360,9 @@ def period_summary(report: dict[str, Any]) -> str:
     if rem["total"]:
         parts.append(f"Remediation: {rem['total']} proposed, {rem['approved']} approved, "
                      f"{rem['rejected']} rejected, {rem['expired']} expired; "
-                     f"{rem['succeeded']} succeeded, {rem['failed']} failed.")
+                     f"{rem['succeeded']} succeeded, {rem['failed']} failed"
+                     + (f", {rem['not_needed']} not needed (already recovered)"
+                        if rem["not_needed"] else "") + ".")
     dep = report["deployments"]
     if dep["total"]:
         parts.append(f"Deployments: {dep['deployments']} deployment(s) and "
@@ -425,6 +428,9 @@ def build_incident_report(session: Session, incident_id: int, now: datetime,
                 f"Expired: nobody answered {what} in time. It never ran.")
         elif a["approver"]:
             add(a["decided_at"], "approval", f"Approved by {a['approver']}: {what}.")
+            if a["status"] == "not_needed":
+                add(a["finished_at"], "action", f"Not run: {what}. "
+                    + (a.get("verification") or "It had already recovered."))
         elif a["read_only"]:
             add(a["started_at"], "approval", f"Ran without approval (read-only): {what}.")
         add(a["executed_at"], "action", f"Action carried out: {what}.")

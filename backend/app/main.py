@@ -541,7 +541,7 @@ async def train_model(orchestrator: Orchestrator) -> dict:
 async def remediation_actions(
     db: Db,
     status: Literal["proposed", "approved", "rejected", "expired", "running",
-                    "succeeded", "failed", "dry_run"] | None = None,
+                    "succeeded", "failed", "dry_run", "not_needed"] | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> dict:
     """Every proposed action, newest first, with before/after metrics. The audit trail."""

@@ -155,6 +155,8 @@ class Event(Base):
 # incident may be in one of these at a time; a partial unique index (below)
 # makes the database itself refuse a duplicate, even if two runs raced.
 ACTIVE_STATUSES = ("proposed", "approved", "running")
+# Phase 13: "not_needed" = approved, but the metric had already recovered just
+# before it would have run, so nothing was run. A finished status, like expired.
 
 
 class RemediationAction(Base):

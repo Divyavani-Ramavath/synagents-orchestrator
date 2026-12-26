@@ -79,6 +79,10 @@ class ActionStats:
     excluded: dict[str, int] = field(default_factory=dict)
     results: list[dict] = field(default_factory=list)  # scored results, oldest first
     came_back: int = 0  # successes followed by the same problem within the window
+    # Phase 13: verified "successes" whose metric was already below the recovery
+    # level before the action began, and approved actions not run for that
+    # reason ("not_needed"). Shown on their own, never scored.
+    already_recovered: int = 0
 
     @property
     def tries(self) -> int:
@@ -89,7 +93,8 @@ class ActionStats:
         out = {"action": self.action, "successes": self.successes, "failures": self.failures,
                "tries": self.tries, "rejected": self.rejected, "excluded": dict(self.excluded),
                "enough_data": enough, "min_results": min_results,
-               "came_back": self.came_back, "came_back_of": self.successes}
+               "came_back": self.came_back, "came_back_of": self.successes,
+               "already_recovered": self.already_recovered}
         if enough:
             out.update(score(self.successes, self.failures))
             out["text"] = (f"{self.action} worked {self.successes} of {self.tries} times in this "
@@ -140,7 +145,7 @@ class Knowledge:
 
 
 def classify(a: dict) -> tuple[str, str | None]:
-    """('success' | 'failure' | 'rejected' | 'excluded', why excluded)."""
+    """('success' | 'failure' | 'rejected' | 'already_recovered' | 'excluded', why excluded)."""
     if a["read_only"]:
         return "excluded", "read-only diagnostics"
     if a["dry_run"] or a["status"] == "dry_run":
@@ -149,6 +154,12 @@ def classify(a: dict) -> tuple[str, str | None]:
         return "rejected", None
     if a["status"] == "expired":
         return "excluded", "expired"
+    if a["status"] == "not_needed":
+        return "already_recovered", None
+    before, level = a.get("before"), a.get("recover_below")
+    if a["status"] == "succeeded" and a["verified"] is True and before is not None \
+            and level is not None and before < level:
+        return "already_recovered", None  # the fix cannot take the credit
     if a["status"] == "succeeded":
         return ("success", None) if a["verified"] is True else ("excluded", "unknown result")
     if a["status"] == "failed":
@@ -196,6 +207,8 @@ def build(rows: dict[str, list[dict]], *, min_results: int = 5,
             stats.failures += 1
         elif kind == "rejected":
             stats.rejected += 1
+        elif kind == "already_recovered":
+            stats.already_recovered += 1
         else:
             stats.excluded[why] = stats.excluded.get(why, 0) + 1
         if kind in ("success", "failure"):
