@@ -82,10 +82,14 @@ unsupervised, which fits because there are almost no labelled failures to
 learn from.
 
 **12. How accurate is the model?**
-Honestly, poor. The latest model (v41, trained on 4,477 readings over 4.8
+Honestly, poor. In Phase 14 the model (v41, trained on 4,477 readings over 4.8
 days) was measured on 1,343 held-back readings it never saw: it raised 47
 alarms, all false, and missed all 38 readings that came before a real
-incident, so 0 % precision and 0 % recall. (Earlier models measured up to
+incident, so 0 % precision and 0 % recall. The model retrained on schedule
+since; v45 (26 December) scored the same 0 %: 1,510 held-back readings, 25
+flagged, all false, 7 missed. The card now calls this "Anomaly model accuracy
+(Isolation Forest)", because the **early-warning track record** beside it
+measures something else (see the last section). (Earlier models measured up to
 33 % precision and about 1 % recall.) The project shows that number on the Predictions page
 instead of hiding it, refuses to train on less than 60 minutes / 50 rows, and
 relies mostly on the thresholds and the trend line.
@@ -499,6 +503,58 @@ See the table in the README: most points are Done; A2A, adaptive learning,
 SLA and resource advice are Partly; multi-cloud and cloud logs are
 SIMULATED. The real A2A protocol covers only the Monitoring and Reporting
 agents.
+
+### Early-warning track record (after Phase 14)
+
+**T1. What is the difference between the model's score and the track record?**
+The model score tests the Isolation Forest alone on held-back readings:
+0 % (v45). The track record asks whether the warnings the system *really
+stored* came true. Those warnings come from the whole warning system (limits,
+trend lines, the anomaly model and the rules that open a predicted failure),
+so the card says plainly that it does not measure the ML model alone.
+
+**T2. How is a warning matched to an incident?**
+The same metric and target, the incident opening strictly after the warning,
+within 60 minutes (the reports' window), and one-to-one: oldest warning first,
+each claims the earliest incident nobody has claimed. So five warnings before
+one incident give one correct and four false alarms, not five correct.
+
+**T3. What are the four groups?**
+Correct; false alarm (also load and network warnings, which can never be
+followed by an incident, and repeat warnings); acted on early (a real fix ran
+after the warning and before any incident: shown apart, never counted as
+correct, because nobody knows what would have happened); too recent to judge
+(the 60 minutes have not ended).
+
+**T4. What are the real numbers?**
+26 December, 15:30 UTC. Host: 51 warnings, 5 correct, 46 false alarms (28
+on load/network, 4 repeats), 5 incidents warned, 12 missed: **precision 10 %
+(5 of 51), recall 29 % (5 of 17)**, median warning 13 min 42 s. Demo
+containers (SIMULATED): 5 warnings, 4 correct, 1 repeat false alarm, 4
+warned, 19 missed: **precision 80 % (4 of 5), recall 17 % (4 of 23)**, median
+3 min 48 s. 16 incidents came before forecasting began and are not judged.
+
+**T5. Isn't 80 % good?**
+It is 4 of 5, all in SIMULATED faults, which proves very little. And one of
+the four (warning #55) only counts because the next test, a separate fast
+fault on the same container, opened incident #149 five minutes later; the
+rule cannot tell two faults apart. Without it that warning would have been
+"acted on early" (its restart ran first). The rule was not changed for it.
+
+**T6. Why not leave load and network out? Precision would be higher.**
+That would be tuning the definition to get a better number. They are warnings
+the system really raised, so they count, and the card says how many there are.
+
+**T7. What does "Not measured" mean on this card?**
+Nothing to divide by: no judged warnings, or no incidents to warn about. It is
+shown instead of 0 % or 100 %, because both would look like results.
+
+**T8. What was found by checking it by hand?**
+The first version put warning #41 in "acted on early", though incident #127
+had opened before its fix (#127 was already claimed by warning #40). The rule
+became "the fix must come before *any* incident", with a test for that case.
+Host cpu was checked pair by pair with SQL: 5 correct, 4 repeats, median
+822 s: the same as the API.
 
 ### Testing and engineering
 

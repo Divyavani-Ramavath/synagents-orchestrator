@@ -34,6 +34,10 @@ did and shows it to the approver ("restart_container worked 9 of 9 times in
 this situation"). It can only **advise and rank**; it never approves, runs,
 skips or hides anything. See [Adaptive learning](#adaptive-learning-phase-12).
 
+After Phase 14, the Predictions page also shows an honest **early-warning
+track record**: did the stored warnings come true? See
+[Early-warning track record](#early-warning-track-record).
+
 Phase 14 adds no feature: the incident report now waits for the fix's final
 result, and everything was tested again; see [TEST_REPORT.md](TEST_REPORT.md)
 and [docs/FINAL_SUMMARY.md](docs/FINAL_SUMMARY.md). Which point of the use case
@@ -2021,6 +2025,67 @@ Other limits to be aware of:
 - **Not a security or root-cause tool.** It says something looks unusual or is
   heading for a limit. It does not say why.
 
+## Early-warning track record
+
+The model card scores the **Isolation Forest alone** on held-back readings
+(now headed "Anomaly model accuracy (Isolation Forest)"). The track record asks
+a different question: **did the warnings the system really stored come true?**
+It judges the **complete warning system** (limits, trend lines, the anomaly
+model and the rules that open a predicted failure), not the ML model alone.
+It is read-only (`GET /api/predictions/track-record`,
+[ml/track_record.py](backend/app/ml/track_record.py)) and changes no model,
+threshold, window or approval rule.
+
+**Matching.** The reports' rule and 60-minute window
+(`REPORT_PREDICTION_WINDOW_MINUTES`), made stricter. Warnings are taken oldest
+first. Each one claims the earliest incident on the **same metric and target**
+that opened **after** it (not at the same moment) and at most 60 minutes later,
+and that no earlier warning has claimed. One warning claims at most one
+incident, and one incident is claimed by at most one warning.
+
+**Each warning is in exactly one group:**
+
+| Group | Meaning | In precision? |
+|---|---|---|
+| correct | a real incident followed (claimed as above) | yes, on top |
+| false alarm | no incident followed and no fix ran before one. Includes warnings on **load** and **network**, which have no incident limit, and **repeat warnings** whose incident an earlier warning already claimed (counted apart) | yes, below |
+| acted on early | a real fix (not read-only, really ran) ran after the warning and before **any** incident on that metric and target. Shown apart and **never counted as correct**: nobody can know what would have happened | no |
+| too recent to judge | no incident yet and the 60 minutes have not ended | no |
+
+An incident on a metric with a limit and no matched warning is **missed**.
+Incidents that opened before the Predictive Agent stored its first forecast
+for that metric are shown as "before forecasting began" and not judged.
+Precision = correct / (correct + false alarms); recall = incidents warned /
+(warned + missed); median warning time over the correct warnings. With nothing
+to divide by the card says **Not measured**, never 0% or 100%. Host metrics
+and demo containers are shown separately; every container result is from a
+**SIMULATED FAULT** test and is labelled SIMULATED.
+
+**Real result, 2026-12-26 15:30 UTC** (56 stored warnings, 55 incidents):
+
+| | Host metrics | Demo containers (SIMULATED) |
+|---|---|---|
+| Warnings | 51 (cpu 16, load 19, memory 7, network 9) | 5 (container_cpu) |
+| Correct | 5 (all cpu) | 4 |
+| False alarm | 46 (28 on load/network, 4 repeats) | 1 (a repeat) |
+| Acted on early / too recent | 0 / 0 | 0 / 0 |
+| Incidents warned / missed / before forecasting | 5 / 12 / 1 | 4 / 19 / 15 |
+| **Precision** | **10% (5 of 51)** | **80% (4 of 5)** |
+| **Recall** | **29% (5 of 17)** | **17% (4 of 23)** |
+| Median warning time | 13 min 42 s | 3 min 48 s |
+
+What this does **not** prove: the container numbers come from 5 warnings in
+SIMULATED faults, far too few to generalise; one of the 4 "correct" (warning
+#55) was followed by incident #149 from a *different* fault test started 5
+minutes later on the same container, which the rule cannot tell apart; most
+container incidents are fast faults that give no run-up, so the low recall is
+expected; host incidents may include SIMULATED LOAD runs that are not
+recorded as such; and none of this measures the Isolation Forest, whose own
+score is still **0% precision, 0% recall** (model v45: 25 flagged, 0 correct,
+25 false alarms, 7 missed, 1,510 held-back readings).
+
+![Early-warning track record](docs/screenshots/23-early-warning-track-record.png)
+
 ## Using the Predictions page
 
 - **Risk right now**: the overall score, then one gauge per metric. Each gauge
@@ -2034,9 +2099,13 @@ Other limits to be aware of:
   arrival time. A checkbox swaps every chart for a table of the same numbers.
 - **Predicted failures**: forecasts only, in their own table, with the model
   version that produced each one.
-- **The model**: version, when it was trained, how many readings it learned
-  from, the measured scores (or the reason there are none), and the
-  **Retrain model** button. A refused attempt is shown in full.
+- **The model and the warning record**: on the left the model card: version,
+  when it was trained, how many readings it learned from, its score under
+  **Anomaly model accuracy (Isolation Forest)** (or the reason there is none),
+  and the **Retrain model** button. A refused attempt is shown in full. On the
+  right the **Early-warning track record**, which judges the complete warning
+  system, not the model alone (see
+  [Early-warning track record](#early-warning-track-record)).
 
 ## Running the demo
 
@@ -2129,6 +2198,7 @@ seconds a **critical** incident opens and the path becomes
 | `GET /api/predictions/history?range=1h` | Stored predictions: `15m`, `1h`, `6h`, `24h`, `7d` |
 | `GET /api/predicted-incidents?status=open&limit=100` | Predicted failures, kept apart from real incidents |
 | `GET /api/model/info` | Model version, when it was trained, how many samples, the measured scores, and the last training attempt |
+| `GET /api/predictions/track-record` | Read-only: every stored warning judged as correct, false alarm, acted on early or too recent; missed incidents; precision, recall and median warning time per host and containers (`null` + "Not measured" when there is nothing to divide by) |
 | `POST /api/predict/train` | Trains now. 200 with the new model's details, or **422** with the real numbers if there is too little data |
 | `GET /api/remediation/actions?status=&limit=100` | Every remediation action, newest first, with before/after metrics and verification (Phase 4) |
 | `GET /api/remediation/pending` | Proposals waiting for a human with `seconds_left`, incidents "left for a human", and the settings (dry run, approvals enabled) |
@@ -2377,13 +2447,15 @@ real connection to a closed port to prove the "database down" messages.
 | `test_environments.py` | Phase 13: environments.yml and its fallback, the compose limits / labels / ports / pinned images, **socket-proxy permissions unchanged**, the `cloud-sim` job kept apart, **the host numbers unchanged**, CMDB / SLA / learning / resources kept separate, **the Deployment Agent refusing the simulated clouds**, **incidents in two environments at once stay separate**, **one environment down ("No data", never 0)**, and Prometheus down |
 | `test_logs.py` | Phase 13: safe LogQL filters, **dangerous and very long log text**, lines never changing an action, the 5-minute evidence window, the report counts, **"No log lines found"**, **Loki down** (retries, gives up, slow; the whole workflow still works), evidence never overwritten, the logs API, and the demo app (no secrets, no query strings, a full queue, the push format, a quick shutdown) |
 | `test_report_fix_wait.py` | Phase 14: the automatic incident report **waits while the fix is proposed, approved or running** (both the ticker and the agent-message path), shows the final result, says **"result not known yet"** after `REPORT_FIX_WAIT_MINUTES`, **a backend restart during the wait**, no duplicates, old reports unchanged, manual reports never held back, and the Reporting Agent's "noted: waits" reply |
+| `test_track_record.py` | After Phase 14: the early-warning track record. **Every group** (correct, false alarm, acted on early, too recent), an incident winning over a fix, fixes that do not count, **warning before incident** (also at the same moment), the **60-minute edge**, metric and target both matching, **one-to-one** both ways, repeat warnings, missed and before-forecasting incidents, **empty data and "Not measured"**, a real 0%, host and containers apart, and the endpoint changing no row |
 | `test_learning.py` | Phase 12: the score formula, **no data, too little data**, the setting, **only successes, only failures**, **excluded results** (dry run, expired, rejected, unknown, read-only), demo versions as one service, watch first, came back, only what was known at the time, **several matching rules** (a separate test playbook and test database), **a riskier choice refused**, a tie, the earlier choice kept, **a rejection respected**, the real playbook, the replay, **learning never approves or runs anything**, **a database error (the playbook still works)**, learning off, and a new result used at once |
 
 With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
 `requirements-dev.txt`). Phase 7 result: **363 passed**; Phase 9 result:
 **431 passed**; Phase 10 result: **466 passed**; Phase 11 result: **524 passed**;
 Phase 12 result: **555 passed**; Phase 13 result: **632 passed**; Phase 14
-result: **650 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
+result: **650 passed**; with the early-warning track record: **680 passed**
+(see [TEST_REPORT.md](TEST_REPORT.md)).
 
 The unit tests need Python 3.11+ on the computer, once:
 `cd backend; python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt`.
@@ -2656,6 +2728,19 @@ without the fix):
 | With Prometheus stopped, the Predictions page kept showing the last stored score as "Risk right now" | No current score is shown when the last run could not make one; a score read back after a restart, or older than 60 s, is labelled | `test_an_old_score_is_never_shown_as_current_while_prometheus_is_down` |
 
 ## Known limitations
+
+Early-warning track record (after Phase 14):
+
+- **Small and mostly SIMULATED.** Containers: 5 warnings, all in SIMULATED
+  FAULT tests (80% precision, 17% recall). Host: 10% precision, 29% recall,
+  and host incidents may include SIMULATED LOAD runs, not recorded as such.
+- **The 60-minute rule cannot tell faults apart.** Warning #55 counts as
+  correct because the next, separate fault test on the same container opened
+  incident #149 five minutes later.
+- **"Acted on early" cannot be judged**: nobody knows whether the incident
+  would have come. It is shown apart and never counted as correct.
+- **Load and network warnings can never be followed by an incident** (no
+  incident limit), so they always count as false alarms.
 
 Phase 14 (found in the final tests):
 
@@ -3027,7 +3112,8 @@ section, on the page, in the PDF and in the CSV.
 | 11 | Event-driven runs, agent messages, read-only A2A | Done |
 | 12 | Adaptive learning (advice and ranking only) | Done |
 | 13 | Environments (local REAL, aws-sim and azure-sim SIMULATED), central logs with Loki | Done (SIMULATED clouds) |
-| 14 | Final fix (report waits for the fix's result), full test, documents | Done (this version) |
+| 14 | Final fix (report waits for the fix's result), full test, documents | Done |
+| after 14 | Early-warning track record (read-only; judges the whole warning system) | Done (this version) |
 
 Every agent is now real. Each phase replaced a stub with a real agent that has
 the same `run(state)` method, so the graph, the routing and the database never

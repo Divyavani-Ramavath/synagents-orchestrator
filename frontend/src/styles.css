@@ -567,6 +567,29 @@ button.primary:disabled {
   align-self: flex-start;
   margin-top: 4px;
 }
+/* Early-warning track record card: figures carry their counts, so smaller. */
+.track-card .score-row {
+  flex-wrap: wrap;
+  gap: 16px 24px;
+}
+.track-value {
+  font-size: 1.05rem;
+}
+.track-counts {
+  width: auto;
+  margin: 4px 0 8px;
+  font-size: 0.9rem;
+}
+.track-counts th {
+  font-weight: normal;
+  color: var(--text-secondary);
+  text-align: left;
+  padding-right: 16px;
+}
+.track-counts td {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
 .table-toggle {
   color: var(--text-secondary);
   font-size: 0.9rem;

@@ -907,3 +907,120 @@ At the end: no fault active on 8089, 8091 or 8092, nothing pending.
 - A backend restart during the report wait **live** (tested with a new service
   on the same database).
 - The approve confirmation dialog in a screenshot (needs a token typed in).
+
+## After Phase 14: early-warning track record
+
+Branch `early-warning-track-record`, 2026-12-26. A read-only check of whether
+the **stored** warnings (`predicted_incidents`) came true, compared with the
+real `incidents` on the same metric and target. It judges the complete
+warning system, not the Isolation Forest alone. Nothing was changed in the
+model, its score, the test split, any threshold, the 60-minute window or any
+approval rule, and nothing was tuned.
+
+### Rules (as coded in `backend/app/ml/track_record.py`)
+
+- The reports' match rule and window (`REPORT_PREDICTION_WINDOW_MINUTES` = 60),
+  made stricter: the incident must open **after** the warning, and matching is
+  **one-to-one** (oldest warning first, each claims the earliest unclaimed
+  incident in its window).
+- Groups: **correct**; **false alarm** (also load/network warnings, which have
+  no incident limit, and repeat warnings whose incident was already claimed);
+  **acted on early** (a real fix, not read-only and really run, after the
+  warning and before any incident on that metric and target; never counted as
+  correct); **too recent to judge**.
+- **Missed**: an incident on a metric with a limit and no matched warning.
+  Incidents before the first stored forecast for that metric are "before
+  forecasting began", not judged.
+- No denominator: `null` and **"Not measured"**, never 0% or 100%.
+
+### Unit tests
+
+Full backend suite: **680 passed** in 193 s (650 before + 30 new). Dashboard:
+**9 passed** (5 before + 4 new), `npm run build` succeeded.
+`tests/test_track_record.py`: **30 tests**, all passed. They cover every group,
+an incident winning over a fix, a fix outside the window or on another
+container, only fixes that really ran (rejected, expired, not_needed, dry_run
+and read-only are ignored), the warning-before-incident rule (also at the same
+moment), the 60-minute edge (60 in, 61 out), metric and target both matching,
+one-to-one in both directions, repeat warnings, missed and before-forecasting
+incidents, empty data, "Not measured", a real 0%, host and containers apart,
+and the endpoint changing no row (counts of four tables before and after) and
+refusing POST (405). Frontend: 4 new tests for the text ("Not measured", a real
+0% with its counts, durations, denominators).
+
+### Live result (`GET /api/predictions/track-record`, 2026-12-26 15:30 UTC)
+
+| | Host metrics | Demo containers (SIMULATED) |
+|---|---|---|
+| Warnings | 51: cpu 16, load 19, memory 7, network 9 | 5: container_cpu |
+| Correct | 5 (all cpu) | 4 |
+| False alarm | 46 (load 19, network 9, memory 7, cpu 11; 4 are repeats) | 1 (a repeat) |
+| Acted on early | 0 | 0 |
+| Too recent | 0 | 0 |
+| Incidents warned | 5 | 4 |
+| Incidents missed | 12 | 19 |
+| Before forecasting began | 1 | 15 |
+| **Precision** | **10% (5 of 51)** | **80% (4 of 5)** |
+| **Recall** | **29% (5 of 17)** | **17% (4 of 23)** |
+| Median warning time | 822 s (13 min 42 s) | 228 s (3 min 48 s) |
+
+First stored forecast: host metrics 2026-12-21 17:15:08 UTC, container_cpu
+2026-12-24 11:53:44 UTC. All 55 incidents were placed: host 5 + 12 + 1 = 18
+cpu incidents; containers 4 + 19 + 15 = 38 (demo-v1 34, demo-v2 1, aws-sim 1,
+azure-sim 2). There are no memory or disk incidents.
+
+The model card at the same time (model v45, retrained on schedule since the
+Phase 14 v41): **0% precision, 0% recall, 0% F1**: 1,510 held-back readings,
+25 flagged, 0 correct, 25 false alarms, 7 missed. Its numbers were not changed;
+only its heading now reads "Anomaly model accuracy (Isolation Forest)".
+
+### Checked by hand with SQL
+
+1. **Host cpu.** SQL listed every (warning, incident) pair on cpu/host within
+   (opened, opened + 60 min]: 14 pairs from 9 warnings. Applying one-to-one by
+   hand: 3 -> #2, 11 -> #3, 32 -> #81, 34 -> #115, 44 -> #145 (5 correct);
+   13, 14, 18, 20 only had #2 or #3, already claimed (4 repeats); #116 is in
+   warning 34's window but 34 took #115 first, so #116 is missed. Lead times
+   245, 552, 822, 2303, 3479 s: median 822 s. 17 cpu/host incidents after the
+   first forecast, 1 before. **Match** with the API (5 correct, 4 repeats,
+   5 of 17, 822.5 s).
+2. **Warnings #40/#41 (demo-v1).** #40 (12:07:24) -> incident #127
+   (12:16:37). #41 opened 12:14:46; #127 is in its window too, and restart #58
+   (proposed for #41, not read-only, succeeded) ran at 12:23:18, **after**
+   #127. So #41 is not correct (one-to-one) and not acted on early (the fix
+   did not come before every incident): a repeat false alarm. **Match.**
+
+**Bug found by this check, and fixed before the commit:** the first version
+put #41 in "acted on early", because it only looked for a fix before an
+*unclaimed* incident. The rule is now "before **any** incident on that metric
+and target", with a test that copies this case.
+
+### What the numbers do not prove
+
+- **Warning #55 is "correct" by coincidence of testing.** In the Phase 14
+  live test, restart #64 for warning #55 ran before any incident (that fault
+  never opened one). Incident #149 came 5 min 25 s after #55 from the next,
+  separate **fast fault** test on the same container. The rule cannot tell
+  faults apart, so it counts #55 as correct; without that later test it would
+  have been "acted on early". The rule was not changed for this one case.
+- The container numbers rest on **5 warnings**, all in SIMULATED faults: far
+  too few to say how the system would do on real failures.
+- Most container incidents (fast faults, before-forecasting runs) have no
+  run-up, so no warning was possible; the low container recall says that,
+  not that the trend line is broken.
+- 28 of the 51 host warnings are on load and network, which have no incident
+  limit, so no incident can ever follow them. They are counted as false
+  alarms, as the rules say; leaving them out would be tuning.
+- Host incidents may include SIMULATED LOAD runs (`scripts/demo-load.ps1`);
+  which ones is not recorded.
+- "Acted on early" is 0 here, so the question "would the fix have prevented an
+  incident?" is not measured at all.
+- None of this measures the Isolation Forest: its own score is still 0%.
+
+### Rebuild and browser check
+
+`docker compose up -d --build`: all 14 containers up, backend and frontend
+healthy. Headless Edge on the Predictions page, light and dark: **0 console
+errors or warnings, 0 page errors, 0 failed requests**; both cards side by
+side; then all 11 tab views again: 0 problems each. Screenshot:
+`docs/screenshots/23-early-warning-track-record.png`.

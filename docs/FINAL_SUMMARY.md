@@ -37,8 +37,8 @@ everything again.
 
 | Test | Result |
 |---|---|
-| Backend tests (pytest) | **650 passed** in 164.97 s (Phase 14). Earlier: Phase 7 363, Phase 9 431, Phase 10 466, Phase 11 524, Phase 12 555, Phase 13 632 |
-| Dashboard tests | **5 passed, 0 failed**; `npm run build` succeeded |
+| Backend tests (pytest) | **680 passed** in 193 s with the early-warning track record; **650 passed** in 164.97 s (Phase 14). Earlier: Phase 7 363, Phase 9 431, Phase 10 466, Phase 11 524, Phase 12 555, Phase 13 632 |
+| Dashboard tests | **9 passed, 0 failed** (5 in Phase 14 + 4 for the track record); `npm run build` succeeded |
 | Rebuild | Every service with a health check healthy; Loki ready; demo-v2 and demo-v3-broken stopped by the backend (exit 0) |
 | Clean install (separate project `synagentstest`, own ports, network, volumes, example secrets) | Healthy from an empty database in about 1 minute (39 s to build and start, with images cached); removed afterwards; the real data untouched |
 | Browser check | 11 views, **0 console errors or warnings**, 0 page errors, 0 failed requests |
@@ -79,10 +79,33 @@ history comes from SIMULATED FAULT tests.
 
 ## Measured model accuracy
 
-Model v41, trained on 4,477 readings over 4.8 days, tested on 1,343 readings
-it never saw: 47 alarms, all false; 38 readings before a real incident, all
-missed: **precision 0%, recall 0%**. The early warnings come from the trend
-line, not from this model.
+Anomaly model accuracy (Isolation Forest), Phase 14: model v41, trained on
+4,477 readings over 4.8 days, tested on 1,343 readings it never saw: 47
+alarms, all false; 38 readings before a real incident, all missed:
+**precision 0%, recall 0%**. After scheduled retraining, v45 (26 December):
+1,510 readings, 25 flagged, all false, 7 missed: still **0%**. The early
+warnings come from the trend line, not from this model.
+
+## Early-warning track record (after Phase 14)
+
+Did the warnings the system really stored come true? This judges the complete
+warning system, not the ML model alone. Same metric and target, incident after
+the warning, within 60 minutes, one-to-one. Live, 2026-12-26 15:30 UTC:
+
+| | Host metrics | Demo containers (SIMULATED) |
+|---|---|---|
+| Warnings | 51 | 5 |
+| Correct / false alarm | 5 / 46 (28 on load/network, 4 repeats) | 4 / 1 (a repeat) |
+| Acted on early / too recent | 0 / 0 | 0 / 0 |
+| Incidents warned / missed / before forecasting | 5 / 12 / 1 | 4 / 19 / 15 |
+| **Precision** | **10% (5 of 51)** | **80% (4 of 5)** |
+| **Recall** | **29% (5 of 17)** | **17% (4 of 23)** |
+| Median warning time | 13 min 42 s | 3 min 48 s |
+
+It does not prove much: the container figures are 5 warnings in SIMULATED
+faults, and one "correct" (#55) is the next fault test opening incident #149
+five minutes later; host incidents may include SIMULATED LOAD; "acted on
+early" is 0, so whether a fix prevents an incident is not measured.
 
 ## Exact versions
 
@@ -108,6 +131,9 @@ line, not from this model.
 - **A2A covers only the Monitoring and Reporting agents**, read-only.
 - **The ML model's accuracy is 0%** on this computer's history; the trend
   line does the useful work.
+- **The early-warning track record is small and mostly SIMULATED**: host 10%
+  precision / 29% recall, containers 80% / 17% from only 5 warnings; the
+  60-minute rule cannot tell two separate faults on the same container apart.
 - **Learning and resource advice only advise**; most learning data is from
   SIMULATED FAULT tests.
 - **SLA uptime is measured for 5 of 13 services.**

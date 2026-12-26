@@ -65,6 +65,8 @@ export const getCurrentPredictions = (signal) => getJson('/api/predictions/curre
 export const getPredictedIncidents = (signal) =>
   getJson('/api/predicted-incidents?limit=50', signal)
 export const getModelInfo = (signal) => getJson('/api/model/info', signal)
+// Read-only: did the stored warnings come true? Judges the whole warning system.
+export const getTrackRecord = (signal) => getJson('/api/predictions/track-record', signal)
 export const getStoredMetrics = (range, signal) =>
   getJson(`/api/metrics/stored?range=${encodeURIComponent(range)}`, signal)
 
