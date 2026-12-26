@@ -20,6 +20,14 @@
 #                  just: read container/image details and logs, start, restart,
 #                  stop. It can NOT create, delete or exec anything. It is not
 #                  published on this computer at all: only the backend reaches it.
+#   loki           Phase 13: Grafana Loki keeps the apps' OWN log lines for 7
+#                  days. The apps send them; if Loki is down they carry on.
+#   aws-sim, azure-sim
+#                  Phase 13: two SIMULATED clouds. NO cloud account is used:
+#                  each is one small container on THIS computer, made from the
+#                  demo-app image with the same limits. Their CPU is really
+#                  measured; only the cloud is simulated. They may be restarted
+#                  after approval, but they are not deployable versions.
 #   demo-v1/v2/v3-broken
 #                  the demo app, one container per version. "up" creates and
 #                  starts all three; within 10 seconds the backend stops the
@@ -49,6 +57,11 @@ x-demo-version: &demo-version
   environment:
     FAULT_MAX_SECONDS: 600
     FAULT_RAMP_SECONDS: 480  # the SLOW fault reaches the CPU limit after 8 minutes
+    # Phase 13: its own log lines go to Loki, labelled with these.
+    ENVIRONMENT: local
+    PROVIDER: local
+    SERVICE_NAME: demo-app
+    LOKI_URL: http://loki:3100
   volumes:
     # The one folder clean_temp_files may empty (DEMO_TEMP_DIR in .env).
     - ./demo/scratch:/scratch
@@ -56,6 +69,24 @@ x-demo-version: &demo-version
     - monitoring  # so Prometheus can scrape demo-vN:8080/metrics
   # Docker's own view of /health (shown on the Deployments page). The agent
   # does its own, stricter checks; it does not rely on this one.
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+
+# Phase 13: a SIMULATED cloud. It REUSES the demo-app v1 image (built by
+# demo-v1; pull_policy: never, so Compose never looks for it online) with the
+# same limits. No scratch folder, no "deployable" label.
+x-cloud-sim: &cloud-sim
+  image: ${COMPOSE_PROJECT_NAME:-synagents}-demo-app:v1
+  pull_policy: never
+  restart: unless-stopped
+  cpus: 0.5
+  mem_limit: 128m
+  pids_limit: 64
+  networks:
+    - monitoring  # Prometheus scrapes it (job "cloud-sim"); it reaches loki:3100
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
     interval: 10s
@@ -190,6 +221,24 @@ services:
       timeout: 5s
       retries: 10
 
+  # --- Phase 13: central logs ------------------------------------------------------
+
+  loki:
+    # Pinned version (v3.7.11, released 2026-11-27, marked "Latest" on GitHub).
+    # One process, files on a named volume, 7 days of retention
+    # (monitoring/loki/loki.yml). The image has no shell, so there is no Docker
+    # healthcheck: the backend asks GET /ready and shows the answer.
+    image: grafana/loki:3.7.11
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./monitoring/loki:/etc/loki:ro
+      - loki-data:/loki
+    ports:
+      - "127.0.0.1:${LOKI_PORT:-3100}:3100"
+    networks:
+      - monitoring  # the apps push to it, the backend and Grafana read it
+
   # --- Phase 4 -----------------------------------------------------------------
 
   socket-proxy:
@@ -251,6 +300,8 @@ services:
       # Phase 11: passed on from .env (or the shell). Empty = switched off.
       EVENT_WEBHOOK_SECRET: ${EVENT_WEBHOOK_SECRET:-}
       A2A_TOKEN: ${A2A_TOKEN:-}
+      # Phase 13: read-only LogQL queries for the incident evidence and Logs page.
+      LOKI_URL: http://loki:3100
     volumes:
       # The trained model, kept on this computer so a rebuild does not lose it.
       - ./backend/models:/app/models
@@ -338,6 +389,45 @@ services:
     ports:
       - "127.0.0.1:${DEMO_V3_PORT:-8090}:8080"
 
+  # --- Phase 13: two SIMULATED clouds ---------------------------------------------
+  # The settings they share are in x-cloud-sim at the top of this file.
+
+  aws-sim:
+    <<: *cloud-sim
+    container_name: ${COMPOSE_PROJECT_NAME:-synagents}-aws-sim
+    environment:
+      FAULT_MAX_SECONDS: 600
+      FAULT_RAMP_SECONDS: 480
+      ENVIRONMENT: aws-sim
+      PROVIDER: aws
+      SERVICE_NAME: aws-sim-app
+      SIMULATED_CLOUD: AWS-style
+      LOKI_URL: http://loki:3100
+    labels:
+      synagents.remediable: "true"      # may be restarted, after a person approves
+      synagents.environment: aws-sim    # NOT synagents.deployable: never deployed
+      synagents.simulated: "true"
+    ports:
+      - "127.0.0.1:${AWS_SIM_PORT:-8091}:8080"
+
+  azure-sim:
+    <<: *cloud-sim
+    container_name: ${COMPOSE_PROJECT_NAME:-synagents}-azure-sim
+    environment:
+      FAULT_MAX_SECONDS: 600
+      FAULT_RAMP_SECONDS: 480
+      ENVIRONMENT: azure-sim
+      PROVIDER: azure
+      SERVICE_NAME: azure-sim-app
+      SIMULATED_CLOUD: Azure-style
+      LOKI_URL: http://loki:3100
+    labels:
+      synagents.remediable: "true"
+      synagents.environment: azure-sim
+      synagents.simulated: "true"
+    ports:
+      - "127.0.0.1:${AZURE_SIM_PORT:-8092}:8080"
+
 networks:
   default: {}
   docker-proxy: {}
@@ -354,3 +444,4 @@ volumes:
   alertmanager-data:
   grafana-data:
   postgres-data:
+  loki-data:

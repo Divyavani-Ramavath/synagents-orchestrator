@@ -55,6 +55,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from .. import environments
 from ..deployment.versions import VERSIONS
 
 # Must match global.scrape_interval in monitoring/prometheus/prometheus.yml.template.
@@ -93,6 +94,12 @@ def measurements() -> dict[str, Measurement]:
         "demo-app": Measurement(
             "containers", healthy, 'Prometheus scrapes each demo version every 5 s (job '
             '"containers"). Up when v1 or v2 answered; v3-broken (SIMULATED FAULT) is not counted.'),
+        # Phase 13: each SIMULATED cloud's app, from its own job, never mixed with demo-app.
+        **{env.services[0]: Measurement(
+            "cloud-sim", env.containers,
+            f'Prometheus scrapes {env.name} every 5 s (job "cloud-sim"). SIMULATED cloud: '
+            "a container on this computer, really measured.")
+           for env in environments.all_environments() if env.simulated},
     }
 
 
@@ -179,15 +186,18 @@ async def fetch_slots(prometheus, start_ts: int, end_ts: int) -> dict[str, dict]
     step = bucket_seconds(end_ts - start_ts)
     jobs = measurements()
     first = start_ts + step  # the first slot is (start, start + step]
+    # Each job is asked once, even when several services share it (Phase 13:
+    # aws-sim-app and azure-sim-app are both in job "cloud-sim").
+    names = list(dict.fromkeys(m.job for m in jobs.values()))
     queries = []
-    for m in jobs.values():
-        selector = f'up{{job="{m.job}"}}[{step}s]'
+    for job in names:
+        selector = f'up{{job="{job}"}}[{step}s]'
         queries += [prometheus.query_range_all(f"count_over_time({selector})", first, end_ts, step),
                     prometheus.query_range_all(f"sum_over_time({selector})", first, end_ts, step)]
     answers = await asyncio.gather(*queries)
-    return {name: {"slots": combine(answers[2 * i], answers[2 * i + 1], m.containers, step),
-                   "step": step}
-            for i, (name, m) in enumerate(jobs.items())}
+    by_job = {job: (answers[2 * i], answers[2 * i + 1]) for i, job in enumerate(names)}
+    return {name: {"slots": combine(*by_job[m.job], m.containers, step), "step": step}
+            for name, m in jobs.items()}
 
 
 # --- fix time ----------------------------------------------------------------------

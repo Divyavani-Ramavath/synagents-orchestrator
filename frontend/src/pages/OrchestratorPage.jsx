@@ -16,6 +16,7 @@ import AgentConversation from '../components/AgentConversation.jsx'
 import AgentGraph from '../components/AgentGraph.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
 import IncidentsTable from '../components/IncidentsTable.jsx'
+import { byEnvironment, EnvFilter } from '../components/EnvBadge.jsx'
 import RunHistory from '../components/RunHistory.jsx'
 import { formatPercent } from '../format.js'
 import { usePolling } from '../hooks/usePolling.js'
@@ -38,6 +39,7 @@ export default function OrchestratorPage() {
   const status = usePolling(loadStatus, REFRESH_MS)
   const graph = usePolling(getOrchestratorGraph, 60_000)
   const incidents = usePolling(loadIncidents, REFRESH_MS)
+  const [incidentEnv, setIncidentEnv] = useState('') // Phase 13: '' = every environment
   const actions = usePolling(loadActions, REFRESH_MS)
   const pending = usePolling(getPendingRemediation, REFRESH_MS)
   const deployments = usePolling(getDeploymentVersions, REFRESH_MS)
@@ -123,7 +125,13 @@ export default function OrchestratorPage() {
       <section aria-labelledby="incidents-heading">
         <h2 id="incidents-heading">Incidents</h2>
         {incidents.error && <ErrorNote error={incidents.error} />}
-        {incidents.data && <IncidentsTable incidents={incidents.data.incidents} />}
+        {incidents.data && (
+          <>
+            <EnvFilter id="incident-env" rows={incidents.data.incidents} value={incidentEnv}
+              onChange={setIncidentEnv} />
+            <IncidentsTable incidents={byEnvironment(incidents.data.incidents, incidentEnv)} />
+          </>
+        )}
       </section>
 
       <section aria-labelledby="activity-heading">

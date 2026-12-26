@@ -34,6 +34,12 @@ did and shows it to the approver ("restart_container worked 9 of 9 times in
 this situation"). It can only **advise and rank**; it never approves, runs,
 skips or hides anything. See [Adaptive learning](#adaptive-learning-phase-12).
 
+Phase 13 adds **three environments** (`local`, which is REAL, and two
+**SIMULATED** clouds, `aws-sim` and `azure-sim`, which are small containers on
+this computer: no cloud account is used) and **central logs** with Grafana
+Loki: each incident keeps the log lines from the 5 minutes before it opened.
+See [Environments and central logs](#environments-and-central-logs-phase-13).
+
 ![The dashboard](docs/screenshots/01-monitor.png)
 
 ## Quick start (Windows, Docker Desktop)
@@ -1203,6 +1209,184 @@ minutes before the restart was approved; the restart was still "verified"
 because the CPU was low afterwards. The verification checks the result, not
 whether the fix caused it.
 
+## Environments and central logs (Phase 13)
+
+Phase 13 watches **three environments** and collects the apps' **own log
+lines** in one place (Grafana Loki).
+
+> **There is no cloud account and no cloud is used.** "aws-sim" and
+> "azure-sim" are two small containers **on this computer**. Their CPU
+> readings are real measurements of those containers; **only the cloud is
+> simulated**. Everywhere they appear (dashboard, reports, logs, the app's own
+> page) they are marked **SIMULATED**.
+
+### The three environments
+
+They are listed in [backend/environments.yml](backend/environments.yml):
+
+| Environment | Label | What it really is | Containers | CMDB service | Port |
+|---|---|---|---|---|---|
+| `local` | **REAL** | This computer (Node Exporter) and the demo app | demo-v1, demo-v2, demo-v3-broken | docker-host, demo-app | 8088 |
+| `aws-sim` | **SIMULATED** AWS-style cloud | A container on this computer | aws-sim | aws-sim-app | 8091 |
+| `azure-sim` | **SIMULATED** Azure-style cloud | A container on this computer | azure-sim | azure-sim-app | 8092 |
+
+If the file is missing or wrong, the built-in copy of the same three is used
+and the error is shown on the Environments page.
+
+**The two simulated clouds** reuse the demo app image (v1) with **the same
+limits** as the demo app: `cpus: 0.5`, `mem_limit: 128m`, `pids_limit: 64`.
+Each has its own port (bound to `127.0.0.1`) and its own SIMULATED FAULT
+button: <http://localhost:8091> and <http://localhost:8092>. Their image is
+built locally (`pull_policy: never`), so no new image is downloaded for them.
+
+**Prometheus** scrapes them in their **own job, `cloud-sim`**, with the labels
+`environment`, `provider` and `simulated="true"`. They are **not** in the job
+`node`: the host numbers take an average or a maximum over that job, and
+adding another machine there would mix the machines. A test checks that every
+host query still reads only `job="node"` and that the host numbers are
+exactly the same as before.
+
+### They go through the same workflow
+
+A problem on aws-sim goes through the same steps as one on the demo app:
+monitoring -> prediction -> incident -> proposed restart -> **your approval**
+(the approver token, unchanged) -> verification -> report. Every approval rule
+is exactly as it was.
+
+- **Restart: yes, after approval.** The containers carry the label
+  `synagents.remediable=true`, like the demo app.
+- **Deploy: never.** They are not deployable versions. The Deployment Agent
+  wraps its Docker client so that start, stop and restart **refuse** any
+  container that is simulated or not one of the demo versions (error
+  `not_deployable`), even if the rest of the code asked for it.
+- **Their own CMDB services** (`aws-sim-app`, `azure-sim-app`, and `loki`)
+  were added at the end of `services.yml`. As before, a service is added only
+  if its name is new, so your edits are never overwritten.
+- **Separate numbers.** SLA uptime has its own measurement per environment;
+  learning keys each situation by CMDB service, so a restart of aws-sim never
+  counts for the demo app and the other way round.
+- **One environment cannot block another.** Each environment's numbers come
+  from separate queries; a cooldown or an open incident is per target. If an
+  environment stops answering, its card shows **"No data"**, never 0.
+
+### Central logs (Grafana Loki)
+
+- **Loki `grafana/loki:3.7.11`**, one container, port `127.0.0.1:3100`, its data
+  in the volume `loki-data`. Configuration: [monitoring/loki/loki.yml](monitoring/loki/loki.yml).
+  **Retention: 7 days** (`retention_period: 168h`, the compactor deletes older
+  lines). Usage reporting to Grafana Labs is switched off.
+- **Who sends lines:** the demo app and the two simulated clouds send their
+  **own** log lines (start, requests, fault started and stopped, high CPU,
+  shutdown) with the labels `service`, `environment` and `level`.
+- **If Loki is down**, the apps keep working: lines wait in a small queue
+  (1,000 lines) and are dropped when it is full; the sender waits at most 2 s.
+  At shutdown the app waits at most 3 s for its last work, then exits anyway.
+  The backend's own workflow does not need Loki at all.
+- **Never logged:** tokens, passwords and request headers. The app logs only the
+  method, the path **without** its query string and the status code; text
+  that looks like a password, token or `Authorization` value is replaced by
+  `[REDACTED]`.
+- **Log text is untrusted.** Control characters are removed and each line is cut
+  to 500 characters. The dashboard shows it as plain text (never as HTML).
+  Log lines are only evidence: nothing reads them to start, approve or
+  change an action.
+- **Evidence for each incident:** about 10 s after an incident opens, the backend
+  saves the lines of that environment and service from the **5 minutes before
+  it opened** (at most 100, in the new table `incident_log_evidence`), with a
+  count by level. If Loki is down it tries again for 30 minutes, then stores
+  the error. The saved evidence is never overwritten. The incident report
+  shows the count ("Log lines in the 5 minutes before: 4 (1 warning, 3 info)")
+  or **"No log lines found"**.
+- **Grafana** has Loki as a data source (`Loki`), so you can also explore the
+  lines there.
+
+### On the dashboard
+
+- **Environments** tab: one card per environment with a **REAL** or
+  **SIMULATED** label, its status (up, down or no data), services, CPU, open
+  incidents and uptime, a link to its fault button, and whether Loki is ready.
+- The incident list and the Remediation lists have an **Environment** column
+  and filter.
+- **Logs** tab: filters for environment, service, level and time; each incident
+  has a **Logs** link that opens the lines saved for it.
+
+### Adding a real cloud VM later (NOT TESTED)
+
+**This was not built or tested.** It is a description of how it could be
+done. Never open port 9100 to the internet: Node Exporter has no login, and
+anyone who can reach it can read details of the machine.
+
+1. On the VM, run Node Exporter so that it listens **only on a private
+   address**, for example `--web.listen-address=10.8.0.2:9100`, the VPN's
+   address. The cloud firewall (security group / network security group)
+   keeps 9100 **closed** to the internet.
+2. Connect this computer to the VM over a **private connection**: a VPN such
+   as WireGuard, or an SSH tunnel
+   (`ssh -N -L 127.0.0.1:19100:127.0.0.1:9100 user@vm`).
+3. Add a **separate Prometheus job** (never the job `node`) with the labels
+   `environment` and `provider`, for example:
+
+   ```yaml
+   - job_name: cloud-vm
+     static_configs:
+       - targets: ["10.8.0.2:9100"]
+         labels: {environment: "aws-vm", provider: "aws"}
+   ```
+4. Add the environment to `environments.yml` with `simulated: false`, and a
+   CMDB service for it. The dashboard code would also need the host queries
+   for that job; this is the part that has not been written.
+
+### Part A: a fix that was not needed is not counted
+
+Found in Phase 12: some restarts were counted as successes although the CPU
+was **already below its recovery level before the restart**.
+
+- **Just before an approved disruptive action runs**, the metric is read again.
+  If it has already recovered, the action is **not run** and gets the new
+  status **`not_needed`** ("Not needed: container_cpu on ... was 4.6, already
+  below 70, just before the action. Nothing was run."). If the reading fails,
+  it runs exactly as before. A new status was needed: none of the old ones
+  means "approved, but nothing was run" (`succeeded` would count as a fix,
+  `failed` as a failure, `rejected` as a person's decision).
+- **In the learning score**, these and the older restarts that started below the
+  recovery level are shown separately as **"already recovered before the fix"**
+  and not counted. Stored history was not changed: this is worked out when
+  the numbers are read.
+
+Real numbers (incident / container_cpu / critical / demo-app, restart_container):
+
+| | Counted | Successes | Score | 95% range | Already recovered before the fix |
+|---|---|---|---|---|---|
+| Before Part A | 9 | 9 | 0.9091 | 0.7392 to 1.0 | (not shown) |
+| After Part A | 7 | 7 | (7+1)/(7+2) = **0.8889** | **0.6836** to 1.0 | **2** (#52, #61) |
+
+(#58 was a predicted container_cpu warning: 1 of 1 became 0 of 0, with 1
+already recovered.)
+
+### Real results (2026-12-26)
+
+The live test on aws-sim, with the fault **still running** when you approved:
+
+| Time (UTC) | What happened |
+|---|---|
+| 06:34:12 | SIMULATED FAULT started on aws-sim |
+| 06:34:21 | Incident **#147** opened: container_cpu, critical, synagents-aws-sim, environment aws-sim, service aws-sim-app |
+| 06:34:26 | Restart **#62** proposed |
+| 06:37:50 | Approved by a person. CPU just before: **100.0%** (the fault was still running, so it was run) |
+| 06:37:51 | Restarted |
+| 06:38:21 | **Verified**: running, started again, container_cpu **4.6** (below 70) |
+
+- **local and azure-sim were not affected**: no incident or action on them; their
+  containers were not restarted (restart count 0, the same start time); CPU
+  during the fault: local 5.4%, azure-sim 4.9%.
+- **Evidence for #147**: 4 lines (3 info, 1 warning) from 06:29:21 to 06:34:21,
+  including `SIMULATED FAULT started: CPU load for up to 600s` and
+  `POST /fault/start 200`.
+- **Memory** (`docker stats --no-stream`, the whole stack): 690.90 MiB before,
+  791.20 MiB after (+100.30 MiB: Loki +60.37, aws-sim +19.14, azure-sim +30.84).
+
+See [TEST_REPORT.md](TEST_REPORT.md) for every result.
+
 ## Database tables
 
 Created automatically by the backend the first time it connects (SQLAlchemy
@@ -1227,6 +1411,7 @@ table (`incidents.target`); `Database.ensure_schema` adds it with one
 | `resource_samples` (Phase 10) | id, taken_at, service (CMDB name), container, cpu_cores, memory_bytes (without file cache), cpu_limit_cores, memory_limit_bytes (NULL = no limit set). One row per running container per minute; a stopped container has no row. Rows older than 7 days are deleted from **this table only**. A new table: no existing table was changed |
 | `agent_messages` (Phase 11) | id, message_id (**UNIQUE**), created_at, run_id, conversation_id (`incident:12`, `predicted:4`, `run:<id>` ...), sender, receiver, type, text (short), data (JSON: what the receiver reads), reply_to (the message_id it answers). A calm scheduled run stores one `run_summary`. Rows older than 7 days are deleted from **this table only**. A new table: no existing table was changed |
 | `learning_decisions` (Phase 12) | id, created_at, action_id, situation, options (JSON: each rule with its counts, score and range), playbook_choice, learned_choice, changed, used_learning, watch_first (JSON), reason (plain English), min_results. One row per proposal: what the system knew at that moment. Never deleted. A new table: no existing table was changed |
+| `incident_log_evidence` (Phase 13) | id, incident_id (**UNIQUE**), fetched_at, window_start, window_end (the 5 minutes before the incident opened), environment, service, query (the LogQL used), lines (JSON, at most 100, each cut to 500 characters), counts (JSON, per level), total, truncated, error. Saved once per incident and never overwritten. A new table: no existing table was changed. `remediation_actions.status` can now also be `not_needed` (Part A) |
 | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow (remediation and deployment) |
 
 A missing reading is stored as `NULL`, never as 0. No snapshot is written when
@@ -1328,6 +1513,8 @@ cannot reach them.
 | `NODE_EXPORTER_PORT` | 9100 | Node Exporter (host network, so it is a port of the Docker VM) |
 | `DEMO_APP_PORT` | 8088 | demo-app v1 |
 | `DEMO_V2_PORT` / `DEMO_V3_PORT` | 8089 / 8090 | demo-app v2 and v3-broken |
+| `AWS_SIM_PORT` / `AZURE_SIM_PORT` | 8091 / 8092 | The SIMULATED clouds aws-sim and azure-sim (Phase 13) |
+| `LOKI_PORT` | 3100 | Grafana Loki (Phase 13) |
 | *(none)* | 2375 | socket-proxy: **not published**; only the backend reaches it, on a private network |
 
 ### Running a second copy
@@ -1894,6 +2081,9 @@ seconds a **critical** incident opens and the path becomes
 | `GET /api/agent-messages/conversations` | Phase 11: the newest conversations, with message counts |
 | `POST /api/events/alertmanager` | Phase 11, **only for Alertmanager inside Docker** (nginx blocks it): header `Authorization: Bearer <EVENT_WEBHOOK_SECRET>`, an Alertmanager v4 payload. 202 = accepted (a run starts a moment later); 401/403 wrong or missing secret; 422 bad data; 503 no secret set |
 | `POST /a2a/monitoring/`, `POST /a2a/reporting/` | Phase 11: A2A JSON-RPC (`SendMessage`), header `Authorization: Bearer <A2A_TOKEN>`. Read-only answers. Agent Cards at `.../.well-known/agent-card.json` |
+| `GET /api/environments` | Phase 13: one card per environment (REAL or SIMULATED, status, services, CPU, open incidents, uptime; `null` = no data), whether Loki is ready, and the last log-evidence round. Read-only |
+| `GET /api/logs?environment=aws-sim&service=aws-sim-app&level=warning&minutes=60&limit=200` | Phase 13: log lines from Loki, newest first, cleaned and cut to 500 characters. Only known environments, services and levels are accepted (**422** `invalid_filter` otherwise, without asking Loki); **503** `loki_unavailable` when Loki does not answer |
+| `GET /api/incidents/{id}/logs` | Phase 13: the log lines saved as evidence for one incident (or that none were found). `GET /api/incidents` and `GET /api/remediation/actions` also take `environment=` |
 | `GET /api/learning` | Phase 12: what past fixes did, per situation (counts, score, 95% range, rejections, came back, watch first), the score over time, and the saved advice. Read-only. Each item of `GET /api/remediation/pending` also has `learning`: the advice saved for it |
 
 A missing reading is `null`, never `0`. Every error has the same format:
@@ -1998,6 +2188,11 @@ demonstrated in one sitting. They are a floor, not a recommendation: see
 Learning (Phase 12): `LEARNING_ENABLED` (true), `LEARNING_MIN_RESULTS` (5
 verified results before a score is given) and `LEARNING_RECURRENCE_MINUTES`
 (10, the "came back" window).
+
+Environments and logs (Phase 13): `ENVIRONMENTS_PATH` (`environments.yml`),
+`LOKI_URL` (`http://loki:3100` in Docker; empty = logs off),
+`LOKI_TIMEOUT_SECONDS` (3), `LOG_EVIDENCE_MINUTES` (5),
+`LOG_EVIDENCE_MAX_LINES` (100) and `LOG_LINE_MAX_CHARS` (500).
 
 Advanced: `PROMETHEUS_URL`, `PROMETHEUS_TIMEOUT_SECONDS`, `DATABASE_URL`,
 `POSTGRES_HOST`, `DOCKER_PROXY_URL`, `PLAYBOOK_PATH` and `DEMO_TEMP_DIR`
@@ -2106,12 +2301,15 @@ real connection to a closed port to prove the "database down" messages.
 | `test_events.py` | Phase 11: **event rules equal limits.py** (and the backend's queries), the old alerts kept, Prometheus -> Alertmanager -> backend wiring, pinned image on 127.0.0.1, nginx block, **wrong or missing secret**, the approver token refused, a proxied call refused, **bad data**, a huge body, one normal run per alert, **alert values never used**, **repeats ignored**, **an alert storm -> one run**, the gap between event runs, **Alertmanager down (the schedule still runs)**, a failing event run, the follow-up trigger, and **no event can approve an action** |
 | `test_agent_messages.py` | Phase 11: a calm run stores one summary, **messages in the right order** with replies, the Predictive and Remediation agents read **only** their messages, a changed message changes the decision, a whole incident conversation (opened -> work order -> decision -> fix finished -> report made), answered messages not read again, **forged messages cannot approve**, 7-day deletion from this table only, and the runs endpoint |
 | `test_a2a.py` | Phase 11: each Agent Card has **one read-only skill**, the **official SDK client** asks "current health" and "latest incident report", Prometheus down (nothing invented), missing / wrong / approver token refused, no token set = 503, a raw JSON-RPC call, and "restart" / "approve" / "deploy" requests answered read-only with nothing changed |
+| `test_recovery_check.py` | Phase 13 part A: an approved restart is **not run when the metric already recovered** (`not_needed`), it runs when it has not, a failed reading behaves as before, dry runs unchanged, the API and reports, and learning shows "already recovered before the fix" without counting it |
+| `test_environments.py` | Phase 13: environments.yml and its fallback, the compose limits / labels / ports / pinned images, **socket-proxy permissions unchanged**, the `cloud-sim` job kept apart, **the host numbers unchanged**, CMDB / SLA / learning / resources kept separate, **the Deployment Agent refusing the simulated clouds**, **incidents in two environments at once stay separate**, **one environment down ("No data", never 0)**, and Prometheus down |
+| `test_logs.py` | Phase 13: safe LogQL filters, **dangerous and very long log text**, lines never changing an action, the 5-minute evidence window, the report counts, **"No log lines found"**, **Loki down** (retries, gives up, slow; the whole workflow still works), evidence never overwritten, the logs API, and the demo app (no secrets, no query strings, a full queue, the push format, a quick shutdown) |
 | `test_learning.py` | Phase 12: the score formula, **no data, too little data**, the setting, **only successes, only failures**, **excluded results** (dry run, expired, rejected, unknown, read-only), demo versions as one service, watch first, came back, only what was known at the time, **several matching rules** (a separate test playbook and test database), **a riskier choice refused**, a tie, the earlier choice kept, **a rejection respected**, the real playbook, the replay, **learning never approves or runs anything**, **a database error (the playbook still works)**, learning off, and a new result used at once |
 
 With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
 `requirements-dev.txt`). Phase 7 result: **363 passed**; Phase 9 result:
 **431 passed**; Phase 10 result: **466 passed**; Phase 11 result: **524 passed**;
-Phase 12 result: **555 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
+Phase 12 result: **555 passed**; Phase 13 result: **632 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
 
 The unit tests need Python 3.11+ on the computer, once:
 `cd backend; python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt`.
@@ -2142,7 +2340,8 @@ number turns out to be is a property of the data, not of the code.
 ```text
 .env.example                      The one settings file (copy to .env)
 docker-compose.yml                The whole stack: frontend, backend, Prometheus, Node Exporter,
-                                  Grafana, PostgreSQL, socket-proxy, demo-v1 / -v2 / -v3-broken
+                                  Grafana, PostgreSQL, socket-proxy, demo-v1 / -v2 / -v3-broken,
+                                  (Phase 13) Loki and the SIMULATED clouds aws-sim / azure-sim
 TEST_REPORT.md                    Phase 7 test results
 docs/                             DEMO_SCRIPT.md, VIVA_QUESTIONS.md, PPT_CONTENT.md, screenshots/
 backend/
@@ -2162,6 +2361,11 @@ backend/
       catalog.py                  What a valid service is; which service an incident is on
       sla.py                      Uptime from Prometheus scrapes, fix times, status (pure functions)
       service.py                  Seed from services.yml, list, edit, the SLA table
+    environments.py               Phase 13: the environments in environments.yml (REAL / SIMULATED)
+    environment_status.py         Phase 13: one card per environment, from separate queries
+    logs/                         Phase 13: central logs
+      loki.py                     Safe LogQL filters, cleaning lines, the small Loki client
+      evidence.py                 The log lines saved for each incident
     messages.py                   Phase 11: making, reading and keeping agent messages
     a2a_server.py                 Phase 11: the read-only A2A agents (spec v1.0, a2a-sdk 1.4.1)
     resources/                    Phase 10: resource advice (ADVICE ONLY)
@@ -2207,6 +2411,7 @@ backend/
       repository.py               All SQL queries
   models/                         The trained model (not in git; made by training)
   playbooks.yml                   The remediation rules (Phase 4)
+  environments.yml                The three environments (Phase 13)
   tests/
 frontend/
   Dockerfile, nginx.conf          The dashboard image: built with Node, served by nginx (Phase 7)
@@ -2214,12 +2419,13 @@ frontend/
 frontend/src/
   App.jsx                         Tabs (the open tab is kept in the address, e.g. #reports)
   pages/                          MonitorPage, OrchestratorPage, PredictionsPage, RemediationPage,
-                                  DeploymentsPage, ReportsPage
+                                  DeploymentsPage, ReportsPage, (Phase 13) EnvironmentsPage, LogsPage
   components/                     AgentGraph, PendingApprovals, ActionHistory, RiskGauge,
                                   DeploymentTimeline, DeploymentHistory, ApproverForm,
                                   ReportForm, ReportList, ReportPreview, ...
 monitoring/                       Prometheus (prometheus.yml.template, alerts.yml), Grafana and
-                                  (Phase 11) Alertmanager (alertmanager/alertmanager.yml) configuration
+                                  (Phase 11) Alertmanager (alertmanager/alertmanager.yml) and
+                                  (Phase 13) Loki (loki/loki.yml) configuration
 demo/
   app/                            The demo-app (SIMULATED FAULT button, /metrics, /health);
                                   built as v1, v2 and v3-broken (SIMULATED FAULT)
@@ -2375,6 +2581,33 @@ without the fix):
 | With Prometheus stopped, the Predictions page kept showing the last stored score as "Risk right now" | No current score is shown when the last run could not make one; a score read back after a restart, or older than 60 s, is labelled | `test_an_old_score_is_never_shown_as_current_while_prometheus_is_down` |
 
 ## Known limitations
+
+Phase 13:
+
+- **The clouds are SIMULATED.** aws-sim and azure-sim are containers on this
+  computer. Their CPU is real; nothing about AWS or Azure is. A real cloud VM
+  was **not tested** (see [Adding a real cloud VM later](#adding-a-real-cloud-vm-later-not-tested)).
+- **Loki has no Docker healthcheck.** Its image has no shell or wget, so
+  `docker compose ps` shows it without "(healthy)". The backend asks Loki's
+  `/ready` instead, and the Environments page shows the answer.
+- **Only the demo app and the simulated clouds send log lines.** The backend,
+  Prometheus and the other containers do not.
+- **Lines can be lost** when Loki is down for long (the app's queue holds 1,000
+  lines) or at shutdown (the app waits at most 3 s). Evidence is read about
+  10 s after an incident opens, so a line that arrives later is not in it.
+- **The incident report can be made before the restart is verified.** It is made
+  when the incident resolves, which can be while the restart is still being
+  checked; it then says "Remediation: #62 running". The Remediation tab shows
+  the final result.
+- **The environment filter of the incident list** looks at the newest 500
+  incidents.
+- **New Prometheus and Grafana configuration** needs
+  `docker compose restart prometheus grafana` after `docker compose up -d --build`
+  (the data is kept).
+- **Loki version:** `3.7.11` is the release GitHub marks "Latest". A `3.6.x`
+  patch was released after it; it is an older line, so it was not used.
+
+Older phases:
 
 - **Approvals use one shared token**, not user accounts. The approver's name
   is recorded but not proven.

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { approveAction, rejectAction } from '../api.js'
 import ErrorNote from './ErrorNote.jsx'
 import PastResults from './PastResults.jsx'
+import EnvBadge from './EnvBadge.jsx'
 
 // Proposals waiting for a human. Nothing here runs anything by itself: the
 // backend decides, and it accepts only ONE decision per proposal (a second
@@ -95,7 +96,8 @@ function Proposal({ action, deadline, now, approvalsEnabled, onDecided }) {
     <article className="card proposal">
       <header className="proposal-head">
         <h3>
-          #{action.id} {action.action} <span className="proposal-target">on {action.target}</span>
+          #{action.id} {action.action} <span className="proposal-target">on {action.target}</span>{' '}
+          <EnvBadge name={action.environment} simulated={action.environment_simulated} />
         </h3>
         <Countdown deadline={deadline} now={now} />
       </header>

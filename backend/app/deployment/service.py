@@ -26,6 +26,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from .. import environments
 from ..agents.monitoring import MonitoringError, PrometheusClient, queries
 from ..db import Database, DatabaseError, repository
 from ..limits import CONTAINER_LIMITS
@@ -127,6 +128,51 @@ class DeploySettings:
     verify_timeout_seconds: float = 120  # the whole verification, and the whole rollback
 
 
+class NotDeployable(DockerError):
+    """Phase 13: a start/stop/restart the Deployment Agent may never make."""
+
+    code = "not_deployable"
+
+
+class DeployOnlyDocker:
+    """The Docker client as the Deployment Agent sees it (Phase 13).
+
+    It may start, stop or restart ONLY a container of an allowlisted version
+    (versions.py), and never one of a SIMULATED cloud (environments.yml). The
+    check is made here, in one place, before any call reaches Docker; reading
+    (inspect, image) is passed through unchanged.
+    """
+
+    def __init__(self, docker: DockerClient):
+        self._docker = docker
+
+    def __getattr__(self, name):  # inspect, image, list_project ...: read-only
+        return getattr(self._docker, name)
+
+    @staticmethod
+    def check(container: str) -> None:
+        if container in environments.simulated_containers():
+            raise NotDeployable(
+                f"{container} belongs to a SIMULATED cloud environment. The Deployment "
+                "Agent never starts, stops or replaces it.",
+                "Only the Remediation Agent may restart it, after a person approves.")
+        if container not in {v.container for v in VERSIONS.values()}:
+            raise NotDeployable(f"{container} is not a deployable version container.",
+                                "See app/deployment/versions.py.")
+
+    async def start(self, name: str, *args, **kwargs):
+        self.check(name)
+        return await self._docker.start(name, *args, **kwargs)
+
+    async def stop(self, name: str, *args, **kwargs):
+        self.check(name)
+        return await self._docker.stop(name, *args, **kwargs)
+
+    async def restart(self, name: str, *args, **kwargs):
+        self.check(name)
+        return await self._docker.restart(name, *args, **kwargs)
+
+
 class DeploymentService:
     def __init__(
         self,
@@ -141,7 +187,7 @@ class DeploymentService:
     ):
         self.db = db
         self.prometheus = prometheus
-        self.docker = docker
+        self.docker = DeployOnlyDocker(docker)  # Phase 13: guarded start/stop/restart
         self.health = health
         self.settings = settings or DeploySettings()
         self.checkpointer = checkpointer or InMemorySaver()

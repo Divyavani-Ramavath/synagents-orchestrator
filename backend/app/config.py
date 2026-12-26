@@ -208,3 +208,16 @@ LEARNING_ENABLED = _bool("LEARNING_ENABLED", True)
 LEARNING_MIN_RESULTS = max(1, _int("LEARNING_MIN_RESULTS", 5))
 # "Came back": the same problem opening again this soon after a successful fix.
 LEARNING_RECURRENCE_MINUTES = float(os.getenv("LEARNING_RECURRENCE_MINUTES", "10"))
+
+# --- Phase 13: environments and central logs -------------------------------------
+ENVIRONMENTS_PATH = Path(os.getenv("ENVIRONMENTS_PATH", "environments.yml"))
+if not ENVIRONMENTS_PATH.is_absolute():
+    ENVIRONMENTS_PATH = Path(__file__).resolve().parents[1] / ENVIRONMENTS_PATH
+# Grafana Loki. Empty = no logs are read (the incident evidence says so).
+LOKI_URL = os.getenv("LOKI_URL", "").strip().rstrip("/")
+LOKI_TIMEOUT_SECONDS = float(os.getenv("LOKI_TIMEOUT_SECONDS", "3"))
+# Log lines attached to an incident: this long before it opened, at most this many.
+LOG_EVIDENCE_MINUTES = max(1, _int("LOG_EVIDENCE_MINUTES", 5))
+LOG_EVIDENCE_MAX_LINES = max(1, _int("LOG_EVIDENCE_MAX_LINES", 100))
+# Any log line longer than this is cut (log text is untrusted input).
+LOG_LINE_MAX_CHARS = max(80, _int("LOG_LINE_MAX_CHARS", 500))

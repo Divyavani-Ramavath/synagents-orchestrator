@@ -22,6 +22,8 @@ export default function PastResults({ learning }) {
           <li key={o.rule_id}>
             {o.text}
             {o.rejected > 0 && ` Rejected by a person ${o.rejected} time(s) (not scored).`}
+            {o.already_recovered > 0 &&
+              ` Already recovered before the fix ${o.already_recovered} time(s) (not scored).`}
             {o.came_back > 0 &&
               ` The problem came back within 10 minutes after ${o.came_back} of ${o.came_back_of} successes.`}
             {o.refused && <em> Not considered: {o.refused}.</em>}

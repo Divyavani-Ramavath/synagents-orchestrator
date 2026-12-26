@@ -20,6 +20,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from .. import environments
 from ..cmdb import catalog, sla
 from ..db import repository
 from ..deployment.versions import DEMO_CONTAINERS, VERSIONS
@@ -169,6 +170,7 @@ def _remediation_section(counts: dict[str, Any]) -> dict[str, Any]:
         "total": total, "by_status": by_status, "approved": counts["approved"],
         "rejected": by_status["rejected"], "expired": by_status["expired"],
         "succeeded": by_status["succeeded"], "failed": by_status["failed"],
+        "not_needed": by_status["not_needed"],
         "dry_run": counts["dry_run"], "auto_run_read_only": counts["auto_run_read_only"],
         "by_target": counts["by_target"],
         "no_data": NO_DATA if not total else None,
@@ -359,7 +361,9 @@ def period_summary(report: dict[str, Any]) -> str:
     if rem["total"]:
         parts.append(f"Remediation: {rem['total']} proposed, {rem['approved']} approved, "
                      f"{rem['rejected']} rejected, {rem['expired']} expired; "
-                     f"{rem['succeeded']} succeeded, {rem['failed']} failed.")
+                     f"{rem['succeeded']} succeeded, {rem['failed']} failed"
+                     + (f", {rem['not_needed']} not needed (already recovered)"
+                        if rem["not_needed"] else "") + ".")
     dep = report["deployments"]
     if dep["total"]:
         parts.append(f"Deployments: {dep['deployments']} deployment(s) and "
@@ -372,6 +376,38 @@ def period_summary(report: dict[str, Any]) -> str:
 
 
 # --- incident report ----------------------------------------------------------
+
+
+NO_LOG_LINES = "No log lines found"
+LOG_LINES_IN_REPORT = 20
+
+
+def _incident_logs(session: Session, incident_id: int) -> dict[str, Any]:
+    """Phase 13: the log lines attached to this incident, as evidence.
+
+    A short count by level, and at most LOG_LINES_IN_REPORT lines. The text
+    was cleaned and cut when it was saved; it is shown only as plain text.
+    """
+    ev = repository.log_evidence_for(session, incident_id)
+    if ev is None:
+        return {"collected": False, "counts": {}, "total": None, "lines": [],
+                "message": "Log lines not collected (Loki was not configured, or the "
+                           "incident is older than Phase 13)."}
+    message = ev["error"] or (NO_LOG_LINES if ev["total"] == 0 else None)
+    return {"collected": ev["error"] is None, "window_start": ev["window_start"],
+            "window_end": ev["window_end"], "environment": ev["environment"],
+            "service": ev["service"], "query": ev["query"], "counts": ev["counts"],
+            "total": ev["total"] if ev["error"] is None else None,
+            "truncated": ev["truncated"], "lines": ev["lines"][:LOG_LINES_IN_REPORT],
+            "message": message}
+
+
+def logs_summary(logs: dict[str, Any]) -> str:
+    if logs["message"] and not logs["total"]:
+        return logs["message"] + "."
+    order = ("error", "warning", "info", "debug", "unknown")
+    counts = ", ".join(f"{logs['counts'][k]} {k}" for k in order if logs["counts"].get(k))
+    return f"Log lines in the 5 minutes before: {logs['total']} ({counts})."
 
 
 def build_incident_report(session: Session, incident_id: int, now: datetime,
@@ -425,6 +461,9 @@ def build_incident_report(session: Session, incident_id: int, now: datetime,
                 f"Expired: nobody answered {what} in time. It never ran.")
         elif a["approver"]:
             add(a["decided_at"], "approval", f"Approved by {a['approver']}: {what}.")
+            if a["status"] == "not_needed":
+                add(a["finished_at"], "action", f"Not run: {what}. "
+                    + (a.get("verification") or "It had already recovered."))
         elif a["read_only"]:
             add(a["started_at"], "approval", f"Ran without approval (read-only): {what}.")
         add(a["executed_at"], "action", f"Action carried out: {what}.")
@@ -466,7 +505,8 @@ def build_incident_report(session: Session, incident_id: int, now: datetime,
                      "opened_at": _iso(opened), "resolved_at": _iso(resolved),
                      "first_value": first_value, "warning_limit": limits[0] if limits else None,
                      "critical_limit": limits[1] if limits else None,
-                     "simulated": inc["target"] in DEMO_CONTAINERS},
+                     "simulated": (inc["target"] in DEMO_CONTAINERS
+                                   or inc["target"] in environments.simulated_containers())},
         "timeline": [{**e, "at": _iso(e["at"])} for e in timeline],
         "durations": {
             "time_to_resolve_seconds": _seconds(opened, resolved),
@@ -493,12 +533,21 @@ def build_incident_report(session: Session, incident_id: int, now: datetime,
                                                     opened - timedelta(hours=24),
                                                     opened + timedelta(seconds=1)),
         "sla": _incident_sla(session, inc, now),
+        # Phase 13: which environment, and its own log lines as evidence.
+        "environment": _incident_environment(inc),
+        "logs": _incident_logs(session, inc["id"]),
     }
     if host_metric and not report["metric_during_incident"]["readings"]:
         report["metric_during_incident"]["no_data"] = NO_DATA
     report["simulated"] = ([f"SIMULATED: this incident was on the demo app "
                             f"({inc['target']}), whose load comes from its SIMULATED FAULT "
-                            "button."] if report["incident"]["simulated"] else [])
+                            "button."] if inc["target"] in DEMO_CONTAINERS else [])
+    if report["environment"]["simulated"]:
+        report["simulated"].append(
+            f"SIMULATED cloud: environment {report['environment']['name']} "
+            f"({report['environment']['style']}) is a container on this computer. Its CPU "
+            "was really measured; only the cloud is simulated. Its load comes from its "
+            "SIMULATED FAULT button.")
     report["recommendations"] = recommendations.for_incident(report)
     return report
 
@@ -522,7 +571,18 @@ def incident_summary(report: dict[str, Any]) -> str:
         parts.append("No fix was proposed.")
     if inc["simulated"]:
         parts.append("SIMULATED FAULT target.")
+    env = report.get("environment")
+    if env and env["simulated"]:
+        parts.append(f"Environment {env['name']} (SIMULATED cloud).")
+    if report.get("logs"):
+        parts.append(logs_summary(report["logs"]))
     return " ".join(parts)
+
+
+def _incident_environment(inc: dict) -> dict[str, Any]:
+    env = environments.by_name(environments.environment_for(inc["metric"], inc["target"]))
+    return {"name": env.name, "simulated": env.simulated, "label": env.label,
+            "provider": env.provider, "style": env.style}
 
 
 def round_floats(value: Any, digits: int = 3) -> Any:

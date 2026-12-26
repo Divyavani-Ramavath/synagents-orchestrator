@@ -146,3 +146,50 @@ services:
       Passes Prometheus's fast "event" alerts to the backend so a run starts
       at once. Optional: while it is down, the 15-second schedule still finds
       every problem, only a few seconds later. Not scraped by Prometheus.
+
+  # Phase 13. Added at the END, like alertmanager: on the next start only these
+  # two new names are added; the services above, and your edits, stay as they
+  # are. Each is the app of one SIMULATED cloud (backend/environments.yml): a
+  # container on THIS computer, from the demo-app image. Its CPU and uptime
+  # are real measurements of that container; only the cloud is simulated.
+  - name: aws-sim-app
+    maps_to: "aws-sim (SIMULATED AWS-style cloud; a container on this computer)"
+    type: application
+    owner: not set
+    importance: medium
+    depends_on: [docker-host]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 15
+    fix_target_warning_minutes: 60
+    notes: >-
+      SIMULATED cloud environment "aws-sim". Its container_cpu incidents,
+      SLA and learning results are its own, never the demo-app's. It may be
+      restarted after approval; it is not a deployable version.
+
+  - name: azure-sim-app
+    maps_to: "azure-sim (SIMULATED Azure-style cloud; a container on this computer)"
+    type: application
+    owner: not set
+    importance: medium
+    depends_on: [docker-host]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 15
+    fix_target_warning_minutes: 60
+    notes: >-
+      SIMULATED cloud environment "azure-sim". Its container_cpu incidents,
+      SLA and learning results are its own, never the demo-app's. It may be
+      restarted after approval; it is not a deployable version.
+
+  - name: loki
+    maps_to: "loki"
+    type: monitoring
+    owner: not set
+    importance: low
+    depends_on: [docker-host]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 60
+    fix_target_warning_minutes: 240
+    notes: >-
+      Phase 13: Grafana Loki keeps the apps' own log lines for 7 days. Optional:
+      while it is down the apps and every agent keep working, and incidents
+      say their log lines could not be read. Not scraped by Prometheus.

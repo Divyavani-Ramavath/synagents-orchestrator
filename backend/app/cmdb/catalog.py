@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from .. import environments
 from ..deployment.versions import DEMO_CONTAINERS
 from ..limits import CONTAINER_LIMITS, LIMITS
 
@@ -33,13 +34,18 @@ def service_for_incident(metric: str, target: str | None) -> str | None:
     """The service an incident is on, by plain rules.
 
       cpu, memory, disk        -> docker-host (the whole machine)
-      container_cpu            -> demo-app (the only container that exports it)
+      a SIMULATED cloud's      -> that cloud's own service (Phase 13: aws-sim-app,
+      container                   azure-sim-app), so it never mixes with demo-app
+      container_cpu            -> demo-app (the other containers that export it)
       deployment (a failed     -> demo-app, when it is on a demo-app container
       rollback, Phase 5)
     Anything else -> None ("no service"), never a guess.
     """
     if metric in LIMITS:
         return HOST_SERVICE
+    env = environments.for_container(target)
+    if env is not None and env.simulated:
+        return env.services[0]
     if metric in CONTAINER_LIMITS or target in DEMO_CONTAINERS:
         return DEMO_SERVICE
     return None

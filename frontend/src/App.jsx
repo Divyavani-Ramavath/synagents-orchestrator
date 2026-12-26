@@ -7,6 +7,8 @@ import DeploymentsPage from './pages/DeploymentsPage.jsx'
 import ReportsPage from './pages/ReportsPage.jsx'
 import ServicesPage from './pages/ServicesPage.jsx'
 import ResourcesPage from './pages/ResourcesPage.jsx'
+import EnvironmentsPage from './pages/EnvironmentsPage.jsx'
+import LogsPage from './pages/LogsPage.jsx'
 
 // No router library is needed for a few pages: a tab simply picks which to show.
 const PAGES = [
@@ -18,12 +20,15 @@ const PAGES = [
   ['reports', 'Reports', ReportsPage],
   ['services', 'Services & SLA', ServicesPage],
   ['resources', 'Resources', ResourcesPage],
+  ['environments', 'Environments', EnvironmentsPage],
+  ['logs', 'Logs', LogsPage],
 ]
 
 // The open tab is kept in the address (#reports, ...), so refreshing the page
 // during a demo stays on the same tab, and a tab can be opened by its link.
 const fromHash = () => {
-  const id = window.location.hash.slice(1)
+  // Phase 13: a tab may carry filters after "?" (#logs?environment=aws-sim).
+  const id = window.location.hash.slice(1).split('?')[0]
   return PAGES.some(([page]) => page === id) ? id : 'monitor'
 }
 
@@ -40,6 +45,7 @@ export default function App() {
   const open = (id) => {
     setActive(id)
     window.history.replaceState(null, '', `#${id}`)
+    window.dispatchEvent(new HashChangeEvent('hashchange')) // the Logs page re-reads its filters
   }
 
   return (

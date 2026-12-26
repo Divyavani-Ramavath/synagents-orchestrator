@@ -155,6 +155,8 @@ class Event(Base):
 # incident may be in one of these at a time; a partial unique index (below)
 # makes the database itself refuse a duplicate, even if two runs raced.
 ACTIVE_STATUSES = ("proposed", "approved", "running")
+# Phase 13: "not_needed" = approved, but the metric had already recovered just
+# before it would have run, so nothing was run. A finished status, like expired.
 
 
 class RemediationAction(Base):
@@ -461,3 +463,30 @@ class LearningDecision(Base):
     watch_first: Mapped[dict | None] = mapped_column(JSON)
     reason: Mapped[str] = mapped_column(Text, default="")
     min_results: Mapped[int] = mapped_column(Integer, default=5)
+
+
+class IncidentLogEvidence(Base):
+    """Phase 13: the log lines from Loki attached to one incident as evidence.
+
+    The lines from LOG_EVIDENCE_MINUTES (5) before the incident opened, of the
+    environment and service it is on. Log text is UNTRUSTED: each line is
+    stripped of control characters and cut to LOG_LINE_MAX_CHARS, it is only
+    ever shown as plain text, and nothing reads it to decide anything. One row
+    per incident; rows are never deleted (Loki itself keeps lines for 7 days).
+    """
+
+    __tablename__ = "incident_log_evidence"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    incident_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    environment: Mapped[str] = mapped_column(String(32))
+    service: Mapped[str | None] = mapped_column(String(64))  # None = every service there
+    query: Mapped[str] = mapped_column(String(300))  # the LogQL that was asked
+    lines: Mapped[list] = mapped_column(JSON, default=list)  # [{at, level, service, line}]
+    counts: Mapped[dict] = mapped_column(JSON, default=dict)  # {level: n}
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    truncated: Mapped[bool] = mapped_column(Boolean, default=False)  # more than the limit
+    error: Mapped[str | None] = mapped_column(Text)  # Loki could not be read: why

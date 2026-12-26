@@ -9,8 +9,10 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app import config
 from app.cmdb.service import CmdbService
+from app.logs.evidence import EvidenceSettings, LogEvidenceService
+from app.logs.loki import LokiClient
 from app.main import (app, get_a2a_token, get_agent, get_approver_token, get_cmdb, get_db,
-                      get_event_secret, get_orchestrator, get_resources)
+                      get_event_secret, get_evidence, get_orchestrator, get_resources)
 from app.deployment.service import DeploymentService, DeploySettings
 from app.ml.model_store import ModelStore
 from app.orchestrator import OrchestratorService
@@ -19,7 +21,7 @@ from app.reporting.service import ReportingService, ReportSettings
 from app.resources.advice import Rules
 from app.resources.service import ResourceService
 
-from .fakes import FakeDemoApps, FakeDocker, FakePrometheus, sqlite_db
+from .fakes import FakeDemoApps, FakeDocker, FakeLoki, FakePrometheus, sqlite_db
 
 APPROVER_TOKEN = "test-approver-token"
 # Phase 11: each has its OWN value, different from the approver token.
@@ -155,14 +157,27 @@ def orchestrator(prometheus, db, store, remediation, deployment, reporting):
     )
 
 
+@pytest.fixture
+def loki():
+    """Phase 13: a pretend Loki. The lines in it are MADE UP by each test."""
+    return FakeLoki()
+
+
+@pytest.fixture
+def evidence(db, loki):
+    return LogEvidenceService(db, LokiClient(loki.client(), "http://loki.test", timeout=1),
+                              EvidenceSettings(settle_seconds=0))
+
+
 @pytest.fixture(autouse=True)
-def wire_app(db, orchestrator, prometheus, cmdb, resources):
+def wire_app(db, orchestrator, prometheus, cmdb, resources, evidence):
     """Point the FastAPI app at the test database and orchestrator."""
     app.dependency_overrides[get_agent] = prometheus.agent
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_orchestrator] = lambda: orchestrator
     app.dependency_overrides[get_cmdb] = lambda: cmdb
     app.dependency_overrides[get_resources] = lambda: resources
+    app.dependency_overrides[get_evidence] = lambda: evidence
     app.dependency_overrides[get_approver_token] = lambda: APPROVER_TOKEN
     app.dependency_overrides[get_event_secret] = lambda: EVENT_SECRET
     app.dependency_overrides[get_a2a_token] = lambda: A2A_TOKEN

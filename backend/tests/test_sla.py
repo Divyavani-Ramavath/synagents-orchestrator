@@ -196,7 +196,7 @@ def test_sla_table_uses_only_what_prometheus_measured(fixed, prometheus):
         assert rows[name]["measured_by"] is None
     assert rows["grafana"]["status"] == "not enough data"
     # Exactly two queries per measured job, all over 7 days of 1-minute slots.
-    assert len(prometheus.range_queries) == 6
+    assert len(prometheus.range_queries) == 8  # 4 jobs x 2 (Phase 13: + "cloud-sim", asked once)
     assert all("[60s]" in q for q in prometheus.range_queries)
 
 
@@ -262,7 +262,7 @@ def test_reports_have_an_sla_section_in_the_data_and_the_pdf(db, prometheus):
     row = reply.json()["report"]
     section = row["data"]["sla"]
     rows = {s["name"]: s for s in section["services"]}
-    assert len(rows) == 10 and section["uptime_error"] is None
+    assert len(rows) == 13 and section["uptime_error"] is None  # Phase 13: + 3 services
     assert rows["grafana"]["uptime"]["period"]["status"] == "not measured"
     assert rows["node-exporter"]["uptime"]["period"]["status"] == "not enough data"  # no scrapes
     assert rows["docker-host"]["fix_times"]["counts"]["met"] == 1  # 10 min, target 15

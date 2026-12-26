@@ -42,8 +42,12 @@ def test_the_file_lists_every_compose_service_with_the_demo_versions_as_one():
     compose = set(yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"])
     demo = {name for name in compose if name.startswith("demo-")}
     assert demo == {"demo-v1", "demo-v2", "demo-v3-broken"}
+    # Phase 13: each SIMULATED cloud's container is the CMDB service "<name>-app".
+    clouds = {"aws-sim", "azure-sim"}
+    assert clouds <= compose
     entries = catalog.load_catalog(config.SERVICES_PATH)
-    assert {e["name"] for e in entries} == (compose - demo) | {"demo-app", "docker-host"}
+    assert {e["name"] for e in entries} == ((compose - demo - clouds) | {"demo-app", "docker-host"}
+                                            | {f"{c}-app" for c in clouds})
     assert all(e["owner"] == "not set" for e in entries)
     demo_app = next(e for e in entries if e["name"] == "demo-app")
     assert all(name in demo_app["maps_to"] for name in demo)
@@ -51,14 +55,14 @@ def test_the_file_lists_every_compose_service_with_the_demo_versions_as_one():
 
 def test_first_start_fills_the_table_from_the_file(db):
     body = client.get("/api/services").json()
-    assert len(body["services"]) == 10 and body["seed_error"] is None  # Phase 11 added alertmanager
+    assert len(body["services"]) == 13 and body["seed_error"] is None  # Phase 11 added alertmanager; Phase 13 aws-sim-app, azure-sim-app, loki
     assert names(body)[0] == "docker-host"
     one = client.get("/api/services/demo-app").json()["service"]
     assert one["importance"] == "high" and one["depends_on"] == ["docker-host"]
     assert one["updated_by"] is None and one["edits"] == []
     host = client.get("/api/services/docker-host").json()["service"]
     assert "demo-app" in host["dependents"] and "backend" not in host["dependents"]
-    assert any("added 10 service(s)" in m for m in cmdb_events(db))
+    assert any("added 13 service(s)" in m for m in cmdb_events(db))
 
 
 def test_an_unknown_service_is_a_404():
@@ -141,7 +145,7 @@ def test_edits_survive_a_restart(db, prometheus):
     asyncio.run(restarted.ensure_seeded())
     service = asyncio.run(restarted.get("postgres"))
     assert (service["owner"], service["importance"]) == ("DBA team", "medium")
-    assert len(asyncio.run(restarted.list_services())) == 10  # nothing added twice
+    assert len(asyncio.run(restarted.list_services())) == 13  # nothing added twice
 
 
 def test_a_service_added_to_the_file_later_is_added_and_the_rest_left_alone(db, prometheus,
@@ -169,7 +173,7 @@ def test_a_broken_file_is_reported_and_existing_services_keep_working(db, promet
     broken.write_text("services:\n  - name: x\n    type: nonsense\n", encoding="utf-8")
     restarted = make_cmdb(db, prometheus)
     restarted.catalog_path = broken
-    assert len(asyncio.run(restarted.list_services())) == 10
+    assert len(asyncio.run(restarted.list_services())) == 13
     assert restarted.seed_error == "Service 1: 'importance' is required."
     assert client.get("/api/services").json()["seed_error"] is None  # the API's own CMDB is fine
 

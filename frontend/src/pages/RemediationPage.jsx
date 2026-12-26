@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import { getLearning, getPendingRemediation, getRemediationActions } from '../api.js'
 import ActionHistory from '../components/ActionHistory.jsx'
+import { byEnvironment, EnvFilter } from '../components/EnvBadge.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
 import LearningSection from '../components/LearningSection.jsx'
 import PendingApprovals from '../components/PendingApprovals.jsx'
@@ -19,6 +20,9 @@ export default function RemediationPage() {
   const loadLearning = useCallback((signal) => getLearning(signal), [version])
   const learning = usePolling(loadLearning, 15_000)
   const settings = pending.data?.settings
+  const [env, setEnv] = useState('') // Phase 13: '' = every environment
+  const pendingShown = pending.data && { ...pending.data,
+    pending: byEnvironment(pending.data.pending, env) }
 
   function decided(text) {
     setMessage(text)
@@ -62,7 +66,11 @@ export default function RemediationPage() {
           </p>
         )}
         {pending.error && <ErrorNote error={pending.error} />}
-        {pending.data && <PendingApprovals data={pending.data} onDecided={decided} />}
+        {(pending.data || actions.data) && (
+          <EnvFilter id="remediation-env" value={env} onChange={setEnv}
+            rows={[...(pending.data?.pending ?? []), ...(actions.data?.actions ?? [])]} />
+        )}
+        {pendingShown && <PendingApprovals data={pendingShown} onDecided={decided} />}
       </section>
 
       {pending.data?.left_for_human?.length > 0 && (
@@ -85,7 +93,7 @@ export default function RemediationPage() {
       <section aria-labelledby="history-heading">
         <h2 id="history-heading">Action history</h2>
         {actions.error && <ErrorNote error={actions.error} />}
-        {actions.data && <ActionHistory actions={actions.data.actions} />}
+        {actions.data && <ActionHistory actions={byEnvironment(actions.data.actions, env)} />}
       </section>
     </>
   )

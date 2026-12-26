@@ -11,6 +11,7 @@ needed. None means "no reading": it is never turned into 0.
 
 from typing import Any
 
+from .. import environments
 from ..deployment.versions import DEMO_CONTAINERS
 
 DEMO_SERVICE = "demo-app"
@@ -105,5 +106,8 @@ def service_of(summary: dict[str, Any], cmdb_names: set[str]) -> str | None:
     name = container_name(summary)
     if name in DEMO_CONTAINERS:
         return DEMO_SERVICE if DEMO_SERVICE in cmdb_names else None
+    env = environments.for_container(name)  # Phase 13: a SIMULATED cloud's container
+    if env is not None and env.simulated:
+        return env.services[0] if env.services[0] in cmdb_names else None
     compose = (summary.get("Labels") or {}).get(COMPOSE_SERVICE_LABEL)
     return compose if compose in cmdb_names else None

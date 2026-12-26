@@ -131,7 +131,8 @@ def _csv_period(w, data: dict, tz: str) -> None:
     w.writerow(["predictions", "risk scores computed", pred["risk_scores"]["scores"], "", ""])
 
     rem = data["remediation"]
-    for key in ("total", "approved", "rejected", "expired", "succeeded", "failed", "dry_run"):
+    for key in ("total", "approved", "rejected", "expired", "succeeded", "failed", "dry_run",
+                "not_needed"):
         w.writerow(["remediation", key, rem[key], "", rem["no_data"] or ""])
     dep = data["deployments"]
     for key in ("total", "deployments", "manual_rollbacks", "automatic_rollbacks",
@@ -219,6 +220,16 @@ def _csv_incident(w, data: dict, tz: str) -> None:
                     m["unit"], f"at {_local(m['peak_at'], tz)}"])
     for e in data["timeline"]:
         w.writerow(["timeline", _local(e["at"], tz), e["stage"], "", e["text"]])
+    logs = data.get("logs")  # Phase 13
+    if logs:
+        if logs["message"] and not logs["total"]:
+            w.writerow(["logs", "lines", "", "", logs["message"]])
+        else:
+            for level, n in sorted(logs["counts"].items()):
+                w.writerow(["logs", level, n, "lines", "5 minutes before the incident"])
+            for line in logs["lines"]:
+                w.writerow(["log line", _local(line["at"], tz), line["level"],
+                            line.get("service") or "", _csv_safe(line["line"])])
     s = data.get("sla")
     if s:
         if s["no_data"]:
@@ -228,6 +239,11 @@ def _csv_incident(w, data: dict, tz: str) -> None:
             w.writerow(["sla", "service", s["service"], s["importance"], f"owner {s['owner']}"])
             w.writerow(["sla", "fix time", _num(spent, 0), "seconds",
                         f"target {s['target_minutes']} min ({s['severity']}): {s['result']}"])
+
+
+def _csv_safe(text: str) -> str:
+    """Untrusted text (a log line) must not run as a spreadsheet formula."""
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
 # --- PDF ----------------------------------------------------------------------
@@ -411,8 +427,9 @@ def _pdf_period(story: list, data: dict, tz: str, h2, body) -> None:
     story.append(Paragraph("Remediation and deployments", h2))
     story.append(_bar_chart(
         "Remediation actions (proposed in this period)",
-        ["approved", "rejected", "expired", "succeeded", "failed"],
-        [rem["approved"], rem["rejected"], rem["expired"], rem["succeeded"], rem["failed"]]))
+        ["approved", "rejected", "expired", "succeeded", "failed", "not needed"],
+        [rem["approved"], rem["rejected"], rem["expired"], rem["succeeded"], rem["failed"],
+         rem["not_needed"]]))
     if rem["no_data"]:
         story.append(Paragraph(f"Remediation: {NO_DATA}.", body))
     story.append(_bar_chart(
@@ -532,6 +549,19 @@ def _pdf_incident(story: list, data: dict, tz: str, h2, body) -> None:
                 f"{'Fix time' if s['fix_seconds'] is not None else 'Open for'} "
                 f"{_num(spent / 60, 1)} min against a {s['target_minutes']}-minute target for a "
                 f"{s['severity']} incident: {s['result']}."), body))
+    logs = data.get("logs")  # Phase 13: the incident's own log lines, as evidence
+    if logs:
+        story.append(Paragraph("Log lines (5 minutes before it opened)", h2))
+        if logs["message"] and not logs["total"]:
+            story.append(Paragraph(escape(logs["message"] + "."), body))
+        else:
+            story.append(Paragraph(escape(
+                ", ".join(f"{k}: {v}" for k, v in sorted(logs["counts"].items()))
+                + f". {logs['total']} line(s) in all"
+                + ("; only the newest are kept" if logs["truncated"] else "") + "."), body))
+            story.append(_table([["Time", "Level", "Line (plain text)"]] + [
+                [_local(x["at"], tz, "%H:%M:%S"), x["level"], x["line"][:200]]
+                for x in logs["lines"][:10]], [22 * mm, 20 * mm, 128 * mm]))
     m = data["metric_during_incident"]
     story.append(Paragraph("The metric during the incident", h2))
     if m.get("no_data"):

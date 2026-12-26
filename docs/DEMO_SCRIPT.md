@@ -244,6 +244,21 @@ During part 5, when the restart proposal is waiting:
 4. If asked "did it change anything?": *"No. Replaying the real history gave
    0 changes, because each problem has only one enabled rule."*
 
+### Optional: environments and logs (about 3 extra minutes)
+
+1. Open the **Environments** tab. *"Three environments: local is REAL. aws-sim
+   and azure-sim are SIMULATED clouds: containers on this laptop, with real CPU
+   readings. No cloud account is used."*
+2. Open <http://localhost:8091> and press its **SIMULATED FAULT** button.
+   Within about 15 s an incident opens on aws-sim; the local and azure-sim
+   cards stay calm.
+3. On **Remediation**, filter by environment `aws-sim` and approve the restart
+   with the token **while the fault is still running** (if the CPU has already
+   recovered, the action is recorded as "not needed" and nothing runs).
+4. Open the incident's **Logs** link: the lines from the 5 minutes before it
+   opened, for example `SIMULATED FAULT started`. *"Log text is shown as plain
+   text and can never start or approve anything."*
+
 ## 7. Resilience and close (9:00 - 10:00)
 
 *"We tested failures: Prometheus stopped, the database stopped, the backend

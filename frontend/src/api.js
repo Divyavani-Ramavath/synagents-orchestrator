@@ -77,6 +77,15 @@ export const trainModel = (signal) => getJson('/api/predict/train', signal, 'POS
 export const getPendingRemediation = (signal) => getJson('/api/remediation/pending', signal)
 // Phase 12: what past fixes did (advice only).
 export const getLearning = (signal) => getJson('/api/learning', signal)
+// Phase 13: environments (one REAL, two SIMULATED clouds) and central logs.
+export const getEnvironments = (signal) => getJson('/api/environments', signal)
+export function getLogs(params, signal) {
+  const query = new URLSearchParams(
+    Object.entries(params).filter(([, v]) => v !== undefined && v !== ''))
+  return getJson(`/api/logs?${query}`, signal)
+}
+export const getIncidentLogs = (id, signal) =>
+  getJson(`/api/incidents/${encodeURIComponent(id)}/logs`, signal)
 export const getRemediationActions = (signal) =>
   getJson('/api/remediation/actions?limit=50', signal)
 

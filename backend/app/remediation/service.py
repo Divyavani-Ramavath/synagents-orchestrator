@@ -10,6 +10,9 @@ Golden rules, all enforced here:
   * nothing runs unless its database row says "approved" at that moment;
   * an action is never run twice: approved -> running is a compare-and-set;
   * success is never reported without re-reading the metric from Prometheus;
+  * (Phase 13) just before a disruptive action runs, the metric is read again:
+    if it is already below the action's recovery level, the action is NOT run
+    and ends as "not_needed". If that reading fails, it runs as before;
   * in dry-run mode nothing is changed and the row ends as "dry_run".
 """
 
@@ -310,7 +313,7 @@ class RemediationService:
         return action["status"] if action else "missing"
 
     async def execute(self, action_id: int) -> str:
-        """Run the action once. Returns executed | dry_run | failed | skipped."""
+        """Run the action once. Returns executed | dry_run | failed | skipped | not_needed."""
         action = await self.load(action_id)
         if action is None:
             return "skipped"
@@ -328,6 +331,8 @@ class RemediationService:
             return "skipped"  # rejected, expired, or already finished: never run
 
         before = await self._read_metric(action)
+        if self._already_recovered(action, before):
+            return await self._not_needed(action, before)
         now = self.now()
         running = await self.db.run(lambda s: repository.transition(
             s, action_id, ("approved",), "running", started_at=now, metrics_before=before,
@@ -366,6 +371,31 @@ class RemediationService:
         await self.db.run(lambda s: repository.update_remediation_fields(
             s, action_id, executed_at=executed, result=result))
         return "executed"
+
+    @staticmethod
+    def _already_recovered(action: dict, before: dict) -> bool:
+        """Phase 13: is a disruptive action no longer needed? Only with a real
+        reading below the recovery level; no reading means "run it as before"."""
+        value = before.get("value")
+        return (not action["read_only"] and not action["dry_run"]
+                and action["recover_below"] is not None
+                and value is not None and value < action["recover_below"])
+
+    async def _not_needed(self, action: dict, before: dict) -> str:
+        """Record that an approved action was not run, because the problem had
+        already gone. approved -> not_needed is a compare-and-set, like running."""
+        action_id, now = action["id"], self.now()
+        summary = (f"Not needed: {action['metric']} on {action['target']} was "
+                   f"{before['value']:.1f}, already below {action['recover_below']:g}, "
+                   "just before the action. Nothing was run.")
+        row = await self.db.run(lambda s: repository.transition(
+            s, action_id, ("approved",), "not_needed", finished_at=now, metrics_before=before,
+            verification={"passed": None, "not_needed": True, "checks": [], "summary": summary},
+            audit_message=f"#{action_id} {action['action']} on {action['target']}: {summary}"))
+        if row is None:
+            return "skipped"  # someone else moved it on first
+        await self._tell_reporting(row, "not_needed", before)
+        return "not_needed"
 
     async def verify(self, action_id: int) -> None:
         """Decide succeeded / failed from fresh readings, never from Docker's 'OK' alone."""

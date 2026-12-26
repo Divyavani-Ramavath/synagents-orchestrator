@@ -21,6 +21,7 @@ from .models import (
     Deployment,
     Event,
     Incident,
+    IncidentLogEvidence,
     LearningDecision,
     MetricsSnapshot,
     PredictedIncident,
@@ -1060,6 +1061,10 @@ def learning_rows(session: Session) -> dict[str, list[dict]]:
         "playbook_id": a.playbook_id, "action": a.action, "target": a.target,
         "read_only": a.read_only, "dry_run": a.dry_run, "risk": a.risk, "status": a.status,
         "verified": (a.verification or {}).get("passed") if a.verification else None,
+        # Phase 13: the reading just before the action, to spot a problem that
+        # had already recovered before the fix.
+        "before": (a.metrics_before or {}).get("value") if a.metrics_before else None,
+        "recover_below": a.recover_below,
         "proposed_at": _iso(a.proposed_at), "decided_at": _iso(a.decided_at),
         "started_at": _iso(a.started_at), "finished_at": _iso(a.finished_at),
     } for a in session.scalars(select(RemediationAction).order_by(RemediationAction.id))]
@@ -1113,3 +1118,43 @@ def learning_decision_counts(session: Session) -> dict[str, int]:
     ranked = session.scalar(select(func.count(LearningDecision.id))
                             .where(LearningDecision.used_learning.is_(True))) or 0
     return {"total": total, "changed": changed, "ranked": ranked}
+
+
+# --- Phase 13: log lines attached to incidents ----------------------------------
+
+
+def log_evidence_to_dict(row: IncidentLogEvidence) -> dict:
+    return {"incident_id": row.incident_id, "fetched_at": _iso(row.fetched_at),
+            "window_start": _iso(row.window_start), "window_end": _iso(row.window_end),
+            "environment": row.environment, "service": row.service, "query": row.query,
+            "lines": row.lines or [], "counts": row.counts or {}, "total": row.total,
+            "truncated": row.truncated, "error": row.error}
+
+
+def add_log_evidence(session: Session, fields: dict) -> dict | None:
+    """Save one incident's evidence. None if that incident already has some
+    (two collectors at once): the first one is kept, never overwritten."""
+    if session.scalar(select(IncidentLogEvidence.id)
+                      .where(IncidentLogEvidence.incident_id == fields["incident_id"])):
+        return None
+    row = IncidentLogEvidence(**fields)
+    session.add(row)
+    session.flush()
+    return log_evidence_to_dict(row)
+
+
+def log_evidence_for(session: Session, incident_id: int) -> dict | None:
+    row = session.scalar(select(IncidentLogEvidence)
+                         .where(IncidentLogEvidence.incident_id == incident_id))
+    return log_evidence_to_dict(row) if row else None
+
+
+def incidents_without_log_evidence(session: Session, since: datetime) -> list[dict]:
+    """Incidents opened since `since` that have no evidence row yet, oldest first."""
+    have = select(IncidentLogEvidence.incident_id)
+    rows = session.scalars(select(Incident).where(Incident.opened_at >= since,
+                                                  Incident.id.not_in(have))
+                           .order_by(Incident.id))
+    return [{"id": i.id, "metric": i.metric, "target": i.target, "severity": i.severity,
+             "opened_at": i.opened_at if i.opened_at.tzinfo else
+             i.opened_at.replace(tzinfo=timezone.utc)} for i in rows]

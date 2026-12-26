@@ -36,7 +36,7 @@ METRICS = {
 }
 
 REMEDIATION_STATUSES = ("proposed", "approved", "running", "succeeded", "failed", "dry_run",
-                        "rejected", "expired")
+                        "rejected", "expired", "not_needed")
 DEPLOYMENT_STATUSES = ("requested", "approved", "deploying", "verifying", "rolling_back",
                        "succeeded", "rolled_back", "failed", "rejected", "expired")
 
