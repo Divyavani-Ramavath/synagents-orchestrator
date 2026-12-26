@@ -129,3 +129,20 @@ services:
       The app the agents look after. Up when a healthy version (v1 or v2)
       answers Prometheus. container_cpu incidents belong here. Its load comes
       from the SIMULATED FAULT buttons.
+
+  # Phase 11. Added at the END, so on the next start only this new name is
+  # added to the CMDB; the services above, and your edits to them, stay as
+  # they are.
+  - name: alertmanager
+    maps_to: "alertmanager"
+    type: monitoring
+    owner: not set
+    importance: low
+    depends_on: [prometheus, backend]
+    uptime_target_percent: 99.0
+    fix_target_critical_minutes: 60
+    fix_target_warning_minutes: 240
+    notes: >-
+      Passes Prometheus's fast "event" alerts to the backend so a run starts
+      at once. Optional: while it is down, the 15-second schedule still finds
+      every problem, only a few seconds later. Not scraped by Prometheus.

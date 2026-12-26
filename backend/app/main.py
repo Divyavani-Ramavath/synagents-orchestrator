@@ -10,9 +10,9 @@ import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import config
+from . import a2a_server, config
 from .cmdb.service import CmdbError, CmdbService
 from .cmdb.service import build_from_config as build_cmdb
 from .db import Database, DatabaseError
@@ -88,6 +88,11 @@ async def lifespan(app: FastAPI):
             remediation=app.state.remediation,
             deployment=app.state.deployment,
             reporting=app.state.reporting,
+            # Phase 11: alerts start runs only when the webhook has its secret.
+            events_enabled=bool(config.EVENT_WEBHOOK_SECRET),
+            event_coalesce_seconds=config.EVENT_COALESCE_SECONDS,
+            event_min_gap_seconds=config.EVENT_MIN_GAP_SECONDS,
+            message_retention_days=config.AGENT_MESSAGE_RETENTION_DAYS,
         )
         # The backend starts even if PostgreSQL is down. The orchestrator then
         # reports the failure on every run, and recovers once the database is up.
@@ -117,6 +122,16 @@ def get_orchestrator(request: Request) -> OrchestratorService:
 def get_approver_token() -> str:
     """Read at request time (and overridable), so tests can set their own."""
     return config.APPROVER_TOKEN
+
+
+def get_event_secret() -> str:
+    """Phase 11: the webhook's own secret. Overridable, like the approver token."""
+    return config.EVENT_WEBHOOK_SECRET
+
+
+def get_a2a_token() -> str:
+    """Phase 11: the A2A token. Overridable, like the approver token."""
+    return config.A2A_TOKEN
 
 
 Agent = Annotated[MonitoringAgent, Depends(get_agent)]
@@ -330,6 +345,142 @@ async def orchestrator_status(orchestrator: Orchestrator) -> dict:
 @app.get("/api/orchestrator/graph")
 async def orchestrator_graph(orchestrator: Orchestrator) -> dict:
     return orchestrator.describe_graph()
+
+
+@app.get("/api/orchestrator/runs")
+async def orchestrator_runs(db: Db, limit: Annotated[int, Query(ge=1, le=200)] = 30) -> dict:
+    """Phase 11: the newest saved runs, and what started each one
+    (schedule, manual, follow-up or event)."""
+    return {"runs": await db.run(lambda s: repository.list_runs(s, limit))}
+
+
+@app.get("/api/orchestrator/events")
+async def orchestrator_events(orchestrator: Orchestrator) -> dict:
+    """Phase 11: whether alerts start runs, and how many did."""
+    return orchestrator.events.status(orchestrator.events_enabled)
+
+
+# --- Agent messages (Phase 11) -----------------------------------------------------
+
+
+@app.get("/api/agent-messages/conversations")
+async def agent_conversations(db: Db, limit: Annotated[int, Query(ge=1, le=200)] = 50) -> dict:
+    """The newest conversations ("incident:12", "predicted:4", "run:..."), with counts."""
+    return {"conversations": await db.run(lambda s: repository.list_conversations(s, limit))}
+
+
+@app.get("/api/agent-messages")
+async def agent_messages(db: Db, conversation: Annotated[str, Query(min_length=1, max_length=80)],
+                         limit: Annotated[int, Query(ge=1, le=500)] = 200) -> dict:
+    """One conversation, oldest first, plus any message it replies to."""
+    rows = await db.run(lambda s: repository.conversation_messages(s, conversation, limit))
+    return {"conversation_id": conversation, "messages": rows}
+
+
+# --- Alertmanager webhook (Phase 11) ------------------------------------------------
+#
+# Only Alertmanager, inside the Docker network, calls this. The dashboard's nginx
+# does not forward /api/events/ (frontend/nginx.conf), and a call that came
+# through a proxy (it carries X-Forwarded-For) is refused here as well.
+#
+# An alert only makes the next orchestrator run happen sooner. Its values are
+# never used: the run re-reads Prometheus and decides for itself.
+
+MAX_WEBHOOK_BYTES = 1_000_000
+
+
+class AlertIn(BaseModel):
+    """One alert, as Alertmanager's webhook (payload version 4) sends it."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    status: Literal["firing", "resolved"]
+    labels: dict[str, str] = Field(max_length=64)
+    annotations: dict[str, str] = Field(default_factory=dict, max_length=64)
+    startsAt: dt.datetime
+    endsAt: dt.datetime | None = None
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{1,32}$")
+
+    @field_validator("labels")
+    @classmethod
+    def needs_alertname(cls, labels: dict[str, str]) -> dict[str, str]:
+        name = labels.get("alertname", "")
+        if not name or len(name) > 128:
+            raise ValueError("every alert needs an alertname label (at most 128 characters)")
+        return labels
+
+
+class AlertmanagerWebhook(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    version: Literal["4"]
+    status: Literal["firing", "resolved"]
+    receiver: str = Field(max_length=200)
+    alerts: list[AlertIn] = Field(min_length=1, max_length=1000)
+
+
+class _EventAuthError(RemediationError):
+    def __init__(self, code: str, status: int, message: str, hint: str):
+        super().__init__(message, hint)
+        self.code, self.status = code, status
+
+
+def require_event_secret(
+    request: Request,
+    expected: Annotated[str, Depends(get_event_secret)],
+    approver_token: Annotated[str, Depends(get_approver_token)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> None:
+    """The webhook's own secret, as 'Authorization: Bearer <EVENT_WEBHOOK_SECRET>'."""
+    if request.headers.get("x-forwarded-for") is not None:
+        raise _EventAuthError("not_found", 404, "Not available through a proxy.",
+                              "Only Alertmanager, inside the Docker network, calls this.")
+    if not expected:
+        raise _EventAuthError("events_disabled", 503,
+                              "Events are switched off: EVENT_WEBHOOK_SECRET is not set in .env.",
+                              "Set it to a long random string and restart. The 15-second "
+                              "schedule keeps working without it.")
+    if expected == approver_token:
+        raise _EventAuthError("events_disabled", 503,
+                              "Events are switched off: EVENT_WEBHOOK_SECRET must not be the "
+                              "approver token.", "Give the webhook its own secret in .env.")
+    if not authorization or not authorization.lower().startswith("bearer ") \
+            or not authorization[7:].strip():
+        raise _EventAuthError("missing_event_secret", 401, "The webhook needs its secret.",
+                              "Send 'Authorization: Bearer <EVENT_WEBHOOK_SECRET>'.")
+    if not hmac.compare_digest(authorization[7:].strip().encode(), expected.encode()):
+        raise _EventAuthError("invalid_event_secret", 403, "The webhook secret is wrong.",
+                              "Use the EVENT_WEBHOOK_SECRET value from .env.")
+
+
+@app.post("/api/events/alertmanager", status_code=202,
+          dependencies=[Depends(require_event_secret)])
+async def alertmanager_webhook(request: Request, orchestrator: Orchestrator) -> dict:
+    """Checked BEFORE the body is read, then answered at once (202). The run
+    itself starts a moment later, in the background, joined with any other
+    alerts that arrive meanwhile."""
+    size = request.headers.get("content-length")
+    if size is not None and (not size.isdigit() or int(size) > MAX_WEBHOOK_BYTES):
+        raise _EventAuthError("payload_too_large", 413, "The webhook body is too large.",
+                              f"At most {MAX_WEBHOOK_BYTES} bytes.")
+    body = await request.body()
+    if len(body) > MAX_WEBHOOK_BYTES:
+        raise _EventAuthError("payload_too_large", 413, "The webhook body is too large.",
+                              f"At most {MAX_WEBHOOK_BYTES} bytes.")
+    try:
+        payload = AlertmanagerWebhook.model_validate_json(body)
+    except ValidationError as err:
+        first = err.errors()[0]
+        where = ".".join(str(x) for x in first["loc"]) or "body"
+        return JSONResponse(status_code=422, content={"error": {
+            "code": "invalid_webhook", "message": f"Invalid '{where}': {first['msg']}",
+            "hint": "Expected an Alertmanager webhook (payload version 4)."}})
+    # Only the name, status, start and fingerprint are kept. Values in the
+    # alert (annotations, labels such as a reading) are NOT passed on.
+    alerts = [{"name": a.labels["alertname"], "status": a.status,
+               "starts_at": a.startsAt.isoformat(), "fingerprint": a.fingerprint}
+              for a in payload.alerts]
+    return orchestrator.events.receive(alerts)
 
 
 # --- Predictive Failure Agent (Phase 3) ---------------------------------------
@@ -690,3 +841,26 @@ async def sla_overview(cmdb: Cmdb) -> dict:
 async def resource_advice(resources: Resources) -> dict:
     """CPU and memory per CMDB service (24 h and 7 days), and the suggested limits."""
     return await resources.overview()
+
+
+# --- A2A, read-only (Phase 11) ----------------------------------------------------------
+#
+# The Monitoring and Reporting agents as A2A servers (spec v1.0, a2a-sdk 1.4.1).
+# See app/a2a_server.py: one read-only skill each, and every call needs A2A_TOKEN.
+
+
+def _current(dependency, default):
+    """What a dependency gives right now: the test override if there is one."""
+    override = app.dependency_overrides.get(dependency)
+    return override() if override else default()
+
+
+_a2a = a2a_server.build(
+    config.A2A_PUBLIC_URL,
+    get_monitoring=lambda: _current(get_agent, lambda: app.state.agent),
+    get_db=lambda: _current(get_db, lambda: app.state.db),
+    get_token=lambda: _current(get_a2a_token, get_a2a_token),
+    get_approver_token=lambda: _current(get_approver_token, get_approver_token),
+)
+app.mount("/a2a/monitoring", _a2a["monitoring"])
+app.mount("/a2a/reporting", _a2a["reporting"])

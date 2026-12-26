@@ -20,3 +20,7 @@ PyYAML==6.0.5                          # reads playbooks.yml
 # Phase 6: the reporting agent
 reportlab==5.2.0                       # PDF reports with charts
 tzdata==2026.6                         # time zones for zoneinfo (Windows has none built in)
+
+# Phase 11: the Agent2Agent (A2A) protocol, spec v1.0. The official SDK; the
+# [http-server] extra brings the Starlette/SSE pieces its server needs.
+a2a-sdk[http-server]==1.4.1

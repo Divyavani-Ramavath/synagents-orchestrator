@@ -262,7 +262,7 @@ def test_reports_have_an_sla_section_in_the_data_and_the_pdf(db, prometheus):
     row = reply.json()["report"]
     section = row["data"]["sla"]
     rows = {s["name"]: s for s in section["services"]}
-    assert len(rows) == 9 and section["uptime_error"] is None
+    assert len(rows) == 10 and section["uptime_error"] is None
     assert rows["grafana"]["uptime"]["period"]["status"] == "not measured"
     assert rows["node-exporter"]["uptime"]["period"]["status"] == "not enough data"  # no scrapes
     assert rows["docker-host"]["fix_times"]["counts"]["met"] == 1  # 10 min, target 15

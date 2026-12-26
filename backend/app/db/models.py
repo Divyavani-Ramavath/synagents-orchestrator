@@ -398,3 +398,40 @@ class Report(Base):
                                                  index=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(Text)
+
+
+class AgentMessage(Base):
+    """Phase 11: one hand-over between two agents (or an agent and the orchestrator).
+
+    The agents pass their work along as these messages: Monitoring tells
+    Predictive "readings ready", Predictive tells Remediation "failure
+    predicted", the orchestrator gives the chosen agent a "work order",
+    Remediation tells Reporting "fix finished", and so on. The receiving node
+    really reads its input from the message (app/messages.py).
+
+    A message only ever INFORMS an agent's planning. Nothing reads a message to
+    approve, run or skip an action: approvals still need the approver token.
+
+    To keep the table small, a calm scheduled run stores one "run summary"
+    message instead of every hand-over, and rows older than 7 days are
+    deleted (this table only).
+    """
+
+    __tablename__ = "agent_messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(36), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 index=True)
+    run_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    # "incident:12", "predicted:4", "run:<run id>" ... what the message is about.
+    conversation_id: Mapped[str] = mapped_column(String(80), index=True)
+    sender: Mapped[str] = mapped_column(String(24))  # monitoring | predictive | ... | orchestrator
+    receiver: Mapped[str] = mapped_column(String(24))
+    # readings_ready | failure_predicted | work_order | decision | fix_finished ...
+    type: Mapped[str] = mapped_column(String(32))
+    text: Mapped[str] = mapped_column(String(500))  # a short sentence for people
+    data: Mapped[dict] = mapped_column(JSON, default=dict)  # what the receiver reads
+    reply_to: Mapped[str | None] = mapped_column(String(36), index=True)
+
+    __table_args__ = (Index("ix_agent_messages_receiver_type", "receiver", "type"),)

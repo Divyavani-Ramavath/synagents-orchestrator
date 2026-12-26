@@ -24,6 +24,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from .. import messages
 from ..agents.monitoring import PrometheusClient
 from ..db import Database, DatabaseError, repository
 from ..limits import CONTAINER_LIMITS, LIMITS
@@ -394,12 +395,16 @@ class RemediationService:
         passed = all(c["passed"] for c in checks) and bool(checks)
         summary = "; ".join(f"{'PASS' if c['passed'] else 'FAIL'} {c['check']} ({c['detail']})"
                             for c in checks)
-        await self._finish(action, "succeeded" if passed else "failed",
+        status = "succeeded" if passed else "failed"
+        await self._finish(action, status, tell=False,
                            metrics_after=after,
                            verification={"passed": passed, "checks": checks, "summary": summary},
                            error=None if passed else f"Verification failed: {summary}")
         if passed:
             await self._maybe_resolve(action, after)
+        # Told AFTER the incident may have been resolved, so the Reporting Agent
+        # sees the incident's real status when it reads the message.
+        await self._tell_reporting(action, status, after)
 
     async def _effect_checks(self, action: dict) -> list[dict]:
         """Did the action itself take effect? Asked of Docker or the folder, again."""
@@ -442,7 +447,30 @@ class RemediationService:
         target = action["target"] if action["metric"] == "container_cpu" else None
         return await self.probe.read(action["metric"], target)
 
-    async def _finish(self, action: dict, status: str, **fields) -> None:
+    async def _tell_reporting(self, action: dict, status: str, after: dict | None) -> None:
+        """Phase 11: the "fix finished" message to the Reporting Agent.
+
+        Information only: it can never change the action, which is already
+        finished. A failure to write it is logged and does not touch the action.
+        """
+        value = (after or {}).get("value")
+        text = (f"Fix finished: #{action['id']} {action['action']} on {action['target']} "
+                f"{status}" + (f"; {action['metric']} now {value:.1f}." if value is not None
+                               else "."))
+        msg = messages.make(
+            "remediation", "reporting", "fix_finished", text, run_id=None,
+            conversation=messages.conversation_for(action["source"], action["incident_id"], ""),
+            reply_to=messages.decision_id(action["id"]),
+            data={"action_id": action["id"], "status": status, "source": action["source"],
+                  "incident_id": action["incident_id"], "metric": action["metric"],
+                  "target": action["target"], "value_after": value})
+        msg.pop("important")
+        try:
+            await self.db.run(lambda s: repository.add_agent_messages(s, [msg]))
+        except Exception:
+            log.exception("Could not save the fix_finished message for #%s", action["id"])
+
+    async def _finish(self, action: dict, status: str, tell: bool = True, **fields) -> None:
         now = self.now()
         action_id = action["id"]
         message = {
@@ -464,6 +492,8 @@ class RemediationService:
                 f"{action['source']} #{action['incident_id']} ({action['metric']}). "
                 "The agent will not try again.",
                 {"incident_id": action["incident_id"], "source": action["source"]}))
+        if tell:
+            await self._tell_reporting(action, status, fields.get("metrics_after"))
 
     # ------------------------------------------------- used by the agent
 

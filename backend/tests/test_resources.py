@@ -408,7 +408,7 @@ def test_the_page_says_advice_only_and_totals_the_savings(db, fixed):
         memory_limit=1024 * MIB)
     body = client.get("/api/resources").json()
     assert body["advice_only"] == "Advice only. Nothing is changed automatically."
-    assert len(body["services"]) == 9
+    assert len(body["services"]) == 10
     # grafana 1.0 -> 0.15 and frontend 1.0 -> 0.15: 0.85 + 0.85 cores.
     assert body["could_save"]["cpu_cores"] == pytest.approx(1.7)
     # grafana 512 -> 144 MiB, frontend 1024 -> 144 MiB.

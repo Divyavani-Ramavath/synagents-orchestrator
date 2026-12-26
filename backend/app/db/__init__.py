@@ -3,6 +3,7 @@
 from .database import Database, DatabaseError
 from .models import (
     AgentAction,
+    AgentMessage,
     Base,
     Deployment,
     Event,
@@ -17,6 +18,6 @@ from .models import (
 )
 
 __all__ = [
-    "AgentAction", "Base", "Database", "Deployment", "DatabaseError", "Event", "Incident", "MetricsSnapshot",
+    "AgentAction", "AgentMessage", "Base", "Database", "Deployment", "DatabaseError", "Event", "Incident", "MetricsSnapshot",
     "PredictedIncident", "Prediction", "RemediationAction", "Report", "ResourceSample", "Service",
 ]

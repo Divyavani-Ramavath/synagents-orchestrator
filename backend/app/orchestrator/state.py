@@ -13,7 +13,15 @@ from typing import Annotated, Any, TypedDict
 class OrchestratorState(TypedDict, total=False):
     # --- set when the run starts ---
     run_id: str
-    trigger: str  # "schedule" or "manual"
+    # What started the run (Phase 11 adds the last two):
+    #   schedule   the 15-second timer      manual     a person (button / API)
+    #   follow-up  the quick re-run after a new problem was found
+    #   event      an alert from Prometheus, through Alertmanager
+    trigger: str
+    # Phase 11: for an event run, which alerts started it (names and counts
+    # only). The run NEVER uses the values inside an alert: it re-reads the
+    # real metrics like every other run.
+    trigger_details: dict[str, Any] | None
     intent: str | None  # what a manual run asked for: deploy / report
     # Phase 5: {"version", "requested_by", "reason"} when POST /api/deployments
     # started this run. Only the "deploy" node acts on it.
@@ -39,11 +47,17 @@ class OrchestratorState(TypedDict, total=False):
     deployment: dict[str, Any]
     # Phase 6: the reports the Reporting Agent made in this run (if any).
     reporting: dict[str, Any]
+    # Phase 11: one entry per incident the Remediation Agent decided about
+    # (source, incident_id, kind, message, action_id, changed). The graph turns
+    # each into a "decision" message replying to the message it answers.
+    remediation_decisions: list[dict]
 
     # --- lists that grow (see the module comment) ---
     path: Annotated[list[str], operator.add]  # nodes visited, in order
     agent_calls: Annotated[list[dict], operator.add]  # to save in agent_actions
     notes: Annotated[list[dict], operator.add]  # to save in events
+    # Phase 11: the hand-overs between agents (app/messages.py).
+    messages: Annotated[list[dict], operator.add]
 
     # --- set by the log node ---
     saved: dict[str, int]  # how many rows were written

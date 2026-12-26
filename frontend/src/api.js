@@ -50,6 +50,15 @@ export const getAgentActions = (signal) => getJson('/api/agent-actions?limit=50'
 // Starts one orchestrator run and waits for it to finish.
 export const runOrchestrator = (signal) => getJson('/api/orchestrator/run', signal, 'POST')
 
+// --- Phase 11: what started each run, events, and agent messages -------------
+
+export const getOrchestratorRuns = (signal) => getJson('/api/orchestrator/runs?limit=30', signal)
+export const getEventStatus = (signal) => getJson('/api/orchestrator/events', signal)
+export const getConversations = (signal) =>
+  getJson('/api/agent-messages/conversations?limit=50', signal)
+export const getConversation = (id, signal) =>
+  getJson(`/api/agent-messages?conversation=${encodeURIComponent(id)}`, signal)
+
 // --- Phase 3: predictions and the model ------------------------------------
 
 export const getCurrentPredictions = (signal) => getJson('/api/predictions/current', signal)
