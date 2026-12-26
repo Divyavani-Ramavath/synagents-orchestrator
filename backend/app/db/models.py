@@ -435,3 +435,29 @@ class AgentMessage(Base):
     reply_to: Mapped[str | None] = mapped_column(String(36), index=True)
 
     __table_args__ = (Index("ix_agent_messages_receiver_type", "receiver", "type"),)
+
+
+class LearningDecision(Base):
+    """Phase 12: what the learning knew and advised when an action was proposed.
+
+    One row per proposal. It freezes the options (with their counts and scores
+    AT THAT MOMENT), the playbook's choice, the learned choice and the reason,
+    so it can be shown later exactly what the system knew. Advice only: this
+    row never approves, runs or blocks anything. Rows are never deleted.
+    """
+
+    __tablename__ = "learning_decisions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 index=True)
+    action_id: Mapped[int] = mapped_column(Integer, index=True)  # remediation_actions.id
+    situation: Mapped[str] = mapped_column(String(160))  # "incident / container_cpu / ..."
+    options: Mapped[list] = mapped_column(JSON, default=list)
+    playbook_choice: Mapped[str | None] = mapped_column(String(64))  # rule id
+    learned_choice: Mapped[str | None] = mapped_column(String(64))  # rule id actually used
+    changed: Mapped[bool] = mapped_column(Boolean, default=False)
+    used_learning: Mapped[bool] = mapped_column(Boolean, default=False)
+    watch_first: Mapped[dict | None] = mapped_column(JSON)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    min_results: Mapped[int] = mapped_column(Integer, default=5)

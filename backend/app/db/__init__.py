@@ -8,6 +8,7 @@ from .models import (
     Deployment,
     Event,
     Incident,
+    LearningDecision,
     MetricsSnapshot,
     PredictedIncident,
     Prediction,
@@ -18,6 +19,6 @@ from .models import (
 )
 
 __all__ = [
-    "AgentAction", "AgentMessage", "Base", "Database", "Deployment", "DatabaseError", "Event", "Incident", "MetricsSnapshot",
+    "AgentAction", "AgentMessage", "Base", "Database", "Deployment", "DatabaseError", "Event", "Incident", "LearningDecision", "MetricsSnapshot",
     "PredictedIncident", "Prediction", "RemediationAction", "Report", "ResourceSample", "Service",
 ]

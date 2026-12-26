@@ -228,6 +228,22 @@ says alerts do not start runs, which is also worth showing).
    messages. None of them can approve anything; that still needs my token."*
 4. Stop the fault.
 
+### Optional: what past results say (about 1 extra minute)
+
+During part 5, when the restart proposal is waiting:
+
+1. Point at the **"What past results say"** box on the proposal: *"restart_container
+   worked 9 of 9 times in this situation, likely between 74% and 100%."* (The
+   numbers on the day will be whatever the database holds.)
+2. *"This is advice only. Learning cannot approve, run or skip anything, and
+   the approval still needs my token."*
+3. Scroll to **Learning** on the same tab: the table per situation and the
+   score over time. *"Most of this history comes from my SIMULATED FAULT
+   tests, so it is a demonstration of the method, not proof that restarts
+   always work."*
+4. If asked "did it change anything?": *"No. Replaying the real history gave
+   0 changes, because each problem has only one enabled rule."*
+
 ## 7. Resilience and close (9:00 - 10:00)
 
 *"We tested failures: Prometheus stopped, the database stopped, the backend

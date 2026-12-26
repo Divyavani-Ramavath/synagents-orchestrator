@@ -75,6 +75,8 @@ export const trainModel = (signal) => getJson('/api/predict/train', signal, 'POS
 // --- Phase 4: remediation (proposals, approvals, history) ----------------------
 
 export const getPendingRemediation = (signal) => getJson('/api/remediation/pending', signal)
+// Phase 12: what past fixes did (advice only).
+export const getLearning = (signal) => getJson('/api/learning', signal)
 export const getRemediationActions = (signal) =>
   getJson('/api/remediation/actions?limit=50', signal)
 

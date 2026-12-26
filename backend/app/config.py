@@ -198,3 +198,13 @@ A2A_TOKEN = os.getenv("A2A_TOKEN", "").strip()
 # The address written into the Agent Cards: how a client on this computer
 # reaches the backend.
 A2A_PUBLIC_URL = os.getenv("A2A_PUBLIC_URL", f"http://127.0.0.1:{BACKEND_PORT}").strip().rstrip("/")
+
+# --- Adaptive learning (Phase 12) -------------------------------------------------------
+# ADVICE AND RANKING ONLY: learning can never approve, run, skip or hide an
+# action, lower a risk, change a limit or edit playbooks.yml. false = the
+# playbook decides exactly as before, and no advice is shown.
+LEARNING_ENABLED = _bool("LEARNING_ENABLED", True)
+# Verified results an action needs in a situation before it gets a score.
+LEARNING_MIN_RESULTS = max(1, _int("LEARNING_MIN_RESULTS", 5))
+# "Came back": the same problem opening again this soon after a successful fix.
+LEARNING_RECURRENCE_MINUTES = float(os.getenv("LEARNING_RECURRENCE_MINUTES", "10"))

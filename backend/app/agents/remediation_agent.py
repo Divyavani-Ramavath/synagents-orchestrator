@@ -20,6 +20,12 @@ and for each one it decides, by plain rules, between:
 The agent never runs an action itself and never waits for one. It only
 proposes; approval, execution and verification happen in the workflow, so the
 orchestrator run finishes in milliseconds even while approvals are pending.
+
+Phase 12: when several enabled playbook rules match one problem, the learning
+(app/learning/advisor.py) may RANK them by what past fixes really did, and it
+writes advice for the approver. It only ever picks one of the matching rules,
+never a riskier one, and never approves, runs, skips or hides anything. If the
+learning fails for any reason, playbook.match() is used exactly as before.
 """
 
 import logging
@@ -30,6 +36,9 @@ from typing import Any
 from ..db import DatabaseError, repository
 from ..db.models import ACTIVE_STATUSES
 from ..deployment import versions
+from ..learning.advisor import Advice
+from ..learning.advisor import choose as learned_choice
+from ..learning.service import LearningService
 from ..remediation.actions import ActionBlocked
 from ..remediation.docker_client import DockerError
 from ..remediation.playbook import Playbook, PlaybookError, Rule
@@ -189,8 +198,10 @@ class RemediationAgent:
     name = "remediate"
     phase = 4
 
-    def __init__(self, service: RemediationService):
+    def __init__(self, service: RemediationService, learning: LearningService | None = None):
         self.service = service
+        # Phase 12: advice and ranking only. None or disabled = the playbook alone.
+        self.learning = learning
         # The last message per incident, so the event log gets a line when
         # something CHANGES, not the same sentence every 15 seconds.
         self._said: dict[tuple[str, int], str] = {}
@@ -231,12 +242,19 @@ class RemediationAgent:
         ))
         containers = (state.get("monitoring") or {}).get("containers") or []
         now = svc.now()
+        knowledge, learning_error = await self._knowledge() if candidates else (None, None)
 
         decisions: list[tuple[dict, Decision]] = []
+        advices: dict[tuple[str, int], Advice] = {}
         for candidate in candidates:
-            rule = playbook.match(candidate) if playbook else None
+            rule, advice = self._choose(playbook, candidate, history, knowledge)
+            if advice is not None:
+                advices[(candidate["source"], candidate["incident_id"])] = advice
             if playbook is None:
                 decision = Decision("wait", f"{candidate['label']}: no valid playbook.")
+            elif advice is not None and advice.blocked:
+                decision = Decision("human", f"{candidate['label']}: {advice.reason} "
+                                             "Left for a human.")
             else:
                 decision = decide(
                     candidate, rule, history, containers, last_end, active_by_target, now,
@@ -250,6 +268,13 @@ class RemediationAgent:
                 )
             if decision.kind == "propose":
                 decision = await self._propose(decision)
+                if decision.kind == "propose" and self.learning is not None \
+                        and self.learning.settings.enabled:
+                    if advice is not None:
+                        await self.learning.record(decision.proposal["id"], advice)
+                    elif learning_error:
+                        await self.learning.record_unavailable(decision.proposal["id"],
+                                                               learning_error)
                 if decision.kind == "propose" and not decision.proposal["read_only"]:
                     # Reserve the target, so a second incident in this same run
                     # cannot also propose something disruptive on it.
@@ -261,9 +286,12 @@ class RemediationAgent:
         for candidate, decision in decisions:
             key = (candidate["source"], candidate["incident_id"])
             changed = decision.kind == "propose" or self._said.get(key) != decision.message
+            advice = advices.get(key)
             replies.append({
                 "source": candidate["source"], "incident_id": candidate["incident_id"],
                 "kind": decision.kind, "message": decision.message, "changed": changed,
+                # Phase 12: for information only (the message never decides anything).
+                "advice": advice.to_dict() | {"summary": advice.summary()} if advice else None,
                 "action_id": (decision.proposal or {}).get("id") if decision.kind == "propose"
                 else None,
             })
@@ -302,6 +330,33 @@ class RemediationAgent:
                              "status": "completed", "details": summary}],
             "notes": notes,
         }
+
+    async def _knowledge(self):
+        """(knowledge, None), or (None, why) when learning is off or failed."""
+        if self.learning is None or not self.learning.settings.enabled:
+            return None, None
+        try:
+            return await self.learning.knowledge(), None
+        except Exception as exc:  # the playbook must work exactly as before
+            log.warning("Learning unavailable, using the playbook alone: %s", exc)
+            return None, getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}"
+
+    @staticmethod
+    def _choose(playbook: Playbook | None, candidate: dict, history: list[dict],
+                knowledge) -> tuple[Rule | None, Advice | None]:
+        """The rule to use: the learning's advice, or playbook.match() as before."""
+        if playbook is None:
+            return None, None
+        if knowledge is None:
+            return playbook.match(candidate), None
+        try:
+            mine = [h for h in history if (h["source"], h["incident_id"]) ==
+                    (candidate["source"], candidate["incident_id"])]
+            advice = learned_choice(candidate, playbook, knowledge, mine)
+            return advice.rule, advice
+        except Exception:
+            log.exception("Learning failed for %s; using the playbook alone", candidate["label"])
+            return playbook.match(candidate), None
 
     async def still_left_for_human(self) -> list[dict]:
         """The "left for a human" notes whose incident or prediction is still open.

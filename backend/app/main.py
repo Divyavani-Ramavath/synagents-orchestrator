@@ -552,10 +552,21 @@ async def remediation_actions(
 @app.get("/api/remediation/pending")
 async def remediation_pending(orchestrator: Orchestrator, approver_token: Annotated[
         str, Depends(get_approver_token)]) -> dict:
-    """Proposals waiting for a human, plus incidents the agent left for a human."""
+    """Proposals waiting for a human, plus incidents the agent left for a human.
+
+    Phase 12: each proposal carries "learning", the advice saved when it was
+    proposed ("What past results say"), or null. Information only.
+    """
     service = orchestrator.remediation
+    pending = await service.pending()
+    try:
+        advice = await orchestrator.learning.for_actions([p["id"] for p in pending])
+    except DatabaseError:
+        advice = {}
+    for p in pending:
+        p["learning"] = advice.get(p["id"])
     return {
-        "pending": await service.pending(),
+        "pending": pending,
         "left_for_human": await orchestrator.remediation_agent.still_left_for_human(),
         "settings": {
             "dry_run": service.settings.dry_run,
@@ -601,6 +612,14 @@ def require_approver(
     if not hmac.compare_digest(x_approver_token.encode(), expected.encode()):
         raise _AuthError("invalid_approver_token", 403, "The approver token is wrong.",
                          "Use the APPROVER_TOKEN value from the project's .env file.")
+
+
+@app.get("/api/learning")
+async def learning_overview(orchestrator: Orchestrator) -> dict:
+    """Phase 12: what past fixes did, per situation; the success rate over time;
+    and the advice saved for recent proposals. ADVICE ONLY: there is no
+    endpoint that lets learning approve, run or change anything."""
+    return await orchestrator.learning.overview()
 
 
 @app.post("/api/remediation/{action_id}/approve", dependencies=[Depends(require_approver)])
