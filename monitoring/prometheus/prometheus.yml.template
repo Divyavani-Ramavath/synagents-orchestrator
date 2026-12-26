@@ -54,5 +54,26 @@ scrape_configs:
         labels:
           container: "@PREFIX@-demo-v3-broken"
 
+  # Phase 13: the two SIMULATED clouds, in their OWN job. Not "node": the host
+  # queries average or take the maximum over job="node", so another machine
+  # there would mix with this one. Not "containers" either: that job is the
+  # demo-app versions, which the SLA and the Deployment Agent read. The
+  # container label is how the backend reads their CPU, like the demo-app's;
+  # environment and provider say which SIMULATED cloud it is.
+  - job_name: cloud-sim
+    static_configs:
+      - targets: ["aws-sim:8080"]
+        labels:
+          container: "@PREFIX@-aws-sim"
+          environment: aws-sim
+          provider: aws
+          simulated: "true"
+      - targets: ["azure-sim:8080"]
+        labels:
+          container: "@PREFIX@-azure-sim"
+          environment: azure-sim
+          provider: azure
+          simulated: "true"
+
   # Phase 7: the backend itself is not scraped (it has no /metrics). Its health
   # is checked by Docker (docker compose ps) and by scripts/demo-check.ps1.

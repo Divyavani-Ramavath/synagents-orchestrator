@@ -1,5 +1,6 @@
 import { Fragment, useState } from 'react'
 import { formatDateTime } from '../format.js'
+import EnvBadge from './EnvBadge.jsx'
 
 // Every remediation action ever proposed, newest first: the audit trail.
 // "Before" and "After" are real Prometheus readings saved by the backend.
@@ -56,6 +57,7 @@ export default function ActionHistory({ actions }) {
                 <td>
                   {a.action} <span className="muted">on {a.target}</span>
                   {a.dry_run && <span className="badge badge-dry_run">DRY RUN</span>}
+                  {' '}<EnvBadge name={a.environment} />
                 </td>
                 <td>
                   <span className={`badge badge-risk-${a.risk}`}>{a.risk}</span>

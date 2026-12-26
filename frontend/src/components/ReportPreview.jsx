@@ -346,8 +346,30 @@ function IncidentReport({ data }) {
           ['Value when detected', i.first_value == null ? null : `${i.first_value.toFixed(1)}%`],
           ['Limit', `${i.threshold}%`],
           ['Opened', inZone(i.opened_at, tz)], ['Resolved', inZone(i.resolved_at, tz)],
+          ...(data.environment ? [['Environment',
+            `${data.environment.name} (${data.environment.label})`]] : []),
         ]} />
       </Section>
+
+      {data.logs && (
+        <Section title="Log lines (5 minutes before it opened)">
+          {data.logs.message && !data.logs.total ? (
+            <p className="empty-text">{data.logs.message}</p>
+          ) : (
+            <>
+              <Stats items={Object.entries(data.logs.counts).map(([k, v]) => [k, v])} />
+              <ul className="report-log-lines">
+                {data.logs.lines.slice(0, 10).map((l, n) => (
+                  <li key={n}><time dateTime={l.at}>{inZone(l.at, tz)}</time>{' '}
+                    <span className={`badge badge-level-${l.level}`}>{l.level}</span>{' '}
+                    <code className="log-line">{l.line}</code></li>
+                ))}
+              </ul>
+            </>
+          )}
+          <p><a href={`#logs?incident=${i.id}`}>All attached lines</a></p>
+        </Section>
+      )}
 
       <Section title="Timeline">
         <ol className="report-timeline">

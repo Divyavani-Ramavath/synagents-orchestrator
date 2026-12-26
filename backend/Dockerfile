@@ -18,6 +18,8 @@ COPY app ./app
 COPY playbooks.yml .
 # Phase 9: the CMDB seed, read once per service on first start.
 COPY services.yml .
+# Phase 13: the environments (one real, two SIMULATED clouds).
+COPY environments.yml .
 
 # Run as a normal user, not root. models/ holds the trained model; Compose
 # mounts backend/models from this computer there, so it survives a rebuild.

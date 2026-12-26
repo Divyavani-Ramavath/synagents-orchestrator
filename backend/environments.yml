@@ -1,0 +1,57 @@
+# The environments the agents watch (Phase 13).
+#
+# ONE environment is real: "local", this computer. The other two are
+# SIMULATED clouds. There is NO cloud account: each simulated cloud is one
+# small container on this computer, made from the demo-app image, with the
+# same CPU, memory and process limits. Their CPU readings are REAL
+# measurements of those containers; only the cloud around them is simulated.
+# Everywhere they appear, the dashboard and the reports say "SIMULATED".
+#
+# Fields
+#   name          unique; Prometheus puts it on their metrics (label "environment")
+#   simulated     true = a SIMULATED cloud, false = real
+#   provider      "local", or the cloud the simulation is styled after
+#                 (label "provider")
+#   style         words for the dashboard
+#   host          true = the host metrics (node-exporter, job "node") belong here.
+#                 Exactly one environment has it.
+#   containers    the Docker Compose services in it (container name = the
+#                 project name + "-" + this, e.g. synagents-aws-sim)
+#   services      the CMDB services in it (backend/services.yml)
+#   loki_service  the "service" label its log lines carry in Loki
+#   port          the localhost port of its page and fault button (none = no page)
+#
+# A container listed under a simulated environment may be RESTARTED by the
+# Remediation Agent after a person approves, like any container. It is not a
+# deployable version: the Deployment Agent never starts, stops or replaces it.
+
+environments:
+  - name: local
+    simulated: false
+    provider: local
+    style: "This computer (Docker Desktop's Linux VM)"
+    host: true
+    containers: [demo-v1, demo-v2, demo-v3-broken]
+    services: [docker-host, demo-app]
+    loki_service: demo-app
+    port: 8088
+
+  - name: aws-sim
+    simulated: true
+    provider: aws
+    style: "SIMULATED AWS-style cloud"
+    host: false
+    containers: [aws-sim]
+    services: [aws-sim-app]
+    loki_service: aws-sim-app
+    port: 8091
+
+  - name: azure-sim
+    simulated: true
+    provider: azure
+    style: "SIMULATED Azure-style cloud"
+    host: false
+    containers: [azure-sim]
+    services: [azure-sim-app]
+    loki_service: azure-sim-app
+    port: 8092

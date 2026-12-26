@@ -587,3 +587,120 @@ so no score changed.
 - A headless-browser check of the new Learning section and the "What past
   results say" box for console errors. The dashboard was built and the API
   answered through its nginx; the user saw the box when approving #61.
+
+## Phase 13: environments (SIMULATED clouds) and central logs
+
+Tested 2026-12-26 on Windows 11, Docker Desktop, branch
+`phase-13-multi-cloud-logs` (from `main` at `db4e887`, after PR #12 was
+merged). `.env` was not edited or printed. **aws-sim and azure-sim are
+SIMULATED clouds**: containers on this computer. No cloud account or cloud
+service was used.
+
+| Check | Result |
+|---|---|
+| Backend tests | `cd backend; python -m pytest -q`  ->  **632 passed in 100.07s**. 566 after part A (555 older + 11 in `test_recovery_check.py`), then 32 in `test_environments.py` and 34 in `test_logs.py`. Older tests changed only where a count grew because of the new services (`test_cmdb.py`, `test_sla.py`, `test_resources.py`: 10 -> 13 services) |
+| Dashboard | `npm run build` succeeded (only Vite's chunk-size warning); `npm test`  ->  5 passed, 0 failed |
+| Rebuild | `docker compose up -d --build`: the first try failed with a Docker Hub DNS error (`registry-1.docker.io: no such host`), the retry succeeded. alertmanager, backend, frontend, postgres, prometheus, demo-v1, aws-sim and azure-sim "healthy"; grafana, node-exporter, socket-proxy and loki up (no health check; Loki's `/ready` answered `ready`); demo-v2 and demo-v3-broken stopped by the backend, as before |
+| New config | Prometheus and Grafana read their new files only after `docker compose restart prometheus grafana` (data kept). Then: job `cloud-sim` with aws-sim and azure-sim up, labelled `environment` and `provider`; `count(up{job="node"})` = 1; Grafana's log: `inserting datasource from configuration name=Loki uid=loki` |
+| Loki retention | Loki's `/config`: `retention_enabled: true`, `delete_request_store: filesystem`, `retention_period: 1w` (168 h) |
+| New table | `incident_log_evidence` created by the backend at start-up. No existing table was changed |
+| Socket proxy | Permissions unchanged (a test compares them); the Docker socket is mounted only in socket-proxy |
+
+### Part A: not run or counted when already recovered
+
+Learning counts for **incident / container_cpu / critical / demo-app**,
+`restart_container`, from `GET /api/learning`:
+
+| | Counted | Successes | Score | 95% range | Already recovered before the fix |
+|---|---|---|---|---|---|
+| Before | 9 | 9 | 0.9091 | 0.7392 to 1.0 | not shown |
+| After | 7 | 7 | 0.8889 | 0.6836 to 1.0 | 2 (#52, #61) |
+
+predicted / container_cpu / warning: 1 of 1 became 0 of 0, with 1 already
+recovered (#58). No stored row was changed.
+
+### Memory (`docker stats --no-stream`)
+
+| Container | Before (MiB) | After (MiB) | Change |
+|---|---|---|---|
+| loki | - | 60.37 | +60.37 |
+| aws-sim | - | 19.14 | +19.14 |
+| azure-sim | - | 30.84 | +30.84 |
+| grafana | 255.00 | 268.60 | +13.60 |
+| backend | 206.70 | 208.80 | +2.10 |
+| prometheus | 84.89 | 57.21 | -27.68 (it had just restarted; it will grow again) |
+| the other 6 | 144.31 | 146.24 | +1.93 |
+| **Total** | **690.90** | **791.20** | **+100.30** |
+
+### Live test: SIMULATED FAULT on aws-sim, approved by a person
+
+| Time (UTC) | What happened |
+|---|---|
+| 06:34:12 | `POST /fault/start` on aws-sim (port 8091). Just before: local CPU 1.5%, aws-sim 4.5%, azure-sim 4.7%, 0 open incidents |
+| 06:34:20.97 | Incident **#147** opened: container_cpu, critical, synagents-aws-sim, environment aws-sim, service aws-sim-app |
+| 06:34:25.97 | Proposal **#62** `restart_container` |
+| 06:37:50.21 | **Approved by the user on the Remediation tab** with their own token |
+| 06:37:50.28 | Started. CPU read again just before: **100.0** (fault still running, so it was run, not "not needed") |
+| 06:37:51.04 | Restarted (new StartedAt 06:37:50.83) |
+| 06:37:56.05 | Incident #147 resolved |
+| 06:38:21.07 | **succeeded**, verification: PASS running, PASS started again, PASS container_cpu 4.6 below 70 |
+
+- **local and azure-sim were not affected**: no incident or action on them
+  after 06:30 apart from #147 / #62; demo-v1 (StartedAt 06:31:17) and
+  azure-sim (06:31:16) were not restarted (restart count 0). During the fault:
+  local CPU 5.4% with 0 open incidents, azure-sim 4.9% with 0 open incidents.
+- **Learning stays separate**: aws-sim-app has its own situation (1 success);
+  demo-app stayed at 7 successes, 2 already recovered.
+- **The fault was stopped** by the restart: `/status` said
+  `fault_active: false`; `POST /fault/stop` afterwards answered
+  `{"stopped": false}` (nothing left to stop).
+- **The automatic incident report (#125)** said: *"Environment aws-sim
+  (SIMULATED cloud). Log lines in the 5 minutes before: 4 (1 warning, 3
+  info)."* It was made when the incident resolved, before #62's verification
+  ended, so it says "Remediation: #62 running".
+
+**Log lines saved for #147** (window 06:29:20.97 - 06:34:20.97, query
+`{environment="aws-sim", service="aws-sim-app"}`, 4 lines: info 3, warning 1):
+
+```
+06:34:11.979  info     POST /fault/start 200
+06:34:11.978  warning  SIMULATED FAULT started: CPU load for up to 600s
+06:32:50.312  info     GET / 200
+06:31:17.710  info     aws-sim-app v1 listening on :8080 in aws-sim (container CPU limit 0.50 cores)
+```
+
+Loki also had the later lines: a "High CPU" warning every 15 s from 06:34:32
+to 06:37:47, and the new "listening" line at 06:37:51.
+
+### Browser check
+
+Headless Microsoft Edge (playwright-core 1.66.1, 1366 x 768) opened all 11
+views: monitor, orchestrator, predictions, remediation, deployments, reports,
+services, resources, **environments**, **logs** and **logs for incident 147**.
+**0 console errors or warnings, 0 page errors, 0 HTTP responses of 400 or
+more.** The Environments and Logs screenshots were checked by eye (times
+shown in the browser's zone, IST).
+
+### Bugs found and fixed
+
+- **The demo app's shutdown line said "stopped by hand"** on a restart, and its
+  last log lines were lost. It now says "because the container is stopping"
+  and sends its last lines (at most 1 s).
+- **demo-v2 exited with code 137** once after a rebuild: the backend stopped it
+  about 1 s after it started, while Loki was being recreated, and it was
+  killed after Docker's 10-second grace period. The likely cause is the last
+  log send waiting on the name lookup of `loki`, which the socket timeout
+  does not cover; this was not reproduced. The shutdown work now runs in its
+  own thread and gets at most 3 s. After the next rebuild demo-v2 and
+  demo-v3-broken both exited with **code 0**. A test checks a hanging send
+  cannot hold the shutdown.
+- **The SLA asked Prometheus for the same job twice** when two measurements
+  share it; now each job is asked once.
+
+### Not tested
+
+- A real cloud VM (only described in the README, marked "not tested").
+- Loki down **live** on the running stack (tested with a stand-in Loki: down,
+  slow, retries and giving up).
+- A very long Loki outage filling the app's 1,000-line queue live (tested with
+  a stand-in).

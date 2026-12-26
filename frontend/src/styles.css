@@ -1197,3 +1197,25 @@ a.button.primary {
 .learning-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; }
 .learning-chart { margin: 0; }
 .learning-chart figcaption { font-weight: 600; margin-bottom: 0.25rem; }
+
+/* Phase 13: environments (REAL / SIMULATED) and logs */
+.badge-env-real { border-color: var(--good); }
+.badge-env-simulated { border-style: dashed; border-color: var(--series-1); color: var(--series-1); }
+.env-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; }
+.env-card-simulated { border-style: dashed; }
+.env-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
+.env-head h3 { margin: 0; }
+.env-label { font-weight: 700; letter-spacing: 0.05em; padding: 0.15rem 0.5rem; border-radius: 4px; border: 2px solid; }
+.env-label-real { border-color: var(--good); }
+.env-label-simulated { border-color: var(--series-1); color: var(--series-1); }
+.env-facts { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 0.75rem; margin: 0.5rem 0; }
+.env-facts dt { color: var(--text-secondary); }
+.env-facts dd { margin: 0; }
+.env-containers { margin: 0; padding-left: 1rem; }
+.env-filter { display: inline-block; margin: 0 0 0.5rem; }
+.log-filters { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; margin: 1rem 0; }
+.log-line { white-space: pre-wrap; word-break: break-all; }
+.log-table td:last-child { max-width: 60ch; }
+.badge-level-error { border-color: var(--critical); color: var(--critical); }
+.badge-level-warning { border-color: var(--warning); }
+.report-log-lines { list-style: none; padding: 0; }

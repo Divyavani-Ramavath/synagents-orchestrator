@@ -45,6 +45,13 @@ class FakePrometheus:
         # all, exactly like a minute when the real Prometheus was off.
         self.up_slots: dict[tuple[str, str | None], dict[int, tuple[float, float]]] = {}
         self.range_queries: list[str] = []
+        # Phase 13: MADE-UP scrape results of the SIMULATED clouds (job "cloud-sim"):
+        # {container: 1 (scraped) or 0 (Prometheus could not reach it)}. Not
+        # listed = Prometheus knows nothing about it. Their CPU is in .containers.
+        self.cloud_up: dict[str, float] = {}
+        # Phase 13: seconds since each container's app started (not listed = no data).
+        self.app_uptime: dict[str, float] = {}
+        self.queries: list[str] = []  # every instant query, in order
 
     def _up_over_time(self, request: httpx.Request, query: str) -> httpx.Response:
         """Answers count_over_time(up{job=...}[Ns]) and sum_over_time(...) like Prometheus."""
@@ -66,6 +73,17 @@ class FakePrometheus:
         if self.down:
             raise httpx.ConnectError("connection refused")
         query = request.url.params["query"]
+        self.queries.append(query)
+        if query.startswith('up{job="cloud-sim"}'):
+            return _success([{"metric": {"job": "cloud-sim", "container": name},
+                              "value": [0, str(v)]} for name, v in self.cloud_up.items()])
+        if query == 'up{job="containers"}':
+            return _success([{"metric": {"job": "containers", "container": name},
+                              "value": [0, "1"]} for name in self.containers
+                             if name not in self.cloud_up])
+        if "synagents_demo_app_start_time_seconds" in query:
+            return _success([{"metric": {"container": name}, "value": [0, str(v)]}
+                             for name, v in self.app_uptime.items()])
         if "_over_time(up{" in query:
             self.range_queries.append(query)
             return self._up_over_time(request, query)
@@ -412,3 +430,72 @@ class FakeDemoApps:
         from app.deployment.health import HealthProbe
 
         return HealthProbe(httpx.AsyncClient(transport=httpx.MockTransport(self)))
+
+# --- Phase 13: a pretend Grafana Loki ------------------------------------------------
+
+
+class FakeLoki:
+    """A pretend Loki behind httpx.MockTransport. It answers the same HTTP API
+    as the real one (GET /ready, /loki/api/v1/query_range, /loki/api/v1/query
+    with count_over_time), so the backend's real LokiClient is what is tested.
+    Every line in it is MADE UP by a test."""
+
+    def __init__(self):
+        self.lines: list[tuple[dict, int, str]] = []  # (labels, ns, line)
+        self.down = False  # True = connection refused
+        self.slow = False  # True = it never answers in time
+        self.requests: list[str] = []
+
+    def add(self, at: datetime, line: str, **labels) -> None:
+        self.lines.append((labels, int(at.timestamp() * 1e9), line))
+
+    @staticmethod
+    def _matches(selector: str, labels: dict) -> bool:
+        for key, op, value in re.findall(r'(\w+)(=~|=)"([^"]*)"', selector):
+            have = labels.get(key)
+            if op == "=" and have != value:
+                return False
+            if op == "=~" and (have is None or not re.fullmatch(value, have)):
+                return False
+        return True
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(str(request.url))
+        if self.down:
+            raise httpx.ConnectError("connection refused")
+        if self.slow:
+            raise httpx.ReadTimeout("timed out")
+        path = request.url.path
+        if path == "/ready":
+            return httpx.Response(200, text="ready\n")
+        params = request.url.params
+        if path == "/loki/api/v1/query_range":
+            start, end = int(params["start"]), int(params["end"])
+            limit = int(params.get("limit", 100))
+            found = [(l, t, x) for l, t, x in self.lines
+                     if self._matches(params["query"], l) and start <= t <= end]
+            found.sort(key=lambda r: r[1], reverse=True)
+            streams: dict[tuple, list] = {}
+            for labels, t, line in found[:limit]:
+                streams.setdefault(tuple(sorted(labels.items())), []).append([str(t), line])
+            return httpx.Response(200, json={"status": "success", "data": {
+                "resultType": "streams",
+                "result": [{"stream": dict(k), "values": v} for k, v in streams.items()]}})
+        if path == "/loki/api/v1/query":
+            query = params["query"]
+            inner = re.search(r"count_over_time\((\{.*\})\[(\d+)s\]\)", query)
+            selector, seconds = inner.group(1), int(inner.group(2))
+            end = int(params["time"])
+            start = end - seconds * 1_000_000_000
+            counts: dict[str, int] = {}
+            for labels, t, _ in self.lines:
+                if self._matches(selector, labels) and start < t <= end:
+                    counts[labels.get("level")] = counts.get(labels.get("level"), 0) + 1
+            return httpx.Response(200, json={"status": "success", "data": {
+                "resultType": "vector",
+                "result": [{"metric": {"level": k}, "value": [end / 1e9, str(v)]}
+                           for k, v in counts.items()]}})
+        return httpx.Response(404, text="not found")
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(self))

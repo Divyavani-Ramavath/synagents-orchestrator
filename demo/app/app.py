@@ -36,6 +36,18 @@ Metrics come from the container's own cgroup, which is where the Linux kernel
 counts the CPU time of everything in the container. It is the same number
 cAdvisor would report, read from the inside, so no Docker socket is needed.
 
+Phase 13: the SAME image also runs the two SIMULATED clouds ("aws-sim",
+"azure-sim"): ENVIRONMENT / PROVIDER / SERVICE_NAME / SIMULATED_CLOUD say
+which one it is. Their CPU readings are real measurements of their own
+containers; only the cloud around them is simulated.
+
+Phase 13: the app sends its OWN log lines to Grafana Loki (LOKI_URL), labelled
+with service, environment, provider and level. Sending happens in a
+background thread from a bounded queue: if Loki is slow or down, lines are
+dropped (and counted), and the app carries on exactly as before. Tokens,
+passwords and request headers are never logged; a request is logged as its
+method, its path WITHOUT the query string, and its status.
+
 Standard library only: no pip install, a tiny image, nothing to go wrong.
 """
 
@@ -43,10 +55,13 @@ import json
 import math
 import multiprocessing
 import os
+import queue
+import re
 import signal
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -66,6 +81,112 @@ CGROUP = Path("/sys/fs/cgroup")
 
 _fault: dict = {"process": None, "started": None, "kind": None}
 _lock = threading.Lock()
+
+# --- Phase 13: which environment this container is, and its logs ----------------
+
+ENVIRONMENT = os.getenv("ENVIRONMENT", "local")
+PROVIDER = os.getenv("PROVIDER", "local")
+SERVICE_NAME = os.getenv("SERVICE_NAME", "demo-app")
+SIMULATED_CLOUD = os.getenv("SIMULATED_CLOUD", "")  # e.g. "AWS-style"; empty = real
+LOKI_URL = os.getenv("LOKI_URL", "").rstrip("/")  # empty = do not send logs
+SHUTDOWN_SECONDS = 3.0  # the most a docker stop/restart waits for the app's last work
+LOG_MAX_CHARS = 500
+LEVELS = ("debug", "info", "warning", "error")
+# "Authorization: Bearer x" hides everything after it; token=x / password: x hide the value.
+_AUTH = re.compile(r"(?i)\b(authorization|bearer)\b.*")
+_SECRET = re.compile(r"(?i)\b(token|password|passwd|secret|api[_-]?key)\b\s*[:=]?\s*\S*")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_logs: "queue.Queue[tuple[int, str, str]]" = queue.Queue(maxsize=1000)
+log_stats = {"sent": 0, "dropped": 0, "last_error": None}
+
+
+def clean(text: str) -> str:
+    """One safe line: no control characters, no secret-looking values, not too long."""
+    text = _CONTROL.sub(" ", str(text))
+    text = _AUTH.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
+    text = _SECRET.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
+    return text if len(text) <= LOG_MAX_CHARS else text[:LOG_MAX_CHARS - 3] + "..."
+
+
+def log(level: str, message: str) -> None:
+    """Print a line (as before), and queue it for Loki. Never blocks, never raises."""
+    level = level if level in LEVELS else "info"
+    line = clean(message)
+    print(f"[{level}] {line}", flush=True)
+    if not LOKI_URL:
+        return
+    try:
+        _logs.put_nowait((time.time_ns(), level, line))
+    except queue.Full:
+        log_stats["dropped"] += 1
+
+
+def loki_body(batch: list[tuple[int, str, str]]) -> bytes:
+    """The JSON body of Loki's POST /loki/api/v1/push: one stream per level."""
+    streams: dict[str, list] = {}
+    for ns, level, line in batch:
+        streams.setdefault(level, []).append([str(ns), line])
+    return json.dumps({"streams": [
+        {"stream": {"service": SERVICE_NAME, "environment": ENVIRONMENT,
+                    "provider": PROVIDER, "level": level},
+         "values": values} for level, values in streams.items()]}).encode()
+
+
+def _send(batch: list[tuple[int, str, str]], timeout: float) -> None:
+    request = urllib.request.Request(f"{LOKI_URL}/loki/api/v1/push", data=loki_body(batch),
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout):
+        log_stats["sent"] += len(batch)
+
+
+def flush_logs(timeout: float = 1.0) -> None:
+    """At shutdown: one last, short try to send what is still queued (best effort)."""
+    batch = []
+    while True:
+        try:
+            batch.append(_logs.get_nowait())
+        except queue.Empty:
+            break
+    if batch and LOKI_URL:
+        try:
+            _send(batch, timeout)
+        except Exception:
+            log_stats["dropped"] += len(batch)
+
+
+def _send_logs_forever() -> None:
+    while True:
+        batch = [_logs.get()]
+        time.sleep(1)  # gather what arrives together into one request
+        while len(batch) < 200:
+            try:
+                batch.append(_logs.get_nowait())
+            except queue.Empty:
+                break
+        try:
+            _send(batch, timeout=2)
+            log_stats["last_error"] = None
+        except Exception as exc:  # Loki down or slow: drop these lines, keep going
+            log_stats["dropped"] += len(batch)
+            if log_stats["last_error"] is None:
+                print(f"[warning] Loki unavailable, log lines are dropped: "
+                      f"{type(exc).__name__}", flush=True)
+            log_stats["last_error"] = type(exc).__name__
+            time.sleep(5)
+
+
+def _watch_own_cpu() -> None:
+    """Log a warning while this container uses most of its CPU limit (a real reading)."""
+    before = (time.monotonic(), cpu_usage_seconds())
+    while True:
+        time.sleep(15)
+        now = (time.monotonic(), cpu_usage_seconds())
+        if before[1] is not None and now[1] is not None and now[0] > before[0]:
+            share = 100 * (now[1] - before[1]) / (now[0] - before[0]) / cpu_limit_cores()
+            if share >= 80:
+                log("warning", f"High CPU: {share:.0f}% of this container's limit "
+                               "over the last 15 s.")
+        before = now
 
 
 # --- the SIMULATED fault --------------------------------------------------------
@@ -124,14 +245,16 @@ def start_fault(slow: bool = False) -> bool:
             p.start()
         _fault["process"], _fault["others"] = procs[0], procs[1:]
         _fault["started"], _fault["kind"] = time.time(), "slow" if slow else "sudden"
-        print(f"SIMULATED {'SLOW ' if slow else ''}FAULT started: CPU load for up to "
-              f"{FAULT_MAX_SECONDS}s"
-              + (f", climbing to the limit over {FAULT_RAMP_SECONDS}s" if slow else ""),
-              flush=True)
+        log("warning", f"SIMULATED {'SLOW ' if slow else ''}FAULT started: CPU load for up to "
+                       f"{FAULT_MAX_SECONDS}s"
+                       + (f", climbing to the limit over {FAULT_RAMP_SECONDS}s" if slow else ""))
         return True
 
 
-def stop_fault() -> bool:
+def stop_fault(why: str | None = None) -> bool:
+    if why is None:
+        why = ("because the container is stopping (docker stop or restart)"
+               if _fault.get("stopping") else "by hand")
     with _lock:
         procs = [_fault.get("process"), *_fault.get("others", [])]
         alive = [p for p in procs if p and p.is_alive()]
@@ -141,7 +264,7 @@ def stop_fault() -> bool:
             p.join(timeout=2)  # reap it, so no zombie process is left behind
         _fault.update(process=None, others=[], started=None, kind=None)
         if alive:
-            print("SIMULATED FAULT stopped by hand", flush=True)
+            log("info", f"SIMULATED FAULT stopped {why}")
         return bool(alive)
 
 
@@ -198,6 +321,10 @@ def metrics_text() -> str:
         "# HELP synagents_demo_fault_active 1 while the SIMULATED FAULT is running.",
         "# TYPE synagents_demo_fault_active gauge",
         f"synagents_demo_fault_active {1 if fault_active() else 0}",
+        # Phase 13: when this process started, for the uptime on the Environments page.
+        "# HELP synagents_demo_app_start_time_seconds Unix time this app process started.",
+        "# TYPE synagents_demo_app_start_time_seconds gauge",
+        f"synagents_demo_app_start_time_seconds {STARTED:.3f}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -215,7 +342,7 @@ PAGE = """<!doctype html>
  .version{padding:.75rem 1rem;border-radius:.5rem;margin-bottom:1rem}
 </style></head><body>
 <h1>demo-app</h1>
-<p class="version" style="background:__COLOUR__">Version <strong>__VERSION__</strong>__NOTE__</p>
+__CLOUD__<p class="version" style="background:__COLOUR__">Version <strong>__VERSION__</strong>__NOTE__</p>
 <p class="banner"><strong>SIMULATED FAULT demo.</strong> The button makes REAL CPU load
 inside this container only. Docker limits it to half a core, and it stops by itself
 after __MAX__ seconds.</p>
@@ -258,7 +385,8 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json")
             return
         self._send(200, json.dumps({"status": "ok", "version": APP_VERSION,
-                                    "uptime_seconds": round(time.time() - STARTED)}),
+                                    "uptime_seconds": round(time.time() - STARTED),
+                                    "environment": ENVIRONMENT}),
                    "application/json")
 
     def do_GET(self) -> None:
@@ -284,7 +412,8 @@ class Handler(BaseHTTPRequestHandler):
             page = (PAGE.replace("__MAX__", str(FAULT_MAX_SECONDS))
                     .replace("__RAMP__", str(FAULT_RAMP_SECONDS))
                     .replace("__VERSION__", APP_VERSION).replace("__NOTE__", note)
-                    .replace("__COLOUR__", COLOURS.get(APP_VERSION, "#f3f4f6")))
+                    .replace("__COLOUR__", COLOURS.get(APP_VERSION, "#f3f4f6"))
+                    .replace("__CLOUD__", cloud_banner()))
             self._send(200, page, "text/html")
         else:
             self._send(404, "not found\n", "text/plain")
@@ -299,9 +428,27 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, "not found\n", "text/plain")
 
+    def log_request(self, code="-", size="-") -> None:
+        """Phase 13: method, path WITHOUT the query string, status. Never headers."""
+        path = self.path.split("?", 1)[0]
+        if path.startswith(("/metrics", "/status", "/healthz", "/health")):
+            return  # polled every few seconds: keep the logs readable
+        status = int(code) if str(code).isdigit() else 0
+        level = "error" if status >= 500 else "warning" if status >= 400 else "info"
+        log(level, f"{self.command} {path} {code}")
+
     def log_message(self, fmt: str, *args) -> None:
-        if not self.path.startswith(("/metrics", "/status", "/healthz", "/health")):
-            super().log_message(fmt, *args)  # keep the logs readable
+        """Anything else http.server reports (bad requests): a warning, cleaned."""
+        log("warning", fmt % args)
+
+
+def cloud_banner() -> str:
+    if not SIMULATED_CLOUD:
+        return ""
+    return ('<p class="banner" style="background:#ede9fe;border-color:#7c3aed">'
+            f"<strong>SIMULATED {SIMULATED_CLOUD} cloud</strong> (environment "
+            f"<code>{ENVIRONMENT}</code>). This is a container on THIS computer: no cloud "
+            "account is used. Its CPU readings are real; only the cloud is simulated.</p>")
 
 
 def on_sigterm(_signum=None, _frame=None) -> None:
@@ -312,13 +459,28 @@ def on_sigterm(_signum=None, _frame=None) -> None:
     period and ended with SIGKILL (exit code 137). That made every deployment,
     rollback and restart 10 seconds slower than it needs to be.
     """
-    stop_fault()
+    _fault["stopping"] = True  # so the log line says why, not "by hand"
+
+    def finish() -> None:
+        stop_fault()
+        flush_logs(timeout=1.0)
+
+    # Phase 13: the work runs in its own thread and gets at most 3 seconds.
+    # The socket timeout does not cover the name lookup of "loki", and while
+    # Loki is being recreated that lookup could hang; Docker would then kill
+    # the app after 10 seconds (exit code 137). Lost log lines are acceptable.
+    worker = threading.Thread(target=finish, daemon=True)
+    worker.start()
+    worker.join(timeout=SHUTDOWN_SECONDS)
     sys.exit(0)
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, on_sigterm)
-    print(f"demo-app {APP_VERSION} listening on :{PORT} "
-          f"(container CPU limit {cpu_limit_cores():.2f} cores)"
-          + (" - SIMULATED FAULT: /health will answer 503" if BROKEN_HEALTH else ""), flush=True)
+    if LOKI_URL:
+        threading.Thread(target=_send_logs_forever, daemon=True).start()
+    threading.Thread(target=_watch_own_cpu, daemon=True).start()
+    log("info", f"{SERVICE_NAME} {APP_VERSION} listening on :{PORT} in {ENVIRONMENT} "
+                f"(container CPU limit {cpu_limit_cores():.2f} cores)"
+                + (" - SIMULATED FAULT: /health will answer 503" if BROKEN_HEALTH else ""))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .. import environments
 from ..agents.monitoring.errors import MonitoringError
 from ..db import Database, repository
 from . import catalog, sla
@@ -119,8 +120,12 @@ class CmdbService:
         for inc in incidents:
             name = catalog.service_for_incident(inc["metric"], inc.get("target"))
             known = services.get(name)
+            env = environments.by_name(environments.environment_for(inc["metric"],
+                                                                     inc.get("target")))
             out.append({**inc, "service": name if known else None,
-                        "service_importance": known["importance"] if known else None})
+                        "service_importance": known["importance"] if known else None,
+                        # Phase 13: which environment, and whether it is SIMULATED.
+                        "environment": env.name, "environment_simulated": env.simulated})
         return out
 
     # ---------------------------------------------------------------- editing

@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import a2a_server, config
+from . import a2a_server, config, environment_status, environments
 from .cmdb.service import CmdbError, CmdbService
 from .cmdb.service import build_from_config as build_cmdb
 from .db import Database, DatabaseError
@@ -43,6 +43,10 @@ from .reporting.service import ReportError, ReportingService
 from .reporting.service import build_from_config as build_reporting
 from .resources.service import ResourceService
 from .resources.service import build_from_config as build_resources
+from .logs.evidence import LogEvidenceService
+from .logs.evidence import build_from_config as build_evidence
+from .logs.loki import LEVELS as LOG_LEVELS
+from .logs.loki import BadLogFilter, LokiError, selector as log_selector
 
 
 @asynccontextmanager
@@ -98,7 +102,13 @@ async def lifespan(app: FastAPI):
         # reports the failure on every run, and recovers once the database is up.
         app.state.orchestrator.start(enabled=config.SCHEDULER_ENABLED)
         app.state.resources.start()  # Phase 10: its own task, every minute
-        yield
+        # Phase 13: log lines for incidents, read from Loki in their OWN task,
+        # so a slow or stopped Loki never delays a run or an approval.
+        async with httpx.AsyncClient(trust_env=False) as loki_http:
+            app.state.evidence = build_evidence(app.state.db, loki_http)
+            app.state.evidence.start()
+            yield
+            await app.state.evidence.stop()
         await app.state.resources.stop()
         await app.state.orchestrator.stop()
         app.state.db.close()
@@ -171,6 +181,13 @@ def get_resources(request: Request) -> ResourceService:
     return request.app.state.resources
 
 
+def get_evidence(request: Request) -> LogEvidenceService:
+    return request.app.state.evidence
+
+
+Evidence = Annotated[LogEvidenceService, Depends(get_evidence)]
+
+
 Resources = Annotated[ResourceService, Depends(get_resources)]
 
 # HTTP status for each error code. Anything not listed is 503 (unavailable).
@@ -232,6 +249,18 @@ async def report_error(_: Request, err: ReportError) -> JSONResponse:
 @app.exception_handler(CmdbError)
 async def cmdb_error(_: Request, err: CmdbError) -> JSONResponse:
     return JSONResponse(status_code=err.status, content={"error": err.to_dict()})
+
+
+@app.exception_handler(LokiError)
+async def loki_error(_: Request, err: LokiError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"error": err.to_dict()})
+
+
+@app.exception_handler(BadLogFilter)
+async def bad_log_filter(_: Request, err: BadLogFilter) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"error": {
+        "code": "invalid_filter", "message": str(err),
+        "hint": "See GET /api/environments for the environments and services."}})
 
 
 @app.exception_handler(RequestValidationError)
@@ -299,14 +328,80 @@ async def incidents(
     cmdb: Cmdb,
     status: Literal["open", "resolved"] | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    environment: Annotated[str | None, Query(max_length=32)] = None,
 ) -> dict:
     """Newest first. Leave out `status` to get both open and resolved.
 
     Phase 9: each incident also says which service it is on ("service", or
     null when no service matches) and that service's importance.
+    Phase 13: and its environment ("environment", "environment_simulated").
+    `environment` keeps only that one (looked for among the newest 500).
     """
-    rows = await db.run(lambda s: repository.list_incidents(s, status, limit))
-    return {"incidents": await cmdb.link_incidents(rows)}
+    if environment is not None and environments.by_name(environment) is None:
+        raise BadLogFilter(f"Unknown environment '{environment}'.")
+    fetch = 500 if environment else limit
+    rows = await db.run(lambda s: repository.list_incidents(s, status, fetch))
+    linked = await cmdb.link_incidents(rows)
+    if environment:
+        linked = [i for i in linked if i["environment"] == environment][:limit]
+    return {"incidents": linked}
+
+
+@app.get("/api/incidents/{incident_id}/logs")
+async def incident_logs(incident_id: int, evidence: Evidence) -> dict:
+    """Phase 13: the log lines attached to this incident (from 5 minutes
+    before it opened). Plain text, cut to a fixed length; never acted on."""
+    found = await evidence.for_incident(incident_id)
+    if found is None:
+        return {"incident_id": incident_id, "evidence": None,
+                "message": ("Not collected yet: the lines are read from Loki about "
+                            "10 seconds after the incident opens."
+                            if evidence.settings.enabled else
+                            "Loki is not configured (LOKI_URL is empty).")}
+    message = (found["error"] or ("No log lines found" if found["total"] == 0 else None))
+    return {"incident_id": incident_id, "evidence": found, "message": message}
+
+
+@app.get("/api/environments")
+async def environments_overview(agent: Agent, db: Db, cmdb: Cmdb, evidence: Evidence) -> dict:
+    """Phase 13: one card per environment: REAL or SIMULATED, its status,
+    services, CPU, open incidents and uptime. A missing reading is null
+    ("No data"), never 0."""
+    out = await environment_status.overview(agent.prometheus, db, cmdb)
+    out["loki"] = await evidence.loki.ready()
+    out["log_evidence"] = evidence.last
+    return out
+
+
+@app.get("/api/logs")
+async def logs(
+    evidence: Evidence,
+    environment: Annotated[str | None, Query(max_length=32)] = None,
+    service: Annotated[str | None, Query(max_length=64)] = None,
+    level: Literal["debug", "info", "warning", "error"] | None = None,
+    minutes: Annotated[int, Query(ge=1, le=7 * 24 * 60)] = 15,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    end: dt.datetime | None = None,
+) -> dict:
+    """Phase 13: log lines from Loki, newest first. READ-ONLY.
+
+    Filters must be on the known lists (environments.yml, and four levels);
+    the LogQL is built from them, never from free text. Each line is plain
+    text with control characters removed, cut to LOG_LINE_MAX_CHARS.
+    """
+    stream = log_selector(environment, service, level)
+    until = (end or dt.datetime.now(dt.timezone.utc))
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=dt.timezone.utc)
+    since = until - timedelta(minutes=minutes)
+    lines, truncated = await evidence.loki.lines(stream, since, until, limit)
+    return {"query": stream, "start": since.isoformat(), "end": until.isoformat(),
+            "lines": lines, "truncated": truncated,
+            "message": None if lines else "No log lines found",
+            "filters": {"environments": [e.name for e in environments.all_environments()],
+                        "services": sorted({e.loki_service
+                                            for e in environments.all_environments()}),
+                        "levels": list(LOG_LEVELS)}}
 
 
 @app.get("/api/agent-actions")
@@ -546,6 +641,8 @@ async def remediation_actions(
 ) -> dict:
     """Every proposed action, newest first, with before/after metrics. The audit trail."""
     rows = await db.run(lambda s: repository.list_remediation_actions(s, status, limit))
+    for row in rows:  # Phase 13: which environment the action's target is in
+        row["environment"] = environments.environment_for(row["metric"], row["target"])
     return {"actions": rows}
 
 
@@ -565,6 +662,8 @@ async def remediation_pending(orchestrator: Orchestrator, approver_token: Annota
         advice = {}
     for p in pending:
         p["learning"] = advice.get(p["id"])
+        env = environments.by_name(environments.environment_for(p["metric"], p["target"]))
+        p["environment"], p["environment_simulated"] = env.name, env.simulated
     return {
         "pending": pending,
         "left_for_human": await orchestrator.remediation_agent.still_left_for_human(),

@@ -32,7 +32,7 @@ TEMP_FOLDER_TARGET = "demo-temp-folder"
 # break the database, the monitoring, or the agent itself.
 PROTECTED_WORDS = (
     "postgres", "prometheus", "backend", "socket-proxy", "orchestrator",
-    "grafana", "node-exporter",
+    "grafana", "node-exporter", "loki",  # Phase 13: the central logs
 )
 
 RISK_ORDER = ("none", "low", "medium", "high")

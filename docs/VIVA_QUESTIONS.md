@@ -361,6 +361,55 @@ test the SIMULATED FAULT stopped by itself before the restart was approved,
 and the restart still counted as a success. 3 of 10 verified restarts began
 with the CPU already low.
 
+### Environments and central logs (Phase 13)
+
+**P13.1. Is this really multi-cloud?**
+No, and it never says so. There is no cloud account. "aws-sim" and
+"azure-sim" are two small containers on this computer, marked SIMULATED
+everywhere. Their CPU readings are real measurements of those containers;
+only the cloud is simulated. "local" is the only REAL environment.
+
+**P13.2. Why a separate Prometheus job and not the job "node"?**
+The host numbers take an average or a maximum over the job "node". Putting
+another machine in it would mix two machines into one number. The clouds are
+in the job "cloud-sim" with `environment` and `provider` labels, and a test
+checks the host numbers did not change.
+
+**P13.3. Can the Deployment Agent touch the simulated clouds?**
+No. Its Docker client is wrapped: start, stop and restart refuse any
+container that is simulated or not a demo version (`not_deployable`). The
+Remediation agent may restart them, but only after a person approves.
+
+**P13.4. What if one environment stops answering?**
+Its card shows "No data" (never 0); the others keep working, because each
+environment has its own queries, its own CMDB service and its own cooldown.
+
+**P13.5. What does Loki add, and what if it is down?**
+The apps' own log lines in one place, kept 7 days. Each incident keeps the
+lines from the 5 minutes before it opened, and the report counts them by
+level ("No log lines found" when there are none). If Loki is down the apps
+drop lines from a small queue and keep working; the backend retries for 30
+minutes and the rest of the workflow never waits for it.
+
+**P13.6. Log text comes from the apps. Is that safe?**
+It is treated as untrusted: control characters removed, cut to 500
+characters, shown as plain text, filters allowlisted. Nothing reads log text
+to start, approve or change an action. Tokens, passwords, headers and query
+strings are never logged.
+
+**P13.7. What did Part A change?**
+Just before an approved restart runs, the metric is read again; if it has
+already recovered the restart is not run (`not_needed`). In the learning
+score such fixes are shown as "already recovered before the fix" and not
+counted: demo-app restarts went from 9 of 9 (0.91) to 7 of 7 (0.89), with 2
+already recovered.
+
+**P13.8. How would you add a real cloud VM?**
+Not tested. Node Exporter on the VM listening only on a private address,
+reached over a VPN or SSH tunnel, in its own Prometheus job with
+environment and provider labels. Port 9100 must never be opened to the
+internet.
+
 ### Testing and engineering
 
 **23. How did you test it?**
