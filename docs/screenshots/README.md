@@ -28,6 +28,7 @@ failed requests. Times on the pages are in the browser's zone (IST, UTC+5:30).
 | `20-environments.png` | Environments: local (**REAL**), aws-sim and azure-sim (**SIMULATED**), status, CPU, incidents, uptime, Loki ready |
 | `21-logs.png` | Logs: filters for environment, service, level and time; the newest lines |
 | `22-logs-incident-151.png` | Logs for incident #151 (azure-sim): the 14 lines from the 5 minutes before it opened (4 info, 10 warning) |
+| `23-early-warning-track-record.png` | After Phase 14 (1366 px, part of the Predictions page): the model card, now headed "Anomaly model accuracy (Isolation Forest)" (0%), beside the **Early-warning track record**: host 10% precision (5 of 51), 29% recall (5 of 17); demo containers (SIMULATED) 80% (4 of 5), 17% (4 of 23). 0 console errors |
 
 ## Older screenshots (Phase 7, 23 December 2026, 1366 px wide)
 

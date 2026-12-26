@@ -79,14 +79,14 @@ function Evaluation({ evaluation, note }) {
   if (!evaluation) {
     return (
       <div className="model-scores model-scores-none">
-        <h4>Accuracy: not measured</h4>
+        <h4>Anomaly model accuracy (Isolation Forest): not measured</h4>
         <p className="card-detail">{note}</p>
       </div>
     )
   }
   return (
     <div className="model-scores">
-      <h4>Measured accuracy</h4>
+      <h4>Anomaly model accuracy (Isolation Forest)</h4>
       <div className="score-row">
         <Score label="Precision" value={evaluation.precision} help="Of the readings it flagged, the share that really were before a failure" />
         <Score label="Recall" value={evaluation.recall} help="Of the readings that really were before a failure, the share it flagged" />

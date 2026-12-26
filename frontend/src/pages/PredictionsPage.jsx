@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react'
 import {
   getCurrentPredictions,
   getModelInfo,
+  getTrackRecord,
   getPredictedIncidents,
   getStoredMetrics,
   trainModel,
@@ -11,6 +12,7 @@ import ForecastChart from '../components/ForecastChart.jsx'
 import ModelInfoCard from '../components/ModelInfoCard.jsx'
 import PredictedIncidentsTable from '../components/PredictedIncidentsTable.jsx'
 import RiskGauge from '../components/RiskGauge.jsx'
+import TrackRecordCard from '../components/TrackRecordCard.jsx'
 import { usePolling } from '../hooks/usePolling.js'
 import { THRESHOLDS } from '../thresholds.js'
 
@@ -35,11 +37,13 @@ export default function PredictionsPage() {
   const loadModel = useCallback((signal) => getModelInfo(signal), [version])
   const loadPredicted = useCallback((signal) => getPredictedIncidents(signal), [version])
   const loadHistory = useCallback((signal) => getStoredMetrics('1h', signal), [version])
+  const loadRecord = useCallback((signal) => getTrackRecord(signal), [version])
 
   const current = usePolling(loadCurrent, REFRESH_MS)
   const model = usePolling(loadModel, REFRESH_MS * 4)
   const predicted = usePolling(loadPredicted, REFRESH_MS)
   const history = usePolling(loadHistory, REFRESH_MS * 2)
+  const record = usePolling(loadRecord, REFRESH_MS * 4)
 
   async function retrain() {
     setTraining(true)
@@ -132,9 +136,17 @@ export default function PredictionsPage() {
       </section>
 
       <section aria-labelledby="model-heading">
-        <h2 id="model-heading">The model</h2>
-        {model.error && <ErrorNote error={model.error} />}
-        <ModelInfoCard info={model.data} onRetrain={retrain} retraining={training} />
+        <h2 id="model-heading">The model and the warning record</h2>
+        <div className="grid charts">
+          <div>
+            {model.error && <ErrorNote error={model.error} />}
+            <ModelInfoCard info={model.data} onRetrain={retrain} retraining={training} />
+          </div>
+          <div>
+            {record.error && <ErrorNote error={record.error} />}
+            <TrackRecordCard record={record.data} />
+          </div>
+        </div>
       </section>
     </>
   )

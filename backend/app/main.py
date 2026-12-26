@@ -32,6 +32,7 @@ from .agents.monitoring.models import (
     MetricsHistory,
     ServiceStatus,
 )
+from .ml import track_record
 from .ml.model_store import ModelStore
 from .ml.trainer import NotEnoughData
 from .orchestrator import OrchestratorService
@@ -607,6 +608,18 @@ async def predicted_incidents(
     """Forecast failures. These are PREDICTIONS, not incidents that happened."""
     rows = await db.run(lambda s: repository.list_predicted_incidents(s, status, limit))
     return {"predicted_incidents": rows}
+
+
+@app.get("/api/predictions/track-record")
+async def prediction_track_record(db: Db) -> dict:
+    """Did the stored warnings come true? Read-only; changes nothing.
+
+    Measures the complete warning system, not the ML model alone. Ratios with
+    nothing to divide by are null with "Not measured", never 0 or 100%.
+    """
+    window = timedelta(minutes=config.REPORT_PREDICTION_WINDOW_MINUTES)
+    now = dt.datetime.now(dt.timezone.utc)
+    return await db.run(lambda s: track_record.judge(track_record.load(s), now, window))
 
 
 @app.get("/api/model/info")
