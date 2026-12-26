@@ -1,7 +1,9 @@
 # Viva questions: SynAgents Orchestrator
 
-Twenty-five likely questions, with short answers based on this code. File
-paths are given so each answer can be checked.
+Likely questions for every phase, with short answers in simple English,
+based on this code. File paths are given so each answer can be checked.
+Numbers come from [TEST_REPORT.md](../TEST_REPORT.md) and
+[FINAL_SUMMARY.md](FINAL_SUMMARY.md). Updated in Phase 14 (26 December 2026).
 
 ---
 
@@ -11,7 +13,9 @@ paths are given so each answer can be checked.
 Operations teams notice problems late and fix them by hand. SynAgents
 monitors a machine, predicts failures before they happen, proposes and runs
 fixes after a human approves them, deploys new versions safely with
-automatic rollback, and writes reports, all from one dashboard.
+automatic rollback, and writes reports, all from one dashboard. Later phases
+added a list of services with SLA, resource advice, alert-driven runs, A2A,
+learning from past fixes, and two SIMULATED clouds with central logs.
 
 **2. What are the five agents?**
 Monitoring (reads Prometheus), Predictive Failure (risk scores with reasons),
@@ -78,11 +82,11 @@ unsupervised, which fits because there are almost no labelled failures to
 learn from.
 
 **12. How accurate is the model?**
-Honestly, poor. The latest model (v16, trained on 751 readings over 1.6 days)
-was measured on 216 held-back readings it never saw: it raised 2 alarms, both
-false, and missed all 91 readings that came before a real incident, so 0 %
-precision and 0 % recall. (Earlier models measured up to 33 % precision and
-about 1 % recall.) The project shows that number on the Predictions page
+Honestly, poor. The latest model (v41, trained on 4,477 readings over 4.8
+days) was measured on 1,343 held-back readings it never saw: it raised 47
+alarms, all false, and missed all 38 readings that came before a real
+incident, so 0 % precision and 0 % recall. (Earlier models measured up to
+33 % precision and about 1 % recall.) The project shows that number on the Predictions page
 instead of hiding it, refuses to train on less than 60 minutes / 50 rows, and
 relies mostly on the thresholds and the trend line.
 
@@ -118,7 +122,9 @@ it: a "create container" request answers 403.
 After the action the agent waits `VERIFY_WAIT_SECONDS` (30 s) and re-reads the
 metric from Prometheus. "Succeeded" is only written if it is below the
 recovery limit; otherwise the action is "failed", and after 2 failed attempts
-the incident is escalated to a human.
+the incident is escalated to a human. Since Phase 13 the metric is also read
+just before an approved restart: if it has already recovered, nothing is run
+and the action is saved as "not needed".
 
 **18. What stops a double click from restarting twice?**
 `UPDATE ... SET status='approved' WHERE id=? AND status='proposed'` is atomic
@@ -156,9 +162,11 @@ fake or stale is shown as live.
 ### Services and SLA (Phase 9)
 
 **P9.1. What is the CMDB here?**
-A `services` table listing the 9 real parts of the system (docker-host,
-node-exporter, prometheus, grafana, postgres, socket-proxy, backend, frontend,
-demo-app): its type, owner, importance, what it depends on, and its targets.
+A `services` table listing the real parts of the system: 9 in Phase 9
+(docker-host, node-exporter, prometheus, grafana, postgres, socket-proxy,
+backend, frontend, demo-app), 13 today (plus alertmanager, aws-sim-app,
+azure-sim-app and loki): each with its type, owner, importance, what it
+depends on, and its targets.
 It is filled once from [backend/services.yml](../backend/services.yml) and only
 new names are ever added, so later edits survive restarts. Editing needs the
 approver token, and every edit is written to the events table.
@@ -171,8 +179,9 @@ laptop or Prometheus was off. They count as neither uptime nor downtime, and
 the page always shows how much of the period was measured.
 
 **P9.3. Why are some services "not measured"?**
-Prometheus only scrapes node-exporter, itself and the demo app. We do not
-guess the others. Their status comes from fix times only, or is "not enough
+Prometheus only scrapes node-exporter, itself, the demo app and (since
+Phase 13) the two SIMULATED clouds: 5 of the 13 services. We do not guess the
+others. Their status comes from fix times only, or is "not enough
 data".
 
 **P9.4. Is a deployment downtime?**
@@ -279,7 +288,9 @@ alerts that arrive together. Five trials is a small sample.
 **P11.7. What if Alertmanager is down?**
 Nothing calls the webhook, and nothing else changes: the schedule does not
 depend on events. We measured with Alertmanager stopped, and every incident
-was still opened by the schedule. A test checks the same.
+was still opened by the schedule. A test checks the same. In Phase 14 it was
+stopped for 2 minutes again: runs went on every 15 s. Weak point: the
+dashboard does not say that Alertmanager is down.
 
 **P11.8. Are the agent messages just a log?**
 No. Each agent builds its input from its messages. The Predictive Agent gets
@@ -359,7 +370,7 @@ unavailable". This is tested with a database error and with a bug in the advisor
 "Verified" checks the state after the fix, not what caused it. In the live
 test the SIMULATED FAULT stopped by itself before the restart was approved,
 and the restart still counted as a success. 3 of 10 verified restarts began
-with the CPU already low.
+with the CPU already low. Phase 13 fixed this (see P13.7).
 
 ### Environments and central logs (Phase 13)
 
@@ -410,26 +421,110 @@ reached over a VPN or SSH tunnel, in its own Prometheus job with
 environment and provider labels. Port 9100 must never be opened to the
 internet.
 
+### Final phase (Phase 14)
+
+**P14.1. What did the last phase change?**
+No new feature. One fix: the incident report could be written while the
+fix was still being checked, so report #125 said "#62 running" although #62
+succeeded 21 seconds later. Now the automatic report waits while the fix is
+proposed, approved or running, for at most 20 minutes after the incident
+closed (`REPORT_FIX_WAIT_MINUTES`). After that it says "result not known yet".
+
+**P14.2. Why did that bug come back after Phase 7 had fixed it?**
+Phase 7 put the wait in the once-a-minute ticker. Phase 11 added a second
+path: the "incident resolved" message goes straight to the Reporting Agent,
+and that path did not wait. Now both paths use the same rule, in one place
+([reporting/service.py](../backend/app/reporting/service.py)).
+
+**P14.3. What if the backend restarts during the wait?**
+Nothing is kept in memory. Each time, the decision is made again from the
+database: is a fix for this incident still unfinished, and how long ago did
+the incident close? A test makes a new service on the same database (a
+restarted backend) and checks the report still waits, then shows the final
+result.
+
+**P14.4. Did it work live?**
+Yes. Incident #149 closed at 08:49:31 while restart #65 was being checked.
+The Reporting Agent replied "waits for its fix (#65 running) to finish".
+Report #127 was made at 08:50:05, after the check, and says "#65 succeeded".
+
+**P14.5. How did you test a clean install without touching your data?**
+A second copy of the project, from the committed files only, with its own
+name (`synagentstest`), ports (13000-19100), network (172.29.0.0/24),
+volumes and example secrets. It started healthy from an empty database, and
+approving without a token (401) or with a wrong one (403) was refused there.
+Afterwards only that copy was removed; the real project still had all its
+volumes and 51 incidents.
+
+**P14.6. How early did the early warning come?**
+In the slow-fault test the warning came 3 min 10 s after the fault started,
+and 131 s before the limit was crossed (incident #148). In the second try
+the restart was approved at 69.8%, just under the 70% limit: no incident
+opened, and the restart was verified at 6.2%.
+
+**P14.7. What happened when you stopped Loki, Alertmanager and Prometheus?**
+Loki: the Environments page said "Loki did not answer within 3 s", the logs
+page answered 503, everything else went on; Loki kept its stored lines.
+Alertmanager: runs went on every 15 s; but the dashboard does not say that
+Alertmanager is down, which is a limitation. Prometheus: health "degraded",
+every environment "No data" (never 0), no readings stored, no incident
+opened or closed by mistake; it recovered by itself.
+
+**P14.8. Is a rejection respected?**
+Yes. After restart #67 was rejected, the fault ran on for 4 min 32 s: 18 runs,
+0 new proposals. The agent said "rejected #67. Not proposing it again. Left
+for a human."
+
+**P14.9. Did anything go wrong in the live tests?**
+Yes, and it is written down. The first slow-fault approval came after the
+fault had ended by itself, so the restart was not run ("not needed"). One
+"rejection" (#66) was really an approval: the log shows the approve call, so
+it ran and was verified, and the test was repeated with #67. Two deployments
+were first blocked with "OLDER build" until the containers were recreated.
+
+**P14.10. Which ports can other computers reach?**
+None. Every published port is bound to 127.0.0.1. Node Exporter publishes no
+port: it runs on the Docker VM's own network, and only Prometheus and the
+backend reach it, at 172.28.0.1:9100. From Windows it could not be reached,
+on localhost or on the PC's network address.
+
+**P14.11. Is any secret in git?**
+No. A search of all 31 commits found none of the real `.env` values, `.env`
+was never committed, and no private keys or cloud keys. The only hits are
+public placeholders: the development Postgres password in `.env.example`
+and two test-only tokens in `backend/tests/conftest.py`.
+
+**P14.12. How much of the use case is done?**
+See the table in the README: most points are Done; A2A, adaptive learning,
+SLA and resource advice are Partly; multi-cloud and cloud logs are
+SIMULATED. The real A2A protocol covers only the Monitoring and Reporting
+agents.
+
 ### Testing and engineering
 
 **23. How did you test it?**
-524 backend unit tests in Phase 11 (466 in Phase 10, 431 in Phase 9, 363 in Phase 7) (pytest, with fake Prometheus, Docker and SQLite), 5
-dashboard tests, and in Phase 7 end-to-end tests on the running stack
-([scripts/e2e_check.py](../scripts/e2e_check.py)), failure tests, a headless
-browser check of every tab for console errors, and a clean install in a
-separate folder with different ports. Results are in [TEST_REPORT.md](../TEST_REPORT.md).
+650 backend tests in Phase 14 (632 in Phase 13, 555 in Phase 12, 524 in
+Phase 11, 363 in Phase 7), run with pytest and fake Prometheus, Docker, Loki
+and SQLite; 5 dashboard tests; end-to-end tests on the running stack
+([scripts/e2e_check.py](../scripts/e2e_check.py)); live tests where a person
+approved every fix and deployment; outage tests (Loki, Alertmanager,
+Prometheus, PostgreSQL); a headless browser check of every tab for console
+errors; and a clean install as a separate copy with its own ports, network
+and volumes. Results are in [TEST_REPORT.md](../TEST_REPORT.md).
 
 **24. What bugs did end-to-end testing find that unit tests missed?**
 Seven, for example: `docker compose up` started all three demo versions, so
 every deployment was blocked; Docker Desktop's containerd store gives every
 rebuild a new image ID, which looked like an "older build"; the incident
-report was written before the fix was verified; and stopping the simulated
-fault stopped nothing once a SIGTERM handler was added. Each now has a test
-that fails without the fix.
+report was written before the fix was verified (and, through a second path
+added in Phase 11, again until Phase 14); and stopping the simulated fault
+stopped nothing once a SIGTERM handler was added. Each now has a test that
+fails without the fix.
 
 **25. What are the main limitations and future work?**
 One shared approval token instead of user accounts; one backend process; a
 weak ML model on little data; only four remediation actions; simulated
-faults; no HTTPS. Future work: real logins and roles, more actions and
-playbooks, alert notifications, Kubernetes support, and a model trained on
-longer history.
+faults and SIMULATED clouds; A2A for only two agents; advice-only resource
+and learning features; no HTTPS. Future work: real logins and roles, more
+actions and playbooks, a real cloud VM over a VPN, alert notifications,
+showing Alertmanager's own health, and a model trained on longer history.

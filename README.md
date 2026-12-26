@@ -34,6 +34,11 @@ did and shows it to the approver ("restart_container worked 9 of 9 times in
 this situation"). It can only **advise and rank**; it never approves, runs,
 skips or hides anything. See [Adaptive learning](#adaptive-learning-phase-12).
 
+Phase 14 adds no feature: the incident report now waits for the fix's final
+result, and everything was tested again; see [TEST_REPORT.md](TEST_REPORT.md)
+and [docs/FINAL_SUMMARY.md](docs/FINAL_SUMMARY.md). Which point of the use case
+is done where: [Use case](#use-case-where-each-point-is-done).
+
 Phase 13 adds **three environments** (`local`, which is REAL, and two
 **SIMULATED** clouds, `aws-sim` and `azure-sim`, which are small containers on
 this computer: no cloud account is used) and **central logs** with Grafana
@@ -99,11 +104,21 @@ the results.
   agent stubs are left**. Jump to [Reporting](#reporting-agent-phase-6), the
   [Phase 6 demo](#phase-6-demo-incident---report---pdf) or the
   [review questions](#phase-6-review-questions).
-- **Phase 7** (this version) adds no new agent. It packages the backend and
+- **Phase 7** adds no new agent. It packages the backend and
   dashboard as containers so **the whole stack starts with one command**,
   fixes the bugs found by end-to-end and failure tests on the running stack,
   and adds the demo scripts and the documentation. See
   [What changed in Phase 7](#what-changed-in-phase-7).
+- **Phase 8** adds the early warning for containers (a trend line) and the
+  SIMULATED SLOW FAULT.
+- **Phase 9** adds the CMDB and SLA tracking; **Phase 10** resource advice;
+  **Phase 11** event-driven runs, agent messages and read-only A2A;
+  **Phase 12** adaptive learning (advice only); **Phase 13** the SIMULATED
+  clouds and central logs with Loki.
+- **Phase 14** (this version) adds no feature. The incident report now waits
+  for the fix's final result, and the whole system was tested again (clean
+  install, live tests, outages, safety checks). See
+  [TEST_REPORT.md](TEST_REPORT.md) and [docs/FINAL_SUMMARY.md](docs/FINAL_SUMMARY.md).
 
 Phase 3 reports its own accuracy honestly, including when that accuracy is
 poor, and refuses to train at all when there is too little data. See
@@ -128,6 +143,11 @@ model measured on a real machine, and why.
 | `v3-broken` demo version | **SIMULATED FAULT**: built broken on purpose. Its `/health` really answers 503, so the failure and the rollback are real |
 | Reporting agent: incident, daily and custom reports, PDF and CSV | **Real** (Phase 6). Every number is a database query; an empty period says "No data for this period" |
 | Recommendations in reports | **Real but rule-based**: fixed rules in plain English, each showing the data it looked at. Not machine learning |
+| CMDB, SLA, resource advice (Phases 9-10) | **Real** data from Prometheus, Docker and PostgreSQL. Resource advice is advice only |
+| Event-driven runs, agent messages, A2A (Phase 11) | **Real**. A2A covers only the Monitoring and Reporting agents, read-only |
+| Adaptive learning (Phase 12) | **Real counts** of verified results; mostly from SIMULATED FAULT tests |
+| aws-sim and azure-sim (Phase 13) | **SIMULATED clouds**: containers on this computer. Their CPU readings are real |
+| Central logs (Phase 13) | **Real** log lines of the demo app and the SIMULATED clouds, kept by a local Loki |
 
 Since Phase 6 **every node of the graph is real**: there are no stubs left.
 (Until then a stub only recorded "I was called", with the status
@@ -154,6 +174,29 @@ The Phase 7 end-to-end tests ([scripts/e2e_check.py](scripts/e2e_check.py))
 press the same SIMULATED FAULT button and deploy `v3-broken`; the rows they
 leave are labelled the same way, and
 [scripts/demo-reset.ps1](scripts/demo-reset.ps1) removes them.
+
+## Use case: where each point is done
+
+Status words: **Done** = built and tested on the running stack; **Partly** =
+works, with a limit written next to it; **Simulated** = the idea is shown with
+containers on this computer, not with a real cloud.
+
+| Point of the use case | Status | Where it is done | What to know |
+|---|---|---|---|
+| Multi-agent workflow | **Done** | [orchestrator/graph.py](backend/app/orchestrator/graph.py): a LangGraph graph (monitor -> analyze -> predict -> route -> remediate / deploy / report -> log), five agents in [agents/](backend/app/agents) | The agents hand work over as stored messages ([messages.py](backend/app/messages.py)) |
+| Monitoring | **Done** | [agents/monitoring/](backend/app/agents/monitoring), Prometheus and Node Exporter | On Windows the "host" is Docker Desktop's Linux VM |
+| Prediction | **Done** | [agents/predictive_agent.py](backend/app/agents/predictive_agent.py), [ml/](backend/app/ml) (scikit-learn, trend line, anomaly score) | Its measured accuracy is low; the trend line gives the useful early warnings |
+| Remediation | **Done** | [remediation/](backend/app/remediation), [playbooks.yml](backend/playbooks.yml) | Every disruptive action needs a person with the approver token; only allowlisted actions on labelled containers |
+| Deployment | **Done** | [deployment/](backend/app/deployment) | Only the three demo-app versions; automatic rollback when a health check fails |
+| Reporting | **Done** | [reporting/](backend/app/reporting) | Incident, daily and custom reports, PDF and CSV; since Phase 14 the incident report waits for the fix's final result |
+| A2A | **Partly** | [a2a_server.py](backend/app/a2a_server.py) | The real A2A protocol (a2a-sdk 1.4.1) covers **only the Monitoring and Reporting agents**, read-only. The other agents talk through stored agent messages, not A2A |
+| Event-driven | **Done** | [orchestrator/events.py](backend/app/orchestrator/events.py), Alertmanager | An alert starts a run at once; the 15-second schedule stays as the backup. The dashboard does not show when Alertmanager itself is down |
+| Adaptive learning | **Partly** | [learning/](backend/app/learning) | Advice and ranking only, never approves or runs anything; most of its data comes from SIMULATED FAULT tests |
+| CMDB | **Done** | [cmdb/](backend/app/cmdb), [services.yml](backend/services.yml) | 13 services; edits need the approver token and are never overwritten |
+| SLA | **Partly** | [cmdb/sla.py](backend/app/cmdb/sla.py) | Uptime is measured for 5 of the 13 services (the ones Prometheus scrapes); fix times for all |
+| Resource optimization | **Partly** | [resources/](backend/app/resources) | Advice only: suggested CPU and memory limits, never applied automatically |
+| Multi-cloud | **Simulated** | [environments.yml](backend/environments.yml), the `aws-sim` and `azure-sim` containers | No cloud account is used. They are containers on this computer; their CPU is real, the cloud is SIMULATED. Adding a real cloud VM is described but [not tested](#adding-a-real-cloud-vm-later-not-tested) |
+| Cloud logs | **Simulated** | [logs/](backend/app/logs), Grafana Loki | Loki is real and runs on this computer; the logs come from the demo app and the SIMULATED clouds, not from a cloud provider's log service |
 
 ## Architecture
 
@@ -365,11 +408,16 @@ carries on any work that was approved or running when the backend stopped.
 
 ```text
 proposed --> approved --> running --> succeeded   (verified in Prometheus)
-   |                         |    --> failed      (error, timeout, or verification failed)
-   |                         +-----> dry_run      (DRY RUN: nothing changed; NOT a success)
+   |            |            |    --> failed      (error, timeout, or verification failed)
+   |            |            +-----> dry_run      (DRY RUN: nothing changed; NOT a success)
+   |            +--> not_needed  the metric had already recovered just before it   -- never ran
    +--> rejected   a human said no            -- never runs
    +--> expired    no answer in 15 minutes    -- never runs
 ```
+
+`not_needed` was added in Phase 13: an approved disruptive action re-reads its
+metric just before it runs, and is not run if the metric is already below its
+recovery level (if the reading fails, it runs as before).
 
 Each move is a **compare-and-set** in SQL: `UPDATE ... SET status='approved'
 WHERE id=? AND status='proposed' AND expires_at > now()`. If two clicks arrive,
@@ -732,6 +780,29 @@ a compare-and-set update (`failed -> generating`) lets exactly one retry run.
   after a failure.
 - If PostgreSQL is down, the API answers `503 database_unreachable`; monitoring
   carries on exactly as in Phase 2.
+
+### The incident report waits for the fix (Phase 14)
+
+An incident usually resolves a few seconds after its fix runs, while the fix
+is still being verified (about 30 s). In Phase 13 report #125 was written at
+that moment and said "Remediation: #62 running", although #62 succeeded 21 s
+later. The Phase 11 agent-message path ("incident resolved" -> Reporting
+Agent) asked for the report at once; only the once-a-minute ticker waited.
+
+Now both paths use one rule: an **automatic** incident report waits while a
+fix for the incident is proposed, approved or running, for at most
+`REPORT_FIX_WAIT_MINUTES` (20) after the incident resolved. The Reporting
+Agent answers "Noted: the report for incident #N waits for its fix (#M
+running) to finish". The report is then made when the fix finishes (its
+"fix finished" message) or by the ticker. After the limit the report is made
+anyway and says "**result not known yet**". Nothing is kept in memory, so a
+backend restart during the wait changes nothing. A report that already exists
+is never changed, duplicates are still refused, and a report asked for by hand
+is never held back.
+
+Checked live (2026-12-26): incident #149 resolved at 08:49:31 while restart #65
+was being verified; report #127 was made at 08:50:05, after the verification,
+and says "Remediation: #65 succeeded".
 
 ### Reports API
 
@@ -2176,6 +2247,7 @@ read it. Real environment variables win over the file.
 | `REPORT_DAILY_ENABLED` | true | Make yesterday's daily summary automatically |
 | `REPORT_DAILY_AT` | 00:05 | ...after this time of day (HH:MM, in `REPORT_TIMEZONE`) |
 | `REPORT_INCIDENT_AUTO` | true | Make an incident report when an incident is resolved |
+| `REPORT_FIX_WAIT_MINUTES` | 20 | Phase 14: how long that report waits, after the incident resolved, for its fix to finish (approval timeout 15 min + action + verification). After that it says the result is not known yet |
 | `REPORT_PREDICTION_WINDOW_MINUTES` | 60 | A prediction "came true" if an incident on the same metric opened within this time |
 
 The default password is for local development only. The database port is bound
@@ -2304,12 +2376,14 @@ real connection to a closed port to prove the "database down" messages.
 | `test_recovery_check.py` | Phase 13 part A: an approved restart is **not run when the metric already recovered** (`not_needed`), it runs when it has not, a failed reading behaves as before, dry runs unchanged, the API and reports, and learning shows "already recovered before the fix" without counting it |
 | `test_environments.py` | Phase 13: environments.yml and its fallback, the compose limits / labels / ports / pinned images, **socket-proxy permissions unchanged**, the `cloud-sim` job kept apart, **the host numbers unchanged**, CMDB / SLA / learning / resources kept separate, **the Deployment Agent refusing the simulated clouds**, **incidents in two environments at once stay separate**, **one environment down ("No data", never 0)**, and Prometheus down |
 | `test_logs.py` | Phase 13: safe LogQL filters, **dangerous and very long log text**, lines never changing an action, the 5-minute evidence window, the report counts, **"No log lines found"**, **Loki down** (retries, gives up, slow; the whole workflow still works), evidence never overwritten, the logs API, and the demo app (no secrets, no query strings, a full queue, the push format, a quick shutdown) |
+| `test_report_fix_wait.py` | Phase 14: the automatic incident report **waits while the fix is proposed, approved or running** (both the ticker and the agent-message path), shows the final result, says **"result not known yet"** after `REPORT_FIX_WAIT_MINUTES`, **a backend restart during the wait**, no duplicates, old reports unchanged, manual reports never held back, and the Reporting Agent's "noted: waits" reply |
 | `test_learning.py` | Phase 12: the score formula, **no data, too little data**, the setting, **only successes, only failures**, **excluded results** (dry run, expired, rejected, unknown, read-only), demo versions as one service, watch first, came back, only what was known at the time, **several matching rules** (a separate test playbook and test database), **a riskier choice refused**, a tie, the earlier choice kept, **a rejection respected**, the real playbook, the replay, **learning never approves or runs anything**, **a database error (the playbook still works)**, learning off, and a new result used at once |
 
 With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
 `requirements-dev.txt`). Phase 7 result: **363 passed**; Phase 9 result:
 **431 passed**; Phase 10 result: **466 passed**; Phase 11 result: **524 passed**;
-Phase 12 result: **555 passed**; Phase 13 result: **632 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
+Phase 12 result: **555 passed**; Phase 13 result: **632 passed**; Phase 14
+result: **650 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
 
 The unit tests need Python 3.11+ on the computer, once:
 `cd backend; python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt`.
@@ -2342,8 +2416,9 @@ number turns out to be is a property of the data, not of the code.
 docker-compose.yml                The whole stack: frontend, backend, Prometheus, Node Exporter,
                                   Grafana, PostgreSQL, socket-proxy, demo-v1 / -v2 / -v3-broken,
                                   (Phase 13) Loki and the SIMULATED clouds aws-sim / azure-sim
-TEST_REPORT.md                    Phase 7 test results
-docs/                             DEMO_SCRIPT.md, VIVA_QUESTIONS.md, PPT_CONTENT.md, screenshots/
+TEST_REPORT.md                    The test results of every phase (Phase 7 onwards)
+docs/                             DEMO_SCRIPT.md, VIVA_QUESTIONS.md, FINAL_SUMMARY.md (Phase 14),
+                                  PPT_CONTENT.md, screenshots/
 backend/
   Dockerfile                      The backend image (Phase 7)
   app/
@@ -2406,7 +2481,7 @@ backend/
       service.py                  Scheduler, retraining, saving to the database
       events.py                   Phase 11: alerts -> one coalesced run; repeats ignored
     db/
-      models.py                   The nine tables (reports added in Phase 6)
+      models.py                   The 14 tables (the 4 LangGraph checkpoint tables come on top)
       database.py                 Connection, automatic table creation, errors
       repository.py               All SQL queries
   models/                         The trained model (not in git; made by training)
@@ -2582,6 +2657,30 @@ without the fix):
 
 ## Known limitations
 
+Phase 14 (found in the final tests):
+
+- **"OLDER build" can block a deployment after a rebuild.** On this Docker
+  Desktop (containerd image store) `docker compose up -d --build` gives an
+  unchanged demo image a new ID, and the stopped demo containers keep the old
+  one. Since Phase 7 the pre-check then compares the two images' content; but
+  when the old image record is already gone (`docker image inspect` says "No
+  such image", as it did on 2026-12-26) nothing can be compared, so it refuses,
+  which is the safe direction. Fix: the command in its message,
+  `docker compose up -d --build --force-recreate demo-v1 demo-v2 demo-v3-broken`.
+  Seen twice in the Phase 14 live test (v2, then v3-broken).
+- **Alertmanager being down is not shown on the dashboard.** Runs carry on with
+  the 15-second schedule, but nothing says that alerts no longer arrive.
+- **A SIMULATED FAULT that ends by itself (after `FAULT_MAX_SECONDS`) writes no
+  log line**; only a stop by hand or by a restart does.
+- **"Predicted in advance" can point at an older prediction**: any predicted
+  failure for the same metric and target in the 60 minutes before counts
+  (`REPORT_PREDICTION_WINDOW_MINUTES`), even one from an earlier fault.
+- **Base images are pinned by major version only** for `postgres:17-alpine`,
+  `python:3.13-slim`, `node:22-alpine` and `nginxinc/nginx-unprivileged:alpine`.
+- **Approve and Reject sit side by side.** In the live test one "rejection"
+  was really an approval (#66); the confirmation dialog names the verb, but
+  it is easy to press the wrong button.
+
 Phase 13:
 
 - **The clouds are SIMULATED.** aws-sim and azure-sim are containers on this
@@ -2595,10 +2694,9 @@ Phase 13:
 - **Lines can be lost** when Loki is down for long (the app's queue holds 1,000
   lines) or at shutdown (the app waits at most 3 s). Evidence is read about
   10 s after an incident opens, so a line that arrives later is not in it.
-- **The incident report can be made before the restart is verified.** It is made
-  when the incident resolves, which can be while the restart is still being
-  checked; it then says "Remediation: #62 running". The Remediation tab shows
-  the final result.
+- ~~The incident report can be made before the restart is verified~~: fixed in
+  Phase 14. It now waits up to `REPORT_FIX_WAIT_MINUTES` (20) for the fix to
+  finish, and otherwise says "result not known yet".
 - **The environment filter of the incident list** looks at the newest 500
   incidents.
 - **New Prometheus and Grafana configuration** needs
@@ -2633,10 +2731,11 @@ Older phases:
   are real and measured.
 - **No HTTPS and no login** on the dashboard: everything is bound to
   `127.0.0.1` and meant for one computer.
-- **Phase 9: only 3 of the 9 services have measured uptime** (node-exporter,
-  prometheus, demo-app). The backend, frontend, PostgreSQL, Grafana and
-  socket-proxy are not scraped by Prometheus, so they are "not measured";
-  their status can only come from fix times. `docker-host` is never measured:
+- **Phase 9: only 5 of the 13 services have measured uptime** (node-exporter,
+  prometheus, demo-app, and since Phase 13 aws-sim-app and azure-sim-app).
+  The backend, frontend, PostgreSQL, Grafana, socket-proxy, Alertmanager and
+  Loki are not scraped by Prometheus, so they are "not measured"; their status
+  can only come from fix times. `docker-host` is never measured:
   when the host is off, nothing runs to measure it.
 - **Phase 9: on a laptop, most of 7 days is "no data"** (on 2026-12-24 only
   8.69% of the last 7 days was measured for node-exporter), so the 7-day
@@ -2675,9 +2774,9 @@ Older phases:
   faster in 3 of its 5 trials. See "How much faster?".
 - **Phase 11: an event run waits about 1 s on purpose**, to join alerts that
   arrive together (`EVENT_COALESCE_SECONDS`).
-- **Phase 11: the secrets are not in your `.env` yet.** Events and A2A stay
-  off until you add `EVENT_WEBHOOK_SECRET` and `A2A_TOKEN` yourself (this
-  phase never edits `.env`).
+- **Phase 11: events and A2A need two secrets in `.env`**
+  (`EVENT_WEBHOOK_SECRET` and `A2A_TOKEN`); without them they stay off.
+  Checked in Phase 14: both are set and both are on.
 - **Phase 11: repeat detection is in memory.** After a backend restart,
   Alertmanager's next resend of a still-firing alert starts one extra run.
 - **Phase 11: while a fix is cooling down**, the decision text changes every
@@ -2688,9 +2787,12 @@ Older phases:
 - **Phase 12: the learning has little real data.** Most of it comes from
   SIMULATED FAULT tests, and only `restart_container` on critical
   container_cpu incidents has enough results for a score.
-- **Phase 12: a "verified" success does not prove the fix caused it.** 3 of
-  10 verified restarts began when the CPU was already low (see
-  [Real results](#real-results-2026-12-26)).
+- **Phase 12: a "verified" success does not prove the fix caused it.** Since
+  Phase 13 a restart that began when the metric was already below its
+  recovery level is shown as "already recovered before the fix" and not
+  counted, and an approved fix is not run at all if the metric has already
+  recovered (`not_needed`). A restart at, say, 69.8% that recovers is still
+  counted, although the fault might have stopped anyway.
 - **Phase 12: a stopped SIMULATED FAULT looks like "cleared by itself"**, so
   the watch-first numbers are too high.
 - **Phase 12: ranking never applies with today's playbook** (one enabled rule
@@ -2921,7 +3023,11 @@ section, on the page, in the PDF and in the CSV.
 | 7 | Integration, one-command start, end-to-end and failure tests, demo scripts, documentation | Done |
 | 8 | Early warning for containers (trend line), SIMULATED SLOW FAULT | Done |
 | 9 | CMDB (list of services) and SLA tracking (uptime, fix time) | Done |
-| 10 | Resource optimization advice (CPU and memory per service, suggested limits; advice only) | Done (this version) |
+| 10 | Resource optimization advice (CPU and memory per service, suggested limits; advice only) | Done |
+| 11 | Event-driven runs, agent messages, read-only A2A | Done |
+| 12 | Adaptive learning (advice and ranking only) | Done |
+| 13 | Environments (local REAL, aws-sim and azure-sim SIMULATED), central logs with Loki | Done (SIMULATED clouds) |
+| 14 | Final fix (report waits for the fix's result), full test, documents | Done (this version) |
 
 Every agent is now real. Each phase replaced a stub with a real agent that has
 the same `run(state)` method, so the graph, the routing and the database never
@@ -2929,18 +3035,25 @@ had to be rebuilt; Phase 6 removed the last one, and `agents/stubs.py` with it.
 
 ## Screenshots
 
-Real screenshots of the running stack, taken in Phase 7 (see
+Real screenshots of the running stack. Every tab was taken again in Phase 14
+(26 December 2026); the failure pictures are from Phase 7. See
 [docs/screenshots/README.md](docs/screenshots/README.md) for what each shows
-and how it was taken).
+and how it was taken. No token or password is visible in any of them.
 
 | | |
 |---|---|
 | ![System monitor](docs/screenshots/01-monitor.png) | ![Orchestrator: the agent graph and last run](docs/screenshots/02-orchestrator.png) |
 | System monitor | Orchestrator: agent graph, last run, incidents |
-| ![Predictions](docs/screenshots/03-predictions.png) | ![Pending approval](docs/screenshots/04-remediation-pending.png) |
-| Predictions: risk scores with reasons, forecasts | Remediation: a proposal waiting for a human |
+| ![Predictions](docs/screenshots/03-predictions.png) | ![Remediation](docs/screenshots/13-remediation-history.png) |
+| Predictions: risk scores with reasons, forecasts | Remediation: history (incl. a rejection) and learning |
 | ![Deployments](docs/screenshots/05-deployments.png) | ![Reports](docs/screenshots/06-reports.png) |
-| Deployments: current version and history, including the automatic rollback of v3-broken | Reports: list and preview |
+| Deployments: v2 live, v3-broken rolled back automatically | Reports: list and preview |
+| ![Services and SLA](docs/screenshots/18-services-sla.png) | ![Resources](docs/screenshots/19-resources.png) |
+| Services & SLA | Resources (advice only) |
+| ![Environments](docs/screenshots/20-environments.png) | ![Logs of incident 151](docs/screenshots/22-logs-incident-151.png) |
+| Environments: local REAL, two SIMULATED clouds | Logs attached to incident #151 |
+| ![Pending approval](docs/screenshots/04-remediation-pending.png) | ![Logs](docs/screenshots/21-logs.png) |
+| Phase 7: a proposal waiting for a human | Logs with filters |
 | ![Prometheus stopped](docs/screenshots/07-prometheus-down.png) | ![Database stopped](docs/screenshots/08-database-down.png) |
 | Prometheus stopped: a clear error, no stale values | PostgreSQL stopped: live metrics continue, stored data shows an error |
 | ![Backend restarting](docs/screenshots/09-backend-restarting.png) | ![Prometheus targets](docs/screenshots/10-prometheus-targets.png) |
