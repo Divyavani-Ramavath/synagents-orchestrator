@@ -1,4 +1,10 @@
-# Test report: Phase 7
+# Test report
+
+The real test results of every phase, from Phase 7 to Phase 14 (the final
+phase), oldest first. The Phase 14 results are at the end; a short version is
+in [docs/FINAL_SUMMARY.md](docs/FINAL_SUMMARY.md).
+
+## Phase 7
 
 Real results of the Phase 7 integration, end-to-end, failure, clean-install
 and security tests, run on 23 December 2026 (times in UTC). Nothing here is
@@ -704,3 +710,200 @@ shown in the browser's zone, IST).
   slow, retries and giving up).
 - A very long Loki outage filling the app's 1,000-line queue live (tested with
   a stand-in).
+
+## Phase 14: final fix, full test and documents
+
+Tested 2026-12-26 on Windows 11, Docker Desktop (7.51 GiB for its VM, 14
+CPUs), branch `phase-14-final` (from `main` at `72c3cef`, after PR #13 was
+merged). `.env` was not edited or printed. Every fix and deployment in the
+live tests was approved or rejected **by the user** on the dashboard with
+their own token; Claude never approved anything. Times are UTC.
+
+### Part A: the incident report shows the final result of the fix
+
+**The bug.** Report #125 (Phase 13) said "Remediation: #62 running", although
+#62 succeeded 21 s later. Cause, from the database: incident #147 resolved at
+06:37:56, report #125 was created at 06:38:00 (trigger `incident_resolved`),
+#62 finished at 06:38:21. The Phase 7 rule "wait while the fix is still
+active" was only in the ticker's query; the Phase 11 message path called
+`request()` directly.
+
+**The fix.** One rule for both paths: an automatic incident report waits while
+a fix for the incident is proposed, approved or running, for at most
+`REPORT_FIX_WAIT_MINUTES` (20) after the incident resolved; after that it says
+"result not known yet". The Reporting Agent answers "Noted: ... waits for its
+fix". Decided from the database each time, so a restart changes nothing.
+Existing reports are never changed; a manual report is never held back.
+
+| Check | Result |
+|---|---|
+| New tests | 18 in `test_report_fix_wait.py`: waiting on the message path, every unfinished status, no wait for finished ones (5 statuses), the time limit, "result not known yet", the setting, **a backend restart during the wait**, a restart long after the limit, **an existing report never changed or doubled**, a manual report never held back, ticker and message together make one report, and the real graph replying "noted: waits" |
+| Older test changed | 1: `test_the_automatic_report_waits_until_the_fix_has_finished` (Phase 7) checks the wait 50 minutes after the incident, so it now passes `fix_wait_minutes=120`; what it tests is unchanged |
+| Live (part C2) | Incident #149 resolved 08:49:31 while #65 was being verified. 08:49:35 the Reporting Agent: "Noted: the report for incident #149 waits for its fix (#65 running) to finish, so it can show the final result." 08:49:58 #65 succeeded. 08:50:05 report #127: "Remediation: #65 succeeded." One report for #149 |
+
+### Part B: full test
+
+| Check | Result |
+|---|---|
+| Backend tests | `python -m pytest -q`  ->  **650 passed in 164.97 s** (632 older + 18 new) |
+| Dashboard | `npm run build` succeeded in 1.04 s (only Vite's chunk-size warning); `npm test`  ->  **5 passed, 0 failed** |
+| Rebuild | `docker compose up -d --build`, then `docker compose restart prometheus grafana`. alertmanager, aws-sim, azure-sim, backend, demo-v1, frontend, postgres, prometheus "healthy"; grafana, loki, node-exporter, socket-proxy up (no health check); demo-v2 and demo-v3-broken exited with code 0 (stopped by the backend, as designed) |
+| Each service | Backend `/api/health` ok (Prometheus up, Node Exporter up, database up); Prometheus targets: node, prometheus, demo-v1, aws-sim, azure-sim up (demo-v2 and v3-broken down = stopped on purpose); Grafana `/api/health` database ok; Loki `/ready` ready; Alertmanager `/-/healthy` 200; dashboard 200 |
+| Events and A2A | **Both on.** `/api/orchestrator/events` enabled: true. A2A without a token: 401 (a token is set; 503 would mean off); Agent Card "SynAgents Monitoring Agent". Inside the backend `A2A_TOKEN`, `EVENT_WEBHOOK_SECRET` and `APPROVER_TOKEN` are set (checked as true/false only), and all three keys are in `.env` and not empty (checked without reading the values out) |
+
+**Clean install.** Docker had 7.51 GiB and the stack used 800.5 MiB, so a
+second copy fitted and nothing was stopped.
+
+- Source: `git archive` of the committed branch (a `git clone` from the
+  OneDrive folder stalled after 2 minutes and was stopped).
+- Its own `.env` from `.env.example`: project `synagentstest`, ports 13000,
+  13100, 15173, 15432, 18000, 18088-18092, 19090, 19093, 19100 (all on
+  127.0.0.1), subnet 172.29.0.0/24, new random example secrets.
+- `docker compose config` showed only `synagentstest_*` volumes and networks
+  and `synagentstest-*` containers.
+- `docker compose up -d --build` took 39 s. That is fast only because the base
+  images and build layers were already on the computer: **not a cold
+  download**.
+- After about 1 minute every service with a health check was healthy, every
+  Prometheus target was up (demo-v2/v3 stopped on purpose), events were on,
+  all three environments were up and there were 13 CMDB services. Loki first
+  answered "Ingester not ready: waiting for 15s after being ready", then ready.
+- The database started empty. Its first rows were real: a host CPU warning
+  (incident #1) while both stacks were building on the same Docker VM, its
+  report, and the daily summary for 2026-12-25 (an empty day).
+- Token check on a real proposal of the test copy (its own SIMULATED FAULT,
+  proposal #1): see Part D.
+- Removed with `docker compose -p synagentstest down -v` after checking the
+  folder's project name, plus its 5 `synagentstest-*` images. Left: 0
+  containers, 0 volumes, 0 networks. The real project was untouched (its 5
+  volumes present, 51 incidents in its database).
+
+### Part C: live tests, one at a time
+
+**C1. SLOW FAULT on demo-v1, approve before the limit.** Two attempts.
+
+| | Attempt 1 | Attempt 2 |
+|---|---|---|
+| Fault started | 08:19:29 | 08:37:18 |
+| Early warning (predicted failure) | #54 at 08:22:39.8 (3 min 10 s), risk 82-83: "CPU is at 47.3% and rising by +8.64% per minute, which reaches its 85% limit in about 5 minutes" | #55 at 08:40:21.3 (3 min 03 s), risk 82-84 |
+| Restart proposed | #63 at 08:22:44.9 | #64 at 08:40:26.4 |
+| Incident | **#148 opened 08:24:51** (critical), **131 s after the warning**; resolved 08:29:36 | **none**: the limit was never crossed |
+| User approved | 08:30:24, after the fault had ended by itself (600 s, about 08:29:29) | 08:42:44, CPU just before **69.8%** (limit 70%) |
+| Result | **`not_needed`**: "container_cpu on synagents-demo-v1 was 4.9, already below 20, just before the action. Nothing was run." demo-v1 restarts: 0 | **succeeded**, verified 08:43:15: running, started again, container_cpu 6.2 (below 20) |
+
+Attempt 1 did not meet "approve before the limit", so the fault was started
+again. Finding: a fault that ends by itself writes no log line.
+
+**C2. FAST FAULT on demo-v1.**
+
+| Time | What happened |
+|---|---|
+| 08:45:36.4 | Fault started |
+| 08:45:44.0 | Scheduled run: all normal |
+| 08:45:45.9 | **Event run** (Alertmanager) opened incident **#149**, container_cpu warning at 81.5%, 9.5 s after the start, before the next scheduled run (08:45:59) |
+| 08:45:50.9 | Second event run: critical (100%), restart **#65** proposed |
+| 08:49:27.5 | User approved; CPU just before **99.9%** (fault still running) |
+| 08:49:28.4 | Restarted |
+| 08:49:31.1 | Incident #149 resolved |
+| 08:49:58.4 | **succeeded**: running, started again, container_cpu 4.7 (below 70) |
+| 08:50:05.8 | Report #127: "Resolved after 3 min 45 s. Predicted 23 min 6 s in advance. Remediation: #65 succeeded. SIMULATED FAULT target. Log lines in the 5 minutes before: 3 (1 warning, 2 info)." |
+
+Events received in this period: 6 alerts accepted, 5 event runs. Note: "Predicted
+23 min 6 s in advance" refers to predicted failure #55 from the slow-fault test
+(same metric and container, within the 60-minute window), not to a prediction of
+this fast fault.
+
+**C3. Deployments.**
+
+| | Result |
+|---|---|
+| First request of v2, 09:01:06 | **BLOCKED** by a pre-check: "synagents-demo-v2 was made from an OLDER build of synagents-demo-app:v2. Recreate it: docker compose up -d --build --force-recreate demo-v2". Nothing deployed. The stack was then restarted (backend up again 11:24) |
+| #45 v1 -> v2 | Requested 11:26:07 (all 11 pre-checks passed), approved by the user 11:26:18, **succeeded** 11:26:34: 8 health results passed, v1 stopped (exit 0) and kept |
+| First request of v3-broken, 11:34:47 and 11:34:53 | **BLOCKED** the same way ("OLDER build"), then recreated |
+| #46 v2 -> v3-broken | Requested 11:37:53, approved by the user 11:37:59. 11:38:02 "Health check 1/5 of v3-broken failed: HTTP 503: SIMULATED FAULT ..." -> **rolled back automatically**, verified 11:38:15: v2 live again, 5/5 health checks, v3-broken stopped. No incident (only a failed rollback opens one) |
+| **Live version at the end** | **v2** (`/health` on 8089: version v2) |
+
+Why "OLDER build": with Docker Desktop's containerd image store the rebuild
+gave the unchanged images new IDs, while the stopped containers kept the old
+ones. The pre-check compares content when IDs differ, but the old image record
+was gone (`docker image inspect 11686b98c706`: "No such image"), so it refused
+(the safe direction). At the end demo-v1's container still has the old ID, so
+a deployment of v1 would be blocked the same way until the containers are
+recreated.
+
+**C4. Outages, 2 minutes each, one at a time.**
+
+| Stopped | While down | After the restart |
+|---|---|---|
+| Loki 11:40:38-11:42:45 | Environments: "Loki did not answer within 3 s." `/api/logs`: 503. Health ok, all three environments up, a scheduled run every 15 s, dashboard 200 | Ready about 80 s after the start ("Ingester not ready" until then); its stored lines were kept (46 lines in the last 4 h, oldest 08:05) |
+| Alertmanager 11:44:21-11:46:23 | Runs every 15 s, health ok, everything up. Prometheus counted 2 failed alert deliveries (0 before). **The dashboard does not show that Alertmanager is down** | `/-/healthy` 200, "healthy" in compose |
+| Prometheus 11:47:20-11:49:34 | Health **degraded**: "Cannot connect to Prometheus at http://prometheus:9090.", Node Exporter "unknown"; all three environments **"No data"**, CPU "No data" (never 0); `/api/metrics/current` 503; each run logged "Monitoring failed", analyze and predict "Skipped" | Health ok 45 s after the start, all environments up |
+
+During and around the outages (11:40-11:51): 0 incidents opened, 0
+resolved, 0 predicted failures, and **0 metric snapshots stored while
+Prometheus was down** (a gap, not zeros).
+
+**C5. Rejection.**
+
+- **#66 (incident #150, azure-sim) was not rejected.** The backend's request
+  log has one call: `POST /api/remediation/66/approve` -> 200 at 11:53:07, and
+  the audit line "Approved by ramavath divyavani: #66". No note. It ran (CPU
+  before 100.1%) and succeeded at 11:53:38 (CPU 5.1). Most likely the Approve
+  button was pressed instead of Reject. Recorded as it happened; the test was
+  repeated.
+- **#67 (incident #151, azure-sim, fault started 11:54:42)**: proposed 11:55:52
+  (later than usual because of the 120 s cooldown after #66). Saved as
+  **rejected** by "ramavath divyavani" at 11:59:28 (`POST .../67/reject` ->
+  200). **No note was saved** (`decision_note` empty); the dashboard sends the
+  note field and a backend test checks a reject note is saved, so the field
+  was most likely empty.
+- Check with the fault still running: 11:59:28 to 12:04:00 = **4 min 32 s**,
+  **18 runs** (all scheduled), incident #151 open at 100% the whole time,
+  **0 new proposals**. The Remediation agent said once "ramavath divyavani
+  rejected #67 (restart_container). Not proposing it again. Left for a human."
+  and "Remediation: nothing new to do." in the other 17 runs.
+- The fault was then stopped by hand (Loki: "SIMULATED FAULT stopped by hand"
+  at 12:04:08); #151 resolved 12:04:16;
+  report #129: "Remediation: #67 rejected. ... Log lines in the 5 minutes
+  before: 14 (10 warning, 4 info)."
+
+At the end: no fault active on 8089, 8091 or 8092, nothing pending.
+
+### Part D: safety check
+
+| Check | Result |
+|---|---|
+| Ports | Every published port of the real project is bound to **127.0.0.1**: 3000, 3100, 5173, 5432, 8000, 8088, 8091, 8092, 9090, 9093 (`docker ps`, and Windows' own listener list shows only 127.0.0.1). socket-proxy publishes none |
+| node-exporter | Network mode `host` = the Docker Desktop VM's network, listening on :9100 there. From Windows: **not reachable** on 127.0.0.1:9100 nor on the PC's network address. Reached by Prometheus and the backend at the Docker network's gateway **172.28.0.1:9100** (answered 200 from inside the backend container) |
+| Secrets in git | All **31 commits** searched (`git grep` over every commit) for the real values of `APPROVER_TOKEN`, `EVENT_WEBHOOK_SECRET` and `A2A_TOKEN` from `.env`: **0 found**. `POSTGRES_PASSWORD` and `GRAFANA_ADMIN_PASSWORD` in `.env` are the public example values from `.env.example`. `.env` was never committed and is in `.gitignore`. Secret-like assignments found only as public placeholders: `.env.example` and `docker-compose.yml` (the development Postgres password), `TEST_REPORT.md` (quoting that placeholder), `backend/tests/conftest.py` (two test-only tokens). Private keys, AWS, GitHub, Slack or API key formats: 0 |
+| Approving without a token | On the clean copy's real proposal #1: approve with no token **401**, wrong token **403**, token in another header **401**, through the dashboard's nginx with no token **401**; deploy with no token **401**; deploy approve with a wrong token **403**. Afterwards #1 was still `proposed` with no approver, and its container had 0 restarts |
+
+### Part E: documents and screenshots
+
+- README compared with the code and corrected: build history and roadmap up to
+  Phase 14, the "what is real" table, a new **use-case table** (Done / Partly /
+  Simulated), the `not_needed` status in the action diagram, the report wait,
+  `REPORT_FIX_WAIT_MINUTES`, the test list and count, folder notes (14 tables,
+  not nine), screenshots, and the known limitations (three outdated items
+  corrected, six Phase 14 findings added).
+- New screenshots of all 10 tabs plus the Logs view of incident #151 (headless
+  Edge, 1440 px, full page): **0 console errors or warnings, 0 page errors,
+  0 failed requests**; no token or password field on any page, and no
+  "token=" or "password:" text.
+- `scripts\demo-check.ps1`: **READY FOR THE DEMO (1 warning)**: the live
+  version is v2, not v1.
+- Rewritten: `docs/DEMO_SCRIPT.md`, `docs/VIVA_QUESTIONS.md`; new:
+  `docs/FINAL_SUMMARY.md`.
+
+### Memory
+
+`docker stats --no-stream` after all the tests: the whole stack used
+**851.93 MiB** (Phase 13 measured 791.20 MiB right after its rebuild).
+
+### Not tested in Phase 14
+
+- A real cloud VM; a cold clean install with no images cached.
+- PostgreSQL down (tested in Phase 7, not repeated).
+- A backend restart during the report wait **live** (tested with a new service
+  on the same database).
+- The approve confirmation dialog in a screenshot (needs a token typed in).

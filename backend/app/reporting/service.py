@@ -19,6 +19,18 @@ from two requests at the same instant. Asking again simply returns the report
 that already exists (`duplicate: true`). A FAILED report may be claimed for a
 retry with a compare-and-set, so only one retry runs.
 
+Waiting for the fix (Phase 14)
+------------------------------
+An incident usually resolves a few seconds after its fix runs, while the fix
+is still being verified. An AUTOMATIC incident report (trigger
+"incident_resolved", from the ticker or from an agent message) therefore
+waits while a fix for the incident is proposed, approved or running, for at
+most `fix_wait_minutes` after the incident resolved. Nothing is kept in
+memory: the decision is made again from the database each time, so a backend
+restart during the wait changes nothing. After the limit the report is made
+and says the result is not known yet. A report that already exists is never
+changed, and a manual request is never held back.
+
 Why a failed report can never stop monitoring
 ---------------------------------------------
 Generating only READS the other tables and writes its own `reports` row. Any
@@ -97,6 +109,7 @@ class ReportSettings:
     incident_auto: bool = True
     window_minutes: int = builder.DEFAULT_PREDICTION_WINDOW_MINUTES
     poll_interval_seconds: int = 15
+    fix_wait_minutes: int = 20  # Phase 14: see "Waiting for the fix" above
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
@@ -127,7 +140,9 @@ class ReportingService:
                       requested_by: str | None = None) -> dict[str, Any]:
         """Make one report, or return the one that already exists.
 
-        Returns {"report": row, "duplicate": bool}. Raises InvalidReportRequest
+        Returns {"report": row, "duplicate": bool}; an automatic incident report
+        whose fix has not finished returns {"report": None, "duplicate": False,
+        "waiting": [the unfinished actions]} instead. Raises InvalidReportRequest
         or IncidentNotFound for bad input, DatabaseError if PostgreSQL is down.
         A report whose BUILDING fails is returned with status "failed".
         """
@@ -172,11 +187,32 @@ class ReportingService:
                       "dedup_key": f"incident:{incident_id}" if resolved else None}
         fields.update(trigger=trigger, requested_by=requested_by)
 
+        if period is None and trigger == "incident_resolved" and fields["dedup_key"]:
+            waiting = await self._fixes_to_wait_for(incident_id, inc["resolved_at"], now)
+            if waiting:
+                return {"report": None, "duplicate": False, "waiting": waiting}
+
         async with self._lock:
             row, duplicate = await self._claim(fields)
             if duplicate:
                 return {"report": row, "duplicate": True}
             return {"report": await self._fill(row, period), "duplicate": False}
+
+    async def _fixes_to_wait_for(self, incident_id: int, resolved_at: datetime,
+                                 now: datetime) -> list[dict]:
+        """The incident's unfinished fixes, if the report should wait for them.
+
+        Empty when a report already exists (asking again returns it unchanged),
+        when every fix has finished, or when the wait limit has passed."""
+        if resolved_at < now - timedelta(minutes=self.settings.fix_wait_minutes):
+            return []
+        key = f"incident:{incident_id}"
+
+        def check(s):
+            if repository.get_report_by_key(s, key) is not None:
+                return []
+            return repository.active_fixes_for_incident(s, incident_id)
+        return await self.db.run(check)
 
     async def _claim(self, fields: dict) -> tuple[dict, bool]:
         """Create the row, or find the existing one. Returns (row, is_duplicate)."""
@@ -267,8 +303,9 @@ class ReportingService:
         await self.db.run(lambda s: repository.fail_stale_reports(s, now - STALE_AFTER, now))
         made: list[dict] = []
         if self.settings.incident_auto:
+            wait_since = now - timedelta(minutes=self.settings.fix_wait_minutes)
             due = await self.db.run(lambda s: repository.resolved_incidents_without_report(
-                s, now - AUTO_LOOKBACK, now, now - RETRY_AFTER))
+                s, now - AUTO_LOOKBACK, now, now - RETRY_AFTER, wait_since=wait_since))
             for incident_id in due:
                 made += await self._auto("incident", incident_id=incident_id,
                                          trigger="incident_resolved")
@@ -291,6 +328,8 @@ class ReportingService:
         except Exception:
             log.exception("Automatic %s report failed", report_type)
             return []
+        if result.get("waiting"):
+            return []  # its fix has not finished: asked again on the next tick
         return [] if result["duplicate"] else [result["report"]]
 
     # ---------------------------------------------------------- the ticker
@@ -358,5 +397,6 @@ def build_from_config(db: Database, cmdb=None, resource_rules=None) -> Reporting
         timezone=config.REPORT_TIMEZONE, daily_enabled=config.REPORT_DAILY_ENABLED,
         daily_at=config.REPORT_DAILY_AT, incident_auto=config.REPORT_INCIDENT_AUTO,
         window_minutes=config.REPORT_PREDICTION_WINDOW_MINUTES,
-        poll_interval_seconds=config.POLL_INTERVAL_SECONDS), cmdb=cmdb,
+        poll_interval_seconds=config.POLL_INTERVAL_SECONDS,
+        fix_wait_minutes=config.REPORT_FIX_WAIT_MINUTES), cmdb=cmdb,
         resource_rules=resource_rules)

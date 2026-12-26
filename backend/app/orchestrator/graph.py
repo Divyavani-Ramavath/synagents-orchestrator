@@ -407,6 +407,17 @@ def build_graph(
                                      f"{getattr(exc, 'message', exc)}", run_id=rid,
                                      conversation=m["conversation_id"],
                                      reply_to=m["message_id"], important=True), None
+            if result.get("waiting"):
+                # Phase 14: its fix has not finished. The report is made when the
+                # fix_finished message arrives, or by the ticker, after the fix.
+                ids = ", ".join(f"#{a['id']} {a['status']}" for a in result["waiting"])
+                return messages.make(
+                    "reporting", m["sender"], "noted",
+                    f"Noted: the report for incident #{incident_id} waits for its fix "
+                    f"({ids}) to finish, so it can show the final result.", run_id=rid,
+                    conversation=m["conversation_id"], reply_to=m["message_id"],
+                    important=True, data={"waiting_for": [a["id"] for a in result["waiting"]]}
+                ), None
             row = result["report"]
             word = "already existed" if result["duplicate"] else row["status"]
             reply = messages.make("reporting", m["sender"], "report_made",

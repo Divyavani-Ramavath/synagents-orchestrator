@@ -162,6 +162,11 @@ REPORT_INCIDENT_AUTO = _bool("REPORT_INCIDENT_AUTO", True)
 # A predicted failure counts as "followed by a real incident" if one opens on
 # the same metric within this many minutes.
 REPORT_PREDICTION_WINDOW_MINUTES = _int("REPORT_PREDICTION_WINDOW_MINUTES", 60)
+# Phase 14: an automatic incident report waits this long after the incident
+# resolved for its fix to finish (proposed, approved or running). 20 minutes
+# covers the 15-minute approval timeout plus the action and its verification.
+# After that the report is made and says the fix's result is not known yet.
+REPORT_FIX_WAIT_MINUTES = max(0, _int("REPORT_FIX_WAIT_MINUTES", 20))
 
 # --- Resource advice (Phase 10) -------------------------------------------------
 # ADVICE ONLY: nothing ever changes a container's limits. The collector reads
