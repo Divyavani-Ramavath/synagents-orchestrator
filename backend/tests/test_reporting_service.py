@@ -195,7 +195,9 @@ def test_the_automatic_report_waits_until_the_fix_has_finished(seeded):
 
     set_status("running", finished_at=None)
     clock = Clock(at(11))  # incident #1 resolved at 10:10:30
-    svc = make_reporting(seeded, clock=clock)
+    # Phase 14 added a wait limit (20 minutes by default); this test is about
+    # the wait itself, so its clock, 50 minutes later, needs a longer one.
+    svc = make_reporting(seeded, clock=clock, fix_wait_minutes=120)
     made = asyncio.run(svc.generate_due())
     assert 1 not in [r["incident_id"] for r in made]  # not yet: its fix is running
 

@@ -410,6 +410,10 @@ def logs_summary(logs: dict[str, Any]) -> str:
     return f"Log lines in the 5 minutes before: {logs['total']} ({counts})."
 
 
+# Phase 14: a fix in one of these states has no result yet.
+UNFINISHED = ("proposed", "approved", "running")
+
+
 def build_incident_report(session: Session, incident_id: int, now: datetime,
                           tz_name: str, poll_interval_seconds: int,
                           window_minutes: int = DEFAULT_PREDICTION_WINDOW_MINUTES) -> dict | None:
@@ -473,6 +477,10 @@ def build_incident_report(session: Session, incident_id: int, now: datetime,
             add(a["finished_at"], "verification",
                 f"Verification {a['status'].upper()}: {before} before, {after} after. "
                 + (a["verification"] or a["error"] or ""))
+        if a["status"] in UNFINISHED:
+            # Phase 14: the report waited for it, and the limit passed.
+            add(now, "verification", f"Result not known yet: {what} was still "
+                                     f"{a['status']} when this report was made.")
     for d in q.deployments_for(session, incident_id):
         add(d["finished_at"] or d["requested_at"], "deployment",
             f"Deployment #{d['id']} ({d['from_version']} -> {d['to_version']}) {d['status']}. "
@@ -565,7 +573,9 @@ def incident_summary(report: dict[str, Any]) -> str:
         parts.append(f"Predicted {_fmt_seconds(pred['lead_time_seconds'])} in advance."
                      if pred["predicted"] else "Not predicted in advance.")
     if report["remediation"]:
-        statuses = ", ".join(f"#{a['id']} {a['status']}" for a in report["remediation"])
+        statuses = ", ".join(f"#{a['id']} {a['status']}"
+                             + (" (result not known yet)" if a["status"] in UNFINISHED else "")
+                             for a in report["remediation"])
         parts.append(f"Remediation: {statuses}.")
     else:
         parts.append("No fix was proposed.")

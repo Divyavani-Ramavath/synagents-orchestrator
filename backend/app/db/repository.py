@@ -750,8 +750,18 @@ def finish_report(session: Session, report_id: int, status: str, now: datetime, 
     return report_to_dict(row)
 
 
+def active_fixes_for_incident(session: Session, incident_id: int) -> list[dict]:
+    """Phase 14: this incident's remediation actions that have not finished yet
+    (proposed, approved or running), oldest first."""
+    rows = session.scalars(select(RemediationAction).where(
+        RemediationAction.source == "incident", RemediationAction.incident_id == incident_id,
+        RemediationAction.status.in_(ACTIVE_STATUSES)).order_by(RemediationAction.id))
+    return [{"id": r.id, "status": r.status} for r in rows]
+
+
 def resolved_incidents_without_report(session: Session, since: datetime, until: datetime,
-                                      retry_before: datetime, limit: int = 20) -> list[int]:
+                                      retry_before: datetime, limit: int = 20,
+                                      wait_since: datetime | None = None) -> list[int]:
     """Incidents resolved between `since` and `until` that still need a report.
 
     An incident is skipped if it has a report that is ready or generating, or
@@ -762,6 +772,10 @@ def resolved_incidents_without_report(session: Session, since: datetime, until: 
     after its fix runs, while the fix is still being VERIFIED (about 30 s), and
     a report made then would say "running" for ever, with no result. (Found in
     Phase 7.) It is reported on the first tick after the action has finished.
+
+    Phase 14: with `wait_since`, the wait applies only to incidents resolved at
+    or after it; an incident resolved earlier is reported anyway, and its
+    report says the fix's result is not known yet.
     """
     reported = select(Report.incident_id).where(
         Report.report_type == "incident", Report.incident_id.is_not(None),
@@ -772,7 +786,10 @@ def resolved_incidents_without_report(session: Session, since: datetime, until: 
     return list(session.scalars(
         select(Incident.id).where(Incident.status == "resolved", Incident.resolved_at >= since,
                                   Incident.resolved_at <= until, Incident.id.not_in(reported),
-                                  Incident.id.not_in(still_acting))
+                                  or_(Incident.id.not_in(still_acting),
+                                      Incident.resolved_at < wait_since)
+                                  if wait_since is not None
+                                  else Incident.id.not_in(still_acting))
         .order_by(Incident.id).limit(limit)))
 
 
