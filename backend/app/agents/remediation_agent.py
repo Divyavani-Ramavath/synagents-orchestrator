@@ -257,9 +257,17 @@ class RemediationAgent:
             decisions.append((candidate, decision))
 
         # Notes: only what is new since the last run.
+        replies: list[dict] = []  # Phase 11: one per candidate, for the messages
         for candidate, decision in decisions:
             key = (candidate["source"], candidate["incident_id"])
-            if decision.kind == "propose" or self._said.get(key) != decision.message:
+            changed = decision.kind == "propose" or self._said.get(key) != decision.message
+            replies.append({
+                "source": candidate["source"], "incident_id": candidate["incident_id"],
+                "kind": decision.kind, "message": decision.message, "changed": changed,
+                "action_id": (decision.proposal or {}).get("id") if decision.kind == "propose"
+                else None,
+            })
+            if changed:
                 level = {"propose": "warning", "wait": "info", "human": "warning"}[decision.kind]
                 if decision.message.startswith("Docker"):
                     level = "error"
@@ -289,6 +297,7 @@ class RemediationAgent:
         return {
             "path": [self.name],
             "remediation": summary,
+            "remediation_decisions": replies,
             "agent_calls": [{"agent_name": self.name, "action": "plan remediation",
                              "status": "completed", "details": summary}],
             "notes": notes,

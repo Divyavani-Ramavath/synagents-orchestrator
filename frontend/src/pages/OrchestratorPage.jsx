@@ -1,18 +1,22 @@
 import { useCallback, useState } from 'react'
 import {
   getAgentActions,
+  getConversations,
   getDeploymentVersions,
   getIncidents,
   getOrchestratorGraph,
+  getOrchestratorRuns,
   getOrchestratorStatus,
   getPendingRemediation,
   getReports,
   runOrchestrator,
 } from '../api.js'
 import ActivityLog from '../components/ActivityLog.jsx'
+import AgentConversation from '../components/AgentConversation.jsx'
 import AgentGraph from '../components/AgentGraph.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
 import IncidentsTable from '../components/IncidentsTable.jsx'
+import RunHistory from '../components/RunHistory.jsx'
 import { formatPercent } from '../format.js'
 import { usePolling } from '../hooks/usePolling.js'
 
@@ -29,6 +33,7 @@ export default function OrchestratorPage() {
   const loadStatus = useCallback((signal) => getOrchestratorStatus(signal), [version])
   const loadIncidents = useCallback((signal) => getIncidents(signal), [version])
   const loadActions = useCallback((signal) => getAgentActions(signal), [version])
+  const loadRuns = useCallback((signal) => getOrchestratorRuns(signal), [version])
 
   const status = usePolling(loadStatus, REFRESH_MS)
   const graph = usePolling(getOrchestratorGraph, 60_000)
@@ -37,6 +42,8 @@ export default function OrchestratorPage() {
   const pending = usePolling(getPendingRemediation, REFRESH_MS)
   const deployments = usePolling(getDeploymentVersions, REFRESH_MS)
   const reports = usePolling(getReports, REFRESH_MS)
+  const runs = usePolling(loadRuns, REFRESH_MS)
+  const conversations = usePolling(getConversations, REFRESH_MS)
 
   async function runNow() {
     setRunning(true)
@@ -52,6 +59,7 @@ export default function OrchestratorPage() {
 
   const lastRun = status.data?.last_run
   const scheduler = status.data?.scheduler
+  const events = status.data?.events
 
   return (
     <>
@@ -64,6 +72,10 @@ export default function OrchestratorPage() {
                 ? `Runs automatically every ${scheduler.interval_seconds} seconds.`
                 : 'Automatic runs are off (ORCHESTRATOR_SCHEDULER_ENABLED=false).'
               : 'Status unknown.'}
+            {events &&
+              (events.enabled
+                ? ` Alerts also start runs at once (${events.runs_started} so far; ${events.repeats} repeated alert(s) ignored).`
+                : ' Alerts do not start runs (EVENT_WEBHOOK_SECRET is not set); the schedule does the work.')}
           </p>
         </div>
         <button className="primary" onClick={runNow} disabled={running}>
@@ -87,6 +99,25 @@ export default function OrchestratorPage() {
       <section aria-labelledby="state-heading">
         <h2 id="state-heading">Last run</h2>
         <LastRun run={lastRun} source={status.data?.last_run_source} loading={!status.data} />
+      </section>
+
+      <section aria-labelledby="runs-heading">
+        <h2 id="runs-heading">Recent runs and what started them</h2>
+        {runs.error && <ErrorNote error={runs.error} />}
+        {runs.data && <RunHistory runs={runs.data.runs} />}
+      </section>
+
+      <section aria-labelledby="conversation-heading">
+        <h2 id="conversation-heading">Agent conversation</h2>
+        <p className="subtitle">
+          The messages the agents handed their work over with, in order. A message only informs
+          an agent; approving still needs a person with the approver token.
+        </p>
+        {conversations.error && <ErrorNote error={conversations.error} />}
+        {incidents.data && conversations.data && (
+          <AgentConversation incidents={incidents.data.incidents}
+            conversations={conversations.data.conversations} />
+        )}
       </section>
 
       <section aria-labelledby="incidents-heading">

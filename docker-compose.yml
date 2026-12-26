@@ -9,6 +9,10 @@
 #   backend        FastAPI + the LangGraph orchestrator and its five agents
 #   node-exporter  reads CPU/memory/disk/network counters from the Linux kernel
 #   prometheus     collects ("scrapes") those numbers every 5s and stores them
+#   alertmanager   Phase 11: receives Prometheus's alerts and calls the backend's
+#                  webhook (inside Docker) for the fast "event" rules, so a run
+#                  starts as soon as a limit is crossed. The 15-second schedule
+#                  still runs as the backup.
 #   grafana        draws dashboards from Prometheus
 #   postgres       stores snapshots, incidents, agent actions, events, reports
 #                  and the paused approval workflows
@@ -108,6 +112,38 @@ services:
       - "node-exporter:${MONITORING_GATEWAY:-172.28.0.1}"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # --- Phase 11: event-driven runs ----------------------------------------------------
+
+  alertmanager:
+    # Pinned version (released 2026-11-24).
+    image: prom/alertmanager:v0.35.1
+    restart: unless-stopped
+    # The webhook's secret comes from .env (EVENT_WEBHOOK_SECRET). It is written
+    # to a file only this container can read, because Alertmanager reads
+    # secrets from files, not from environment variables. Empty secret = the
+    # backend refuses the calls (503) and the schedule carries on alone.
+    environment:
+      EVENT_WEBHOOK_SECRET: ${EVENT_WEBHOOK_SECRET:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        umask 077 && printf '%s' "$$EVENT_WEBHOOK_SECRET" > /tmp/webhook-secret &&
+        exec /bin/alertmanager --config.file=/etc/alertmanager/alertmanager.yml
+        --storage.path=/alertmanager --web.listen-address=:9093
+        --cluster.listen-address=
+    volumes:
+      - ./monitoring/alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    networks:
+      - monitoring  # Prometheus reaches it here, and it reaches backend:8000 here
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/ready"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -212,6 +248,9 @@ services:
       DEMO_HEALTH_VIA_NETWORK: "true"
       DEMO_TEMP_DIR: /scratch
       MODEL_PATH: /app/models/predictive.joblib
+      # Phase 11: passed on from .env (or the shell). Empty = switched off.
+      EVENT_WEBHOOK_SECRET: ${EVENT_WEBHOOK_SECRET:-}
+      A2A_TOKEN: ${A2A_TOKEN:-}
     volumes:
       # The trained model, kept on this computer so a rebuild does not lose it.
       - ./backend/models:/app/models
@@ -312,5 +351,6 @@ networks:
 
 volumes:
   prometheus-data:
+  alertmanager-data:
   grafana-data:
   postgres-data:

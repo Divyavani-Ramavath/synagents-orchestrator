@@ -17,6 +17,7 @@ from .models import (
     ACTIVE_STATUSES,
     DEPLOYMENT_ACTIVE_STATUSES,
     AgentAction,
+    AgentMessage,
     Deployment,
     Event,
     Incident,
@@ -951,4 +952,96 @@ def container_fault_windows(session: Session, metrics: tuple[str, ...], since: d
         end = datetime.fromisoformat(_iso(r.resolved_at)) if r.resolved_at else now
         out.append({"incident_id": r.id, "container": r.target,
                     "start": start.timestamp(), "end": end.timestamp()})
+    return out
+
+
+# --- Phase 11: agent messages and what started each run --------------------------
+
+
+def message_to_dict(row: AgentMessage) -> dict:
+    return {
+        "id": row.id, "message_id": row.message_id, "created_at": _iso(row.created_at),
+        "run_id": row.run_id, "conversation_id": row.conversation_id, "sender": row.sender,
+        "receiver": row.receiver, "type": row.type, "text": row.text, "data": row.data,
+        "reply_to": row.reply_to,
+    }
+
+
+def add_agent_messages(session: Session, messages: list[dict]) -> int:
+    """Save messages made in memory (app/messages.py), in the given order."""
+    for m in messages:
+        session.add(AgentMessage(
+            message_id=m["message_id"],
+            created_at=datetime.fromisoformat(m["created_at"]),
+            run_id=m.get("run_id"), conversation_id=m["conversation_id"],
+            sender=m["sender"], receiver=m["receiver"], type=m["type"],
+            text=m["text"][:500], data=m.get("data") or {}, reply_to=m.get("reply_to"),
+        ))
+    return len(messages)
+
+
+def conversation_messages(session: Session, conversation_id: str, limit: int) -> list[dict]:
+    """One conversation, oldest first, plus any message from elsewhere that one of
+    them replies to (so the reader sees what was answered)."""
+    rows = list(session.scalars(
+        select(AgentMessage).where(AgentMessage.conversation_id == conversation_id)
+        .order_by(AgentMessage.created_at, AgentMessage.id).limit(limit)))
+    have = {r.message_id for r in rows}
+    wanted = {r.reply_to for r in rows if r.reply_to and r.reply_to not in have}
+    if wanted:
+        rows += list(session.scalars(
+            select(AgentMessage).where(AgentMessage.message_id.in_(wanted))))
+        rows.sort(key=lambda r: (_iso(r.created_at), r.id))
+    return [message_to_dict(r) for r in rows]
+
+
+def list_conversations(session: Session, limit: int) -> list[dict]:
+    """The newest conversations, with how many messages each has."""
+    rows = session.execute(
+        select(AgentMessage.conversation_id, func.count(AgentMessage.id),
+               func.min(AgentMessage.created_at), func.max(AgentMessage.created_at))
+        .group_by(AgentMessage.conversation_id)
+        .order_by(func.max(AgentMessage.created_at).desc()).limit(limit))
+    return [{"conversation_id": c, "messages": n, "first_at": _iso(first), "last_at": _iso(last)}
+            for c, n, first, last in rows]
+
+
+def unanswered_messages(session: Session, receiver: str, kind: str, limit: int = 50) -> list[dict]:
+    """Messages to `receiver` of type `kind` that nothing has replied to yet, oldest first."""
+    answered = select(AgentMessage.reply_to).where(AgentMessage.reply_to.is_not(None))
+    rows = session.scalars(
+        select(AgentMessage)
+        .where(AgentMessage.receiver == receiver, AgentMessage.type == kind,
+               AgentMessage.message_id.not_in(answered))
+        .order_by(AgentMessage.created_at, AgentMessage.id).limit(limit))
+    return [message_to_dict(r) for r in rows]
+
+
+def delete_old_agent_messages(session: Session, cutoff: datetime) -> int:
+    """Delete agent_messages rows older than `cutoff`. This table ONLY."""
+    result = session.execute(delete(AgentMessage).where(AgentMessage.created_at < cutoff))
+    return result.rowcount or 0
+
+
+def incident_status(session: Session, source: str, incident_id: int) -> str | None:
+    """'open', 'resolved', or None if there is no such incident / predicted incident."""
+    row = session.get(Incident if source == "incident" else PredictedIncident, incident_id)
+    return None if row is None else row.status
+
+
+def list_runs(session: Session, limit: int, run_event: str = "run_finished") -> list[dict]:
+    """The newest saved runs, with what started each one (Phase 11)."""
+    rows = session.scalars(
+        select(Event).where(Event.source == "log", Event.message == run_event)
+        .order_by(Event.id.desc()).limit(limit))
+    out = []
+    for r in rows:
+        d = r.details or {}
+        out.append({
+            "run_id": r.run_id, "finished_at": _iso(r.created_at),
+            "started_at": d.get("started_at"), "trigger": d.get("trigger"),
+            "trigger_details": d.get("trigger_details"), "intent": d.get("intent"),
+            "route": d.get("route"), "path": d.get("path", []),
+            "monitoring_ok": d.get("monitoring_ok"),
+        })
     return out

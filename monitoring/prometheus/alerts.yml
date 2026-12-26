@@ -4,7 +4,9 @@
 #   pending  -> condition is true, but not yet for the whole "for" period
 #   firing   -> condition stayed true for the whole "for" period
 #
-# Phase 1 only shows alerts in Prometheus. Nothing is emailed or messaged.
+# Phase 1 only showed alerts in Prometheus. Since Phase 11 every alert also goes
+# to Alertmanager, which calls the backend for the "event-thresholds" group (at
+# the bottom) only. Nothing is emailed or messaged.
 
 groups:
   - name: system-thresholds
@@ -65,3 +67,91 @@ groups:
         annotations:
           summary: "{{ $labels.container }} is at its CPU limit"
           description: "Using {{ $value | printf \"%.0f\" }}% of its CPU limit for 1 minute."
+
+  # --- Phase 11: fast EVENT rules -------------------------------------------------
+  # These start an orchestrator run AS SOON AS a limit is crossed, instead of
+  # waiting for the next 15-second tick. They are checked every 5 seconds and
+  # have no "for:" wait. The groups above are kept unchanged.
+  #
+  # Each rule uses EXACTLY the backend's own query (backend/app/agents/monitoring/
+  # queries.py) and limit (backend/app/limits.py). backend/tests/test_events.py
+  # fails if they ever differ. The label kind="event" sends them to the backend
+  # (monitoring/alertmanager/alertmanager.yml).
+  #
+  # The backend NEVER uses the value of an alert: it only starts a normal run,
+  # which re-reads Prometheus and decides for itself.
+  - name: event-thresholds
+    interval: 5s
+    rules:
+      - alert: EventCpuWarning
+        expr: '100 * (1 - avg(rate(node_cpu_seconds_total{job="node", mode="idle"}[30s]))) > 70'
+        labels:
+          kind: event
+          metric: cpu
+          level: warning
+          severity: warning
+        annotations:
+          summary: "cpu is above its warning limit (70%)"
+      - alert: EventCpuCritical
+        expr: '100 * (1 - avg(rate(node_cpu_seconds_total{job="node", mode="idle"}[30s]))) > 85'
+        labels:
+          kind: event
+          metric: cpu
+          level: critical
+          severity: critical
+        annotations:
+          summary: "cpu is above its critical limit (85%)"
+      - alert: EventMemoryWarning
+        expr: '100 * (1 - max(node_memory_MemAvailable_bytes{job="node"}) / max(node_memory_MemTotal_bytes{job="node"})) > 80'
+        labels:
+          kind: event
+          metric: memory
+          level: warning
+          severity: warning
+        annotations:
+          summary: "memory is above its warning limit (80%)"
+      - alert: EventMemoryCritical
+        expr: '100 * (1 - max(node_memory_MemAvailable_bytes{job="node"}) / max(node_memory_MemTotal_bytes{job="node"})) > 90'
+        labels:
+          kind: event
+          metric: memory
+          level: critical
+          severity: critical
+        annotations:
+          summary: "memory is above its critical limit (90%)"
+      - alert: EventDiskWarning
+        expr: 'max((100 * (1 - node_filesystem_avail_bytes{job="node", fstype=~"ext[234]|xfs|btrfs|zfs|ntfs.*"} / node_filesystem_size_bytes{job="node", fstype=~"ext[234]|xfs|btrfs|zfs|ntfs.*"})) and topk(1, node_filesystem_size_bytes{job="node", fstype=~"ext[234]|xfs|btrfs|zfs|ntfs.*"})) > 80'
+        labels:
+          kind: event
+          metric: disk
+          level: warning
+          severity: warning
+        annotations:
+          summary: "disk is above its warning limit (80%)"
+      - alert: EventDiskCritical
+        expr: 'max((100 * (1 - node_filesystem_avail_bytes{job="node", fstype=~"ext[234]|xfs|btrfs|zfs|ntfs.*"} / node_filesystem_size_bytes{job="node", fstype=~"ext[234]|xfs|btrfs|zfs|ntfs.*"})) and topk(1, node_filesystem_size_bytes{job="node", fstype=~"ext[234]|xfs|btrfs|zfs|ntfs.*"})) > 90'
+        labels:
+          kind: event
+          metric: disk
+          level: critical
+          severity: critical
+        annotations:
+          summary: "disk is above its critical limit (90%)"
+      - alert: EventContainerCpuWarning
+        expr: '100 * rate(synagents_container_cpu_usage_seconds_total[15s]) / synagents_container_cpu_limit_cores > 70'
+        labels:
+          kind: event
+          metric: container_cpu
+          level: warning
+          severity: warning
+        annotations:
+          summary: "container_cpu is above its warning limit (70%)"
+      - alert: EventContainerCpuCritical
+        expr: '100 * rate(synagents_container_cpu_usage_seconds_total[15s]) / synagents_container_cpu_limit_cores > 85'
+        labels:
+          kind: event
+          metric: container_cpu
+          level: critical
+          severity: critical
+        annotations:
+          summary: "container_cpu is above its critical limit (85%)"

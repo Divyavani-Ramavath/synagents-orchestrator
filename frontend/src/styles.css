@@ -1176,3 +1176,14 @@ a.button.primary {
 @media (max-width: 560px) {
   .resource-grid { grid-template-columns: 1fr; }
 }
+
+/* Phase 11: what started a run, and the agent conversation */
+.badge-trigger-schedule { color: var(--text-secondary); }
+.badge-trigger-manual { border-color: var(--series-1); }
+.badge-trigger-follow-up { border-color: var(--warning); }
+.badge-trigger-event { border-color: var(--good); color: var(--good); }
+.conversation select { margin-left: 0.25rem; max-width: 100%; }
+.messages { list-style: decimal; margin: 1rem 0 0; padding-left: 1.5rem; }
+.messages li { padding: 0.5rem 0; border-bottom: 1px solid var(--grid); }
+.messages li:last-child { border-bottom: none; }
+.message-head { margin-bottom: 0.25rem; }

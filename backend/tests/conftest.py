@@ -9,8 +9,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app import config
 from app.cmdb.service import CmdbService
-from app.main import (app, get_agent, get_approver_token, get_cmdb, get_db, get_orchestrator,
-                      get_resources)
+from app.main import (app, get_a2a_token, get_agent, get_approver_token, get_cmdb, get_db,
+                      get_event_secret, get_orchestrator, get_resources)
 from app.deployment.service import DeploymentService, DeploySettings
 from app.ml.model_store import ModelStore
 from app.orchestrator import OrchestratorService
@@ -22,6 +22,9 @@ from app.resources.service import ResourceService
 from .fakes import FakeDemoApps, FakeDocker, FakePrometheus, sqlite_db
 
 APPROVER_TOKEN = "test-approver-token"
+# Phase 11: each has its OWN value, different from the approver token.
+EVENT_SECRET = "test-event-webhook-secret"
+A2A_TOKEN = "test-a2a-token"
 
 
 @pytest.fixture
@@ -161,5 +164,7 @@ def wire_app(db, orchestrator, prometheus, cmdb, resources):
     app.dependency_overrides[get_cmdb] = lambda: cmdb
     app.dependency_overrides[get_resources] = lambda: resources
     app.dependency_overrides[get_approver_token] = lambda: APPROVER_TOKEN
+    app.dependency_overrides[get_event_secret] = lambda: EVENT_SECRET
+    app.dependency_overrides[get_a2a_token] = lambda: A2A_TOKEN
     yield
     app.dependency_overrides.clear()

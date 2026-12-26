@@ -22,6 +22,13 @@ Phase 10 adds **resource advice**: the real CPU and memory each service's
 containers use, and a suggested limit for each. It is **advice only**: nothing
 is ever changed automatically. See [Resource advice](#resource-advice-phase-10).
 
+Phase 11 adds **event-driven runs** (an alert from Prometheus, through
+Alertmanager, starts a run at once; the 15-second schedule stays as the
+backup), **agent messages** (the agents hand their work over as stored
+messages you can read per incident), and a small, **read-only A2A** server for
+the Monitoring and Reporting agents. See
+[Events, agent messages and A2A](#events-agent-messages-and-a2a-phase-11).
+
 ![The dashboard](docs/screenshots/01-monitor.png)
 
 ## Quick start (Windows, Docker Desktop)
@@ -941,6 +948,146 @@ line per container, with the limit as a dashed line.
 the PDF and CSV. It shows the same figures over the report's own period. Samples
 are kept for 7 days, so an older period has no data.
 
+## Events, agent messages and A2A (Phase 11)
+
+### Event-driven runs
+
+```
+Prometheus  --fast "event" rules, checked every 5 s, no waiting-->  Alertmanager
+Alertmanager --POST /api/events/alertmanager (inside Docker, own secret)-->  backend
+backend     --answers 202 at once, then ONE normal orchestrator run (trigger "event")
+```
+
+- **The old alerts are kept.** `alerts.yml` still has the slow alerts (they
+  wait 1 to 5 minutes). A new group, `event-thresholds`, has 8 rules (warning
+  and critical for cpu, memory, disk and container_cpu) that use **exactly**
+  the backend's own queries and the limits in `backend/app/limits.py`.
+  `test_events.py` fails if the two ever differ.
+- **An event only makes the next run happen sooner.** The run re-reads
+  Prometheus and decides for itself. The values inside an alert are never
+  used; only its name, status and fingerprint are kept, as a record of what
+  started the run. An event can **never** approve, run or skip an action.
+- **The webhook is locked down.** It needs `EVENT_WEBHOOK_SECRET` from `.env`
+  (its own secret; the approver token is refused), checks the data (422 for
+  anything that is not an Alertmanager v4 payload), ignores repeats (same
+  fingerprint, start time and status) and answers at once. The dashboard's
+  nginx answers 404 for `/api/events/`, and the backend refuses any call that
+  came through a proxy.
+- **An alert storm starts one run.** Alerts that arrive within
+  `EVENT_COALESCE_SECONDS` (1 s) join one run, and event runs are at least
+  `EVENT_MIN_GAP_SECONDS` (5 s) apart. Tested: 1000 alerts in 40 calls ->
+  1 run.
+- **The schedule is the backup.** It does not depend on events at all. With
+  Alertmanager stopped, every incident was still found by the schedule.
+- **What started each run** is saved and shown on the Orchestrator page:
+  `schedule`, `manual`, `follow-up` (the quick re-run after a new problem) or
+  `event`.
+
+Alertmanager is pinned to `prom/alertmanager:v0.35.1` and published on
+`127.0.0.1:9093` only. Its config is `monitoring/alertmanager/alertmanager.yml`;
+the secret is written into the container at start, never into a file in the
+project.
+
+To switch events on, add these two lines to `.env` (each with its own long
+random value) and run `docker compose up -d`:
+
+```
+EVENT_WEBHOOK_SECRET=<a long random string>
+A2A_TOKEN=<another long random string>
+```
+
+Without them, events and A2A are off and everything else works as before.
+
+### How much faster? (measured, 2026-12-26)
+
+Time from the container's CPU crossing the 70% limit to the incident opening
+in PostgreSQL, with the real SIMULATED FAULT on demo-v1. "Crossing" = the
+first second at which the backend's own query, evaluated by Prometheus, is
+over the limit.
+
+| | Trial 1 | 2 | 3 | 4 | 5 | Average | Slowest |
+|---|---|---|---|---|---|---|---|
+| Events on (random start) | 1.20 s | 1.26 s | 1.19 s | 1.23 s | 3.14 s | 1.60 s | 3.14 s |
+| Events on (first set, fixed start) | 0.94 s | 1.29 s | 1.34 s | 0.25 s* | 0.56 s | 0.88 s | 1.34 s |
+| Schedule only (Alertmanager stopped, random start) | 0.43 s | 5.09 s | 0.59 s | 11.19 s | 0.96 s | 3.65 s | 11.19 s |
+
+\* opened by a scheduled run that happened to come first.
+
+What this shows, honestly: with events the incident opened within 3.14 s every
+time; with the schedule only it took up to 11.19 s. But the schedule was
+**faster** than events in 3 of its 5 trials (0.43, 0.59, 0.96 s), so with only
+5 trials the averages are not a strong result. Why: a run reads Prometheus,
+which only gets a new reading every 5 s; the schedule (15 s) is 3 of those
+steps, so a run comes about 0.5, 5.5 or 10.5 s after a crossing, depending on
+luck. An event run waits about 1 s on purpose (`EVENT_COALESCE_SECONDS`, to
+join alerts that arrive together), which is why events were never under
+about 1.2 s with a random start.
+
+### Agent messages
+
+The agents hand their work over through the new `agent_messages` table.
+LangGraph still decides the order; each node posts messages, and the next
+agent builds its input **from those messages** (tested by changing a message
+and seeing the agent act on the change):
+
+| From -> to | Type | What the receiver does with it |
+|---|---|---|
+| Monitoring -> Orchestrator | readings_ready | "analyze" checks these readings against the limits |
+| Monitoring -> Predictive | readings_ready | the Predictive Agent scores these readings |
+| Predictive -> Remediation | failure_predicted | one per open predicted failure; Remediation considers it |
+| Orchestrator -> Remediation / Deployment / Reporting | work_order | the incident, deployment request or "make the due reports" |
+| Remediation -> Orchestrator | decision | the reply to each work order: propose, wait or left for a human |
+| Deployment -> Orchestrator | deploy_decision | accepted or refused, with the reasons |
+| Remediation -> Reporting | fix_finished | written when an action ends |
+| Orchestrator -> Reporting | incident_resolved | written when a run resolves an incident |
+| Reporting -> sender | report_made / noted | the incident report it made, or why none yet |
+
+A message only **informs** an agent. Nothing reads a message to approve, run or
+skip an action: that still needs a person with the approver token (tested
+with forged "approve" messages: nothing changed).
+
+To keep the table small, a calm scheduled run stores **one** `run_summary`
+message instead of its hand-overs, and rows older than 7 days are deleted
+(from `agent_messages` only, once an hour). On the Orchestrator page, **Agent
+conversation** shows one incident's messages in order.
+
+### A2A, read-only
+
+Protocol: **A2A specification v1.0.0**, with the official Python SDK
+**a2a-sdk 1.4.1** (JSON-RPC, no streaming). Two agents publish an Agent Card,
+each with one read-only skill:
+
+| Agent | Card | Skill |
+|---|---|---|
+| Monitoring | `http://127.0.0.1:8000/a2a/monitoring/.well-known/agent-card.json` | `current-health`: Prometheus and node-exporter status, live CPU, memory, disk |
+| Reporting | `http://127.0.0.1:8000/a2a/reporting/.well-known/agent-card.json` | `latest-incident-report`: title and summary of the newest incident report |
+
+Every call (not the card) needs `Authorization: Bearer <A2A_TOKEN>`. It is on
+the backend port, which is bound to 127.0.0.1, and nginx does not forward
+`/a2a/`. There is no remediation, deployment or approval skill: a message
+like "restart the demo app" gets a read-only answer and changes nothing.
+
+Ask it from Python (with the backend's virtual environment):
+
+```python
+import asyncio, httpx
+from a2a.client import A2ACardResolver, ClientConfig, create_client
+from a2a.helpers import get_message_text, new_text_message
+from a2a.types import Role, SendMessageRequest
+
+async def ask(agent, question, token):
+    async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http:
+        card = await A2ACardResolver(httpx_client=http,
+            base_url=f"http://127.0.0.1:8000/a2a/{agent}").get_agent_card()
+        client = await create_client(agent=card,
+            client_config=ClientConfig(streaming=False, httpx_client=http))
+        async for chunk in client.send_message(SendMessageRequest(
+                message=new_text_message(question, role=Role.ROLE_USER))):
+            print(get_message_text(chunk.message))
+
+asyncio.run(ask("monitoring", "current health", "<your A2A_TOKEN>"))
+```
+
 ## Database tables
 
 Created automatically by the backend the first time it connects (SQLAlchemy
@@ -963,6 +1110,7 @@ table (`incidents.target`); `Database.ensure_schema` adds it with one
 | `reports` (Phase 6) | id, **type** (`incident`/`daily`/`custom`), period_start, period_end, timezone, incident_id, trigger (`incident_resolved`/`schedule`/`manual`), requested_by, **status** (`generating`/`ready`/`failed`), title, **summary**, **data** (JSON: every section, the series for the charts, the recommendations), dedup_key (**UNIQUE**: prevents duplicates), **created_at**, finished_at, **error** |
 | `services` (Phase 9) | id, name (**UNIQUE**), maps_to, **type**, owner, importance, depends_on (JSON list of names), uptime_target_percent, fix_target_critical_minutes, fix_target_warning_minutes, notes, created_at, updated_at, updated_by. Added from `services.yml` only when the name is new; rows are edited, never deleted. A new table: no existing table was changed |
 | `resource_samples` (Phase 10) | id, taken_at, service (CMDB name), container, cpu_cores, memory_bytes (without file cache), cpu_limit_cores, memory_limit_bytes (NULL = no limit set). One row per running container per minute; a stopped container has no row. Rows older than 7 days are deleted from **this table only**. A new table: no existing table was changed |
+| `agent_messages` (Phase 11) | id, message_id (**UNIQUE**), created_at, run_id, conversation_id (`incident:12`, `predicted:4`, `run:<id>` ...), sender, receiver, type, text (short), data (JSON: what the receiver reads), reply_to (the message_id it answers). A calm scheduled run stores one `run_summary`. Rows older than 7 days are deleted from **this table only**. A new table: no existing table was changed |
 | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations` | Created by LangGraph's PostgreSQL checkpointer: the saved state of each paused approval workflow (remediation and deployment) |
 
 A missing reading is stored as `NULL`, never as 0. No snapshot is written when
@@ -1624,6 +1772,12 @@ seconds a **critical** incident opens and the path becomes
 | `PATCH /api/services/{name}` | Header `X-Approver-Token`, body `{"editor": "name", "note": "optional", ...only the fields to change}`. **422** says which value is wrong |
 | `GET /api/sla` | Per service: uptime for 24 h and 7 days (measured, up, down and no-data seconds), fix times, status and what it is based on. Cached for 30 s |
 | `GET /api/resources` | Phase 10, **advice only**: per service, CPU and memory (24 h and 7 days), limits, suggested limits, result, reason, risk, lines to copy, a 24-hour chart; the total that could be saved; the last collection (or its error). Cached for one minute. There is **no** endpoint that changes a limit |
+| `GET /api/orchestrator/runs` | Phase 11: the newest saved runs and what started each one (`schedule`, `manual`, `follow-up`, `event`), with the alert names for event runs |
+| `GET /api/orchestrator/events` | Phase 11: whether alerts start runs, and how many alerts, repeats and event runs there were |
+| `GET /api/agent-messages?conversation=incident:12` | Phase 11: one conversation between the agents, oldest first |
+| `GET /api/agent-messages/conversations` | Phase 11: the newest conversations, with message counts |
+| `POST /api/events/alertmanager` | Phase 11, **only for Alertmanager inside Docker** (nginx blocks it): header `Authorization: Bearer <EVENT_WEBHOOK_SECRET>`, an Alertmanager v4 payload. 202 = accepted (a run starts a moment later); 401/403 wrong or missing secret; 422 bad data; 503 no secret set |
+| `POST /a2a/monitoring/`, `POST /a2a/reporting/` | Phase 11: A2A JSON-RPC (`SendMessage`), header `Authorization: Bearer <A2A_TOKEN>`. Read-only answers. Agent Cards at `.../.well-known/agent-card.json` |
 
 A missing reading is `null`, never `0`. Every error has the same format:
 
@@ -1828,10 +1982,14 @@ real connection to a closed port to prove the "database down" messages.
 | `test_sla.py` | Phase 9: **uptime with gaps**, **no data** (not 0%), part-minutes, **a deployment switch** that is not downtime, v3-broken not counted as up, status thresholds, **fix time** met/missed, **open incidents** within / close to / past target, the SLA API with fake Prometheus scrapes, Prometheus down (no numbers), an edited target, and the SLA section of period and incident reports (data, PDF, CSV) |
 
 | `test_resources.py` | Phase 10: **the CPU calculation** (as `docker stats` does it), **memory without cache** (cgroup v2 and v1; shared memory stays counted), **no limit set** (not the machine's memory), **a stopped container** (no row, never 0), only CMDB containers read, parallel reading, **too little data**, **SIMULATED FAULT samples left out** and counted, **each result type**, more headroom for high importance, memory never below the highest seen, demo versions not added together, **the proxy refusing**, **Docker down**, 7-day deletion from this table only, nothing ever changed in Docker, and the report section (data, PDF, CSV) |
+| `test_events.py` | Phase 11: **event rules equal limits.py** (and the backend's queries), the old alerts kept, Prometheus -> Alertmanager -> backend wiring, pinned image on 127.0.0.1, nginx block, **wrong or missing secret**, the approver token refused, a proxied call refused, **bad data**, a huge body, one normal run per alert, **alert values never used**, **repeats ignored**, **an alert storm -> one run**, the gap between event runs, **Alertmanager down (the schedule still runs)**, a failing event run, the follow-up trigger, and **no event can approve an action** |
+| `test_agent_messages.py` | Phase 11: a calm run stores one summary, **messages in the right order** with replies, the Predictive and Remediation agents read **only** their messages, a changed message changes the decision, a whole incident conversation (opened -> work order -> decision -> fix finished -> report made), answered messages not read again, **forged messages cannot approve**, 7-day deletion from this table only, and the runs endpoint |
+| `test_a2a.py` | Phase 11: each Agent Card has **one read-only skill**, the **official SDK client** asks "current health" and "latest incident report", Prometheus down (nothing invented), missing / wrong / approver token refused, no token set = 503, a raw JSON-RPC call, and "restart" / "approve" / "deploy" requests answered read-only with nothing changed |
 
 With coverage: `.venv\Scripts\python -m pytest --cov=app` (needs
 `requirements-dev.txt`). Phase 7 result: **363 passed**; Phase 9 result:
-**431 passed**; Phase 10 result: **466 passed** (see [TEST_REPORT.md](TEST_REPORT.md)).
+**431 passed**; Phase 10 result: **466 passed**; Phase 11 result: **524 passed**
+(see [TEST_REPORT.md](TEST_REPORT.md)).
 
 The unit tests need Python 3.11+ on the computer, once:
 `cd backend; python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt`.
@@ -1882,6 +2040,8 @@ backend/
       catalog.py                  What a valid service is; which service an incident is on
       sla.py                      Uptime from Prometheus scrapes, fix times, status (pure functions)
       service.py                  Seed from services.yml, list, edit, the SLA table
+    messages.py                   Phase 11: making, reading and keeping agent messages
+    a2a_server.py                 Phase 11: the read-only A2A agents (spec v1.0, a2a-sdk 1.4.1)
     resources/                    Phase 10: resource advice (ADVICE ONLY)
       stats.py                    Docker's answers -> CPU cores, memory without cache, limits
       advice.py                   Figures, suggested limits, results, reasons (pure functions)
@@ -1916,8 +2076,9 @@ backend/
     orchestrator/
       state.py                    Shared state
       rules.py                    Limits, incident planning, routing decision
-      graph.py                    The LangGraph: nodes and edges
+      graph.py                    The LangGraph: nodes and edges (Phase 11: hand-overs as messages)
       service.py                  Scheduler, retraining, saving to the database
+      events.py                   Phase 11: alerts -> one coalesced run; repeats ignored
     db/
       models.py                   The nine tables (reports added in Phase 6)
       database.py                 Connection, automatic table creation, errors
@@ -1935,7 +2096,8 @@ frontend/src/
   components/                     AgentGraph, PendingApprovals, ActionHistory, RiskGauge,
                                   DeploymentTimeline, DeploymentHistory, ApproverForm,
                                   ReportForm, ReportList, ReportPreview, ...
-monitoring/                       Prometheus (prometheus.yml.template, alerts.yml) and Grafana configuration
+monitoring/                       Prometheus (prometheus.yml.template, alerts.yml), Grafana and
+                                  (Phase 11) Alertmanager (alertmanager/alertmanager.yml) configuration
 demo/
   app/                            The demo-app (SIMULATED FAULT button, /metrics, /health);
                                   built as v1, v2 and v3-broken (SIMULATED FAULT)
@@ -2153,6 +2315,21 @@ without the fix):
 - **Phase 10: Docker's own CPU for answering the stats calls** (inside Docker
   Desktop's VM) was not measured. Only the backend's side was: about 0.19% of
   one core.
+- **Phase 11: events are only measured 5 + 5 + 5 times.** Events kept the
+  slowest case at 3.14 s (schedule only: 11.19 s), but the schedule was
+  faster in 3 of its 5 trials. See "How much faster?".
+- **Phase 11: an event run waits about 1 s on purpose**, to join alerts that
+  arrive together (`EVENT_COALESCE_SECONDS`).
+- **Phase 11: the secrets are not in your `.env` yet.** Events and A2A stay
+  off until you add `EVENT_WEBHOOK_SECRET` and `A2A_TOKEN` yourself (this
+  phase never edits `.env`).
+- **Phase 11: repeat detection is in memory.** After a backend restart,
+  Alertmanager's next resend of a still-firing alert starts one extra run.
+- **Phase 11: while a fix is cooling down**, the decision text changes every
+  run ("33s to go", "29s to go"), so those runs store all their messages, not
+  just a summary (the event log does the same).
+- **Phase 11: A2A uses the SDK's in-memory task store**, and the SDK prints
+  a deprecation warning about its own legacy tracing.
 
 The older per-phase limitations below still apply.
 

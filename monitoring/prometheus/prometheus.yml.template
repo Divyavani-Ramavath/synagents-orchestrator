@@ -16,6 +16,13 @@ global:
 rule_files:
   - /etc/prometheus/alerts.yml
 
+# Phase 11: firing and resolved alerts are sent to Alertmanager (docker-compose.yml),
+# which calls the backend's webhook for the fast "event" rules.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
   # System metrics. The backend, Grafana and the alerts all select job="node".
   - job_name: node

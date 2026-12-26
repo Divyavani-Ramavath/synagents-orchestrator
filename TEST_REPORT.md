@@ -418,3 +418,72 @@ was **not measured**.
 - A headless-browser check of the new Resources tab for console errors. The
   dashboard was built and served (HTTP 200), and `/api/resources` answered
   through it, but the tab was not opened in a browser by me.
+
+## Phase 11: event-driven runs, agent messages and A2A
+
+Tested 2026-12-24 to 2026-12-26 on Windows 11, Docker Desktop, branch
+`phase-11-events-a2a` (from `main` at `e725606`, after PR #10 was merged).
+`.env` was not edited or printed: for the live tests the two new secrets were
+random values given to Docker Compose through the shell only.
+
+Versions used: **A2A specification v1.0.0** (a2a-protocol.org) and the official
+**a2a-sdk 1.4.1** (`a2a-sdk[http-server]==1.4.1`). A dry-run install next to
+`requirements.txt` showed no conflict and `pip check` said "No broken
+requirements found", so nothing was forced. Alertmanager: **v0.35.1**.
+
+| Check | Result |
+|---|---|
+| Backend tests | `cd backend; .venv\Scripts\python -m pytest -q`  ->  **524 passed in 75.81s** (all 466 older tests still pass, plus 58 new: 32 in `test_events.py`, 11 in `test_agent_messages.py`, 15 in `test_a2a.py`). 6 older assertions counted 9 CMDB services and were changed to 10, because alertmanager is a new service |
+| Dashboard | `npm run build` succeeded (only Vite's chunk-size warning); `npm test`  ->  5 passed, 0 failed |
+| Config checks | `amtool check-config alertmanager.yml`  ->  SUCCESS; `promtool check rules alerts.yml`  ->  SUCCESS, 13 rules (5 old, 8 new) |
+| Rebuild | The first `docker compose up -d --build` failed: Docker Hub timed out on `nginxinc/nginx-unprivileged:alpine` (a network error, as with the first Alertmanager pull). The second run succeeded. Prometheus was restarted (`docker compose restart prometheus`, data kept) to load the new rules |
+| Health | alertmanager, backend, frontend, postgres and prometheus "healthy"; demo-v1, grafana, node-exporter and socket-proxy up |
+| Wiring | Prometheus: groups `event-thresholds` (interval 5 s, 8 rules), `system-thresholds` and `container-thresholds` (15 s); active Alertmanager `http://alertmanager:9093`. Ports: alertmanager `127.0.0.1:9093`, backend `127.0.0.1:8000` |
+| Webhook protection | Through the dashboard (5173): `POST /api/events/alertmanager`  ->  404, `/api//events/alertmanager`  ->  404. Directly with no secret  ->  401. Alertmanager's own calls  ->  202 (backend log) |
+| Live events | 36 alerts received, 0 repeats, 26 event runs, 0 failed; no traceback and no ERROR in the backend log for the 30 minutes of testing |
+| A2A live | The SDK client got "Health: ok. Prometheus up, node-exporter up. CPU 1.5%, memory 23.3%, disk 5.9% ..." and "Incident report #107 (ready ...)". "restart the demo app"  ->  the read-only answer. No token  ->  401 |
+| CMDB | 10 services after the rebuild, alertmanager added. `services.yml` only got lines added at the end. No service had been edited from the dashboard, so there were no edits to keep |
+| Approvals | During the 15 test incidents: 1 restart proposal waiting for a person (no approver), 1 read-only diagnostics action run on its own (as before). No disruptive action ran |
+| History kept | incidents 48 (oldest 2026-12-21 15:51), events 16247, metrics_snapshots 3591, reports 58, resource_samples 959. Only the new table `agent_messages` (336 rows) was added |
+
+### Time from crossing the limit to the incident opening
+
+Method: start the real SIMULATED FAULT on demo-v1 (`POST /fault/start`), wait
+for the new container_cpu incident, stop the fault, wait until it is calm,
+repeat. **Crossing** = the first second (1 s steps, `query_range`) at which the
+backend's own container_cpu query is over 70%. **Opened** = `opened_at` in
+PostgreSQL. The run that opened it is found by its saved finish time. The
+script was `measure_latency.py` (kept outside the project).
+
+| Set | Trial 1 | 2 | 3 | 4 | 5 | Average | Slowest |
+|---|---|---|---|---|---|---|---|
+| Events on, fixed start | 0.94 (event) | 1.29 (event) | 1.34 (event) | 0.25 (schedule) | 0.56 (event) | 0.88 s | 1.34 s |
+| Schedule only (Alertmanager stopped), random 0-15 s start | 0.43 | 5.09 | 0.59 | 11.19 | 0.96 | 3.65 s | 11.19 s |
+| Events on, random 0-15 s start | 1.20 (event) | 1.26 (event) | 1.19 (event) | 1.23 (event) | 3.14 (event) | 1.60 s | 3.14 s |
+
+All in seconds. The random start was added after the first set, because trials
+about 30 s apart could fall into step with the 15 s schedule; the third set
+repeats "events on" the same way as the schedule-only set.
+
+What it means:
+
+- With events, the slowest case was 3.14 s; with the schedule only, 11.19 s.
+- But the schedule only was **faster than events in 3 of 5 trials**. Prometheus
+  gets a new reading every 5 s and the schedule (15.08 s apart, measured) is
+  about 3 of those steps, so a scheduled run comes roughly 0.5, 5.5 or 10.5 s
+  after a crossing. That matches the measured 0.43 / 0.59 / 0.96, 5.09 and 11.19 s.
+- An event run waits about 1 s on purpose (`EVENT_COALESCE_SECONDS=1`), so
+  events were never under about 1.2 s with a random start.
+- 5 trials per set is a small sample; the averages are not a strong result.
+
+### Not tested live
+
+- An alert storm on the live stack (covered by a unit test: 1000 alerts in 40
+  calls  ->  1 run).
+- The 7-day deletion on the live database (no message is older than 7 days
+  yet); covered by a unit test.
+- A headless-browser check of the new Orchestrator sections for console
+  errors. The dashboard was built and served, and the new API endpoints
+  answered through its nginx, but the page was not opened in a browser by me.
+- Memory and disk event rules: only container_cpu was crossed live. The other
+  six rules were loaded by Prometheus (checked) but did not fire.

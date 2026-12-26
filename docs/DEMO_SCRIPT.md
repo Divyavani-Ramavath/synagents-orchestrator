@@ -207,6 +207,27 @@ show that instead and explain why.
 4. Point at **Could be saved** and at the small charts, which show one line per
    container with the limit as a dashed line.
 
+### Optional: events and the agent conversation (about 2 extra minutes)
+
+Needs `EVENT_WEBHOOK_SECRET` set in `.env` (otherwise the Orchestrator page
+says alerts do not start runs, which is also worth showing).
+
+**Click:** the **Orchestrator** tab.
+
+1. Read the line under the title: *"Alerts also start runs at once."*
+   *"Prometheus checks fast rules every 5 seconds and Alertmanager calls the
+   backend. The 15-second schedule keeps running as the backup."*
+2. Start the **SIMULATED FAULT** on the demo app (as in part 5). Within a
+   few seconds, **Recent runs** shows a run started by **event**. *"The
+   alert only made the run come sooner. The run read Prometheus itself and
+   opened the incident."* (Measured: 1.2 to 3.1 s from crossing the limit,
+   against up to 11.2 s with the schedule only.)
+3. **Agent conversation:** pick that incident. Read it top to bottom:
+   incident opened, work order, the Remediation Agent's decision, and later
+   "fix finished" and "report made". *"Each agent reads its input from these
+   messages. None of them can approve anything; that still needs my token."*
+4. Stop the fault.
+
 ## 7. Resilience and close (9:00 - 10:00)
 
 *"We tested failures: Prometheus stopped, the database stopped, the backend

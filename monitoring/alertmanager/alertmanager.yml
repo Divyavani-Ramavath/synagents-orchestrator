@@ -1,0 +1,40 @@
+# Alertmanager (Phase 11): sends the fast "event" alerts to the backend.
+#
+# Prometheus sends EVERY firing/resolved alert here (prometheus.yml.template).
+# Only the ones labelled kind="event" (alerts.yml, group event-thresholds) go
+# on to the backend; the older, slower alerts stop here, as before.
+#
+# The backend's address is its name on the Docker "monitoring" network, so
+# this call never leaves Docker. The secret is EVENT_WEBHOOK_SECRET from .env:
+# docker-compose.yml writes it to /tmp/webhook-secret when the container
+# starts, so it is never in this file or in the image.
+#
+# What the backend does with an alert: it starts ONE normal orchestrator run
+# a moment later, which re-reads Prometheus and decides for itself. It never
+# uses the value in the alert, and an alert can never approve or run a fix.
+
+route:
+  receiver: nowhere
+  group_by: ["alertname", "container"]
+  routes:
+    - matchers: ['kind="event"']
+      receiver: backend
+      # Send at once (no waiting to collect more), and soon after any change.
+      group_wait: 0s
+      group_interval: 5s
+      # A still-firing alert is sent again only once an hour. The backend
+      # ignores repeats anyway (same fingerprint and start time).
+      repeat_interval: 1h
+
+receivers:
+  - name: nowhere  # no configuration: these alerts are only listed in Alertmanager
+  - name: backend
+    webhook_configs:
+      - url: http://backend:8000/api/events/alertmanager
+        send_resolved: true
+        max_alerts: 100
+        timeout: 5s
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /tmp/webhook-secret

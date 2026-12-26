@@ -176,3 +176,25 @@ RESOURCE_HIGH_IMPORTANCE_HEADROOM_PERCENT = float(
 RESOURCE_TOO_BIG_PERCENT = float(os.getenv("RESOURCE_TOO_BIG_PERCENT", "50"))
 RESOURCE_MIN_CPU_CORES = float(os.getenv("RESOURCE_MIN_CPU_CORES", "0.1"))
 RESOURCE_MIN_MEMORY_MB = float(os.getenv("RESOURCE_MIN_MEMORY_MB", "32"))
+
+# --- Events and agent messages (Phase 11) --------------------------------------------
+# Alertmanager calls POST /api/events/alertmanager with this secret (Authorization:
+# Bearer ...). Its OWN secret: never the approver token. Empty = events are
+# switched off; the 15-second schedule keeps working either way.
+EVENT_WEBHOOK_SECRET = os.getenv("EVENT_WEBHOOK_SECRET", "").strip()
+# Alerts arriving within this many seconds join one run; event runs are at
+# least EVENT_MIN_GAP_SECONDS apart, so an alert storm cannot start many runs.
+EVENT_COALESCE_SECONDS = float(os.getenv("EVENT_COALESCE_SECONDS", "1"))
+EVENT_MIN_GAP_SECONDS = float(os.getenv("EVENT_MIN_GAP_SECONDS", "5"))
+# agent_messages rows older than this are deleted (that table only).
+AGENT_MESSAGE_RETENTION_DAYS = _int("AGENT_MESSAGE_RETENTION_DAYS", 7)
+
+# --- A2A, read-only (Phase 11) ----------------------------------------------------------
+# The Monitoring and Reporting agents answer A2A clients at /a2a/monitoring/
+# and /a2a/reporting/ on the backend port (127.0.0.1 only). Every call needs
+# this token (Authorization: Bearer ...). Its OWN token: never the approver
+# token. Empty = A2A answers 503. The Agent Cards stay readable without it.
+A2A_TOKEN = os.getenv("A2A_TOKEN", "").strip()
+# The address written into the Agent Cards: how a client on this computer
+# reaches the backend.
+A2A_PUBLIC_URL = os.getenv("A2A_PUBLIC_URL", f"http://127.0.0.1:{BACKEND_PORT}").strip().rstrip("/")

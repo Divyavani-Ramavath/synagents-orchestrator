@@ -233,10 +233,81 @@ against 49.27 MiB; docker also counts the active file cache. The collector
 itself costs about 113-116 ms of CPU per collection, which is about 0.19% of one
 core.
 
+### Events, agent messages and A2A (Phase 11)
+
+**P11.1. What does "event-driven" mean here?**
+Prometheus checks 8 fast rules every 5 seconds, with no waiting time. When one
+fires, Alertmanager calls a webhook on the backend, inside the Docker network.
+The backend answers at once and starts one normal orchestrator run a moment
+later. The 15-second schedule keeps running as the backup.
+
+**P11.2. Does the backend trust the number in the alert?**
+No. An alert only makes the next run happen sooner. The run re-reads
+Prometheus and decides for itself. Only the alert's name, status and
+fingerprint are kept, as a record of what started the run. A test sends an
+alert saying "CPU 99%" while the real CPU is 10%, and no incident opens.
+
+**P11.3. Why keep the old alerts, which wait 1 to 5 minutes?**
+They answer a different question ("has this been bad for a while?") and the
+user wanted them kept. The new `event-thresholds` group sits beside them. A
+test fails if its limits or queries ever differ from `backend/app/limits.py`
+and the backend's own queries.
+
+**P11.4. How is the webhook protected?**
+It needs its own secret, `EVENT_WEBHOOK_SECRET`. The approver token is
+refused, even when it is set as the secret. The data is checked (422 if it is
+not an Alertmanager v4 payload) and repeats are ignored. The dashboard's nginx
+answers 404 for `/api/events/`, and the backend refuses calls that came
+through a proxy. Alertmanager reads the secret from a file made when its
+container starts, so the secret is never in the project files.
+
+**P11.5. What stops an alert storm from starting hundreds of runs?**
+Alerts that arrive within 1 second join one run, and event runs are at least
+5 seconds apart. A test sends 1000 alerts in 40 calls and gets 1 run.
+
+**P11.6. Were events faster? Give the real numbers.**
+Over 5 trials each, from the limit crossing to the incident opening:
+- Events on (random start): 1.20, 1.26, 1.19, 1.23 and 3.14 s (average 1.60 s).
+- Schedule only: 0.43, 5.09, 0.59, 11.19 and 0.96 s (average 3.65 s).
+
+So events cut the slowest case from 11.19 s to 3.14 s. But the schedule was
+faster in 3 of its 5 trials. Prometheus gets a new reading every 5 s and the
+schedule is about 3 of those steps, so a scheduled run comes about 0.5, 5.5 or
+10.5 s after a crossing. An event run waits about 1 s on purpose, to join
+alerts that arrive together. Five trials is a small sample.
+
+**P11.7. What if Alertmanager is down?**
+Nothing calls the webhook, and nothing else changes: the schedule does not
+depend on events. We measured with Alertmanager stopped, and every incident
+was still opened by the schedule. A test checks the same.
+
+**P11.8. Are the agent messages just a log?**
+No. Each agent builds its input from its messages. The Predictive Agent gets
+only its "readings ready" message, not the shared state. The Remediation Agent
+gets its work orders and "failure predicted" messages. A test changes a
+message and the decision changes with it. LangGraph still decides the order.
+
+**P11.9. Can a message approve a fix?**
+No. Nothing reads a message to approve, run or skip an action. Approving still
+needs a person with the approver token. A test saves forged "approve"
+messages, and the action stays "proposed".
+
+**P11.10. Won't a message every 15 seconds fill the database?**
+A calm scheduled run stores one summary message, not its hand-overs. Rows
+older than 7 days are deleted once an hour, from `agent_messages` only.
+
+**P11.11. What is A2A, and what does your system offer through it?**
+A2A (Agent2Agent) is an open protocol that lets agents from different systems
+ask each other things. We use spec v1.0.0 and the official a2a-sdk 1.4.1. The
+Monitoring Agent and the Reporting Agent each publish an Agent Card with one
+read-only skill: "current health" and "latest incident report". Every call
+needs its own `A2A_TOKEN`, and it is only reachable on 127.0.0.1. There is no
+skill to fix, deploy or approve anything.
+
 ### Testing and engineering
 
 **23. How did you test it?**
-466 backend unit tests in Phase 10 (431 in Phase 9, 363 in Phase 7) (pytest, with fake Prometheus, Docker and SQLite), 5
+524 backend unit tests in Phase 11 (466 in Phase 10, 431 in Phase 9, 363 in Phase 7) (pytest, with fake Prometheus, Docker and SQLite), 5
 dashboard tests, and in Phase 7 end-to-end tests on the running stack
 ([scripts/e2e_check.py](../scripts/e2e_check.py)), failure tests, a headless
 browser check of every tab for console errors, and a clean install in a

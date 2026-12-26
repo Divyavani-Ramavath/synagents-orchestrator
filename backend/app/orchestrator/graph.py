@@ -38,6 +38,22 @@ Phase 5 replaced the deploy stub with the Deployment Agent, in the same way.
 
 Phase 6 replaced the last stub, report, with the Reporting Agent. No stubs
 are left: every node in this graph is a real agent.
+
+Phase 11: the agents hand their work over as MESSAGES (app/messages.py).
+LangGraph still decides the order above; each node posts messages for the
+next one, and the next agent builds its input from those messages:
+
+    monitor  --readings_ready-->     analyze (orchestrator) and predict
+    predict  --failure_predicted-->  remediate
+    route    --work_order-->         remediate | deploy | report
+    remediate --decision-->          orchestrator (one reply per incident)
+    deploy   --deploy_decision-->    orchestrator
+    report   reads fix_finished / incident_resolved messages saved in
+             PostgreSQL by earlier runs and the remediation service, and
+             replies report_made or noted
+
+A message informs planning only. Nothing here approves, runs or skips an
+action because of a message.
 """
 
 from typing import Any, Awaitable, Callable
@@ -49,6 +65,8 @@ from ..agents.monitoring import MonitoringAgent
 from ..agents.predictive_agent import PredictiveAgent
 from ..agents.remediation_agent import RemediationAgent
 from ..agents.reporting_agent import ReportingAgent
+from ..db import DatabaseError
+from .. import messages
 from . import rules
 from .state import OrchestratorState
 
@@ -56,6 +74,30 @@ from .state import OrchestratorState
 LoadOpenIncidents = Callable[[], Awaitable[list[dict]]]
 LoadRecentRisks = Callable[[], Awaitable[dict[str, list[float]]]]
 SaveRun = Callable[[OrchestratorState], Awaitable[dict[str, int]]]
+# Phase 11: unanswered messages for the Reporting Agent, each with the current
+# status of the incident it is about ("incident_status").
+LoadReportInbox = Callable[[], Awaitable[list[dict]]]
+
+
+async def _no_inbox() -> list[dict]:
+    return []
+
+
+def _readings_text(result: dict[str, Any]) -> str:
+    """'Readings ready: CPU 12.3%, memory 40.1%, disk 30.0%.' from real values only."""
+    if not result.get("ok"):
+        return f"No readings: {(result.get('error') or {}).get('message', 'monitoring failed')}"
+    m = result.get("metrics") or {}
+    parts = []
+    for label, key in (("CPU", "cpu_percent"), ("memory", "memory_percent"),
+                       ("disk", "disk_percent")):
+        value = m.get(key)
+        parts.append(f"{label} {value:.1f}%" if isinstance(value, (int, float))
+                     else f"{label} not measured")
+    containers = [c for c in (result.get("containers") or [])
+                  if c.get("cpu_percent") is not None]
+    extra = f", {len(containers)} container(s) measured" if containers else ""
+    return "Readings ready: " + ", ".join(parts) + extra + "."
 
 # Branch node names. Same words as the route values returned by choose_route().
 BRANCHES = ("remediate", "deploy", "report")
@@ -94,6 +136,7 @@ def build_graph(
     load_open_predicted: LoadOpenIncidents,
     load_recent_risks: LoadRecentRisks,
     save_run: SaveRun,
+    load_report_inbox: LoadReportInbox = _no_inbox,
 ):
     """Wire the nodes together and compile the graph."""
 
@@ -109,10 +152,17 @@ def build_graph(
                   "message": f"Monitoring failed: {result['error']['message']}",
                   "details": result["error"]}
         )
-        return {**update, "path": ["monitor"], "notes": [note]}
+        # Phase 11: hand the readings over. "analyze" (the orchestrator) and the
+        # Predictive Agent each get their own copy and read ONLY that.
+        rid, text = state["run_id"], _readings_text(result)
+        posts = [messages.make("monitoring", receiver, "readings_ready", text, run_id=rid,
+                               conversation=f"run:{rid}", data=result,
+                               important=not result["ok"])
+                 for receiver in ("orchestrator", "predictive")]
+        return {**update, "path": ["monitor"], "notes": [note], "messages": posts}
 
     async def analyze(state: OrchestratorState) -> dict[str, Any]:
-        result = state["monitoring"]
+        result = messages.first(state, "orchestrator", "readings_ready")["data"]
         if not result["ok"]:
             # No readings: change no incidents.
             skipped = {"level": "warning", "source": "analyze",
@@ -143,11 +193,26 @@ def build_graph(
 
     async def predict(state: OrchestratorState) -> dict[str, Any]:
         """The real Predictive Failure Agent, plus the predicted-incident plan."""
-        update = await predictive.run(state)
+        # The agent's input is its "readings ready" message, nothing else.
+        readings = messages.first(state, "predictive", "readings_ready")
+        update = await predictive.run({"monitoring": readings["data"]})
         plan = rules.plan_predicted_incidents(
             update["prediction"], await load_open_predicted(), await load_recent_risks(),
             state.get("active_incidents"),
         )
+        rid = state["run_id"]
+        # One "failure predicted" message per open predicted failure, for the
+        # Remediation Agent (it reads them if the router sends the run there).
+        posts = [
+            messages.make(
+                "predictive", "remediation", "failure_predicted",
+                (f"Failure predicted: {rules.incident_label(p)}, risk {p['risk']:.0f}/100 "
+                 f"({p['severity']}). {p.get('reason') or ''}").strip(),
+                run_id=rid, conversation=messages.conversation_for("predicted", p.get("id"), rid),
+                data={"predicted": p}, reply_to=readings["message_id"],
+                important=p.get("id") is None)
+            for p in plan["active"]
+        ]
         notes = [
             {"level": "warning" if p["severity"] == "warning" else "error",
              "source": "predict",
@@ -170,6 +235,7 @@ def build_graph(
             "predicted_incidents": plan["active"],
             # The agent's own notes come first, then what the plan changed.
             "notes": update["notes"] + notes,
+            "messages": posts,
         }
 
     async def route(state: OrchestratorState) -> dict[str, Any]:
@@ -197,7 +263,159 @@ def build_graph(
             "route_reason": reason,
             "pending_actions": pending,
             "notes": [{"level": "info", "source": "route", "message": f"-> {choice}: {reason}"}],
+            "messages": _work_orders(state, choice, reason),
         }
+
+    def _work_orders(state: OrchestratorState, choice: str, reason: str) -> list[dict]:
+        """The orchestrator's "work order" messages to the agent it chose."""
+        rid = state["run_id"]
+        run_conv = f"run:{rid}"
+        if choice == "remediate":
+            readings = messages.first(state, "orchestrator", "readings_ready")
+            orders = [messages.make(
+                "orchestrator", "remediation", "work_order",
+                f"Handle incident: {rules.incident_label(i)} at {i['value']:.1f}% ({i['severity']}).",
+                run_id=rid, conversation=messages.conversation_for("incident", i.get("id"), rid),
+                data={"incident": i}) for i in state["active_incidents"]]
+            orders.append(messages.make(
+                "orchestrator", "remediation", "work_order",
+                f"Containers measured this run, for choosing a target. {reason}",
+                run_id=rid, conversation=run_conv,
+                data={"containers": readings["data"].get("containers") or []},
+                reply_to=readings["message_id"]))
+            return orders
+        if choice == "deploy":
+            request = state.get("deploy_request")
+            what = f"Deploy {request['version']}" if request else "No version was chosen"
+            return [messages.make("orchestrator", "deployment", "work_order",
+                                  f"{what}. {reason}", run_id=rid,
+                                  conversation=f"deploy:{rid}", important=True,
+                                  data={"request": request,
+                                        "prediction": state.get("prediction")})]
+        return [messages.make("orchestrator", "reporting", "work_order",
+                              f"Make the reports that are due. {reason}", run_id=rid,
+                              conversation=run_conv, data={"reason": reason})]
+
+    async def remediate(state: OrchestratorState) -> dict[str, Any]:
+        """The Remediation Agent, reading its work orders and predicted failures."""
+        orders = messages.inbox(state, "remediation", "work_order")
+        predicted = messages.inbox(state, "remediation", "failure_predicted")
+        containers = next((m["data"]["containers"] for m in orders
+                           if "containers" in m["data"]), [])
+        update = await remediation.run({
+            "active_incidents": [m["data"]["incident"] for m in orders if "incident" in m["data"]],
+            "predicted_incidents": [m["data"]["predicted"] for m in predicted],
+            "monitoring": {"containers": containers},
+        })
+        # Reply to each message with what was decided about it.
+        asked = {("incident", m["data"]["incident"].get("id")): m
+                 for m in orders if "incident" in m["data"]}
+        asked.update({("predicted", m["data"]["predicted"].get("id")): m for m in predicted})
+        rid, replies = state["run_id"], []
+        for d in update.pop("remediation_decisions", []):
+            question = asked.get((d["source"], d["incident_id"]))
+            replies.append(messages.make(
+                "remediation", "orchestrator", "decision", d["message"], run_id=rid,
+                conversation=messages.conversation_for(d["source"], d["incident_id"], rid),
+                data={"kind": d["kind"], "source": d["source"], "incident_id": d["incident_id"],
+                      "action_id": d["action_id"]},
+                reply_to=question["message_id"] if question else None,
+                message_id=messages.decision_id(d["action_id"]) if d["action_id"] else None,
+                important=d["changed"]))
+        return {**update, "messages": replies}
+
+    async def deploy(state: OrchestratorState) -> dict[str, Any]:
+        """The Deployment Agent, reading its work order."""
+        order = messages.first(state, "deployment", "work_order")
+        update = await deployment.run({"deploy_request": order["data"]["request"],
+                                       "prediction": order["data"]["prediction"]})
+        result = update.get("deployment") or {}
+        text = (f"Accepted: deployment #{result['deployment']['id']} awaits approval."
+                if result.get("accepted") else
+                " ".join(result.get("reasons") or [result.get("message") or "Refused."]))
+        reply = messages.make(
+            "deployment", "orchestrator", "deploy_decision", text, run_id=state["run_id"],
+            conversation=order["conversation_id"], reply_to=order["message_id"], important=True,
+            data={"accepted": bool(result.get("accepted")),
+                  "deployment_id": (result.get("deployment") or {}).get("id"),
+                  "reasons": result.get("reasons", [])})
+        return {**update, "messages": [reply]}
+
+    async def report(state: OrchestratorState) -> dict[str, Any]:
+        """The Reporting Agent: its work order, then the "fix finished" and
+        "incident resolved" messages nobody has answered yet."""
+        order = messages.first(state, "reporting", "work_order")
+        rid, replies = state["run_id"], []
+        try:
+            inbox = await load_report_inbox()
+        except Exception as exc:  # the database is down: the agent still runs below
+            inbox = []
+            replies_error = f"{type(exc).__name__}: {exc}"
+        else:
+            replies_error = None
+        from_messages: list[dict] = []  # reports made because of a message
+        for m in inbox:
+            reply, row = await _answer(m, rid)
+            if reply is not None:
+                replies.append(reply)
+            if row is not None:
+                from_messages.append({"id": row["id"], "type": row["type"],
+                                      "title": row["title"], "status": row["status"],
+                                      "trigger": row["trigger"]})
+        update = await reporting.run({"work_order": order["data"]})
+        if from_messages:
+            update["reporting"] = {"generated": from_messages + (
+                update.get("reporting") or {}).get("generated", [])}
+            update["notes"] = [
+                {"level": "info" if r["status"] == "ready" else "warning", "source": "report",
+                 "message": f"Report #{r['id']} {r['status']}: {r['title']}",
+                 "details": {"report_id": r["id"], "trigger": r["trigger"]}}
+                for r in from_messages] + update.get("notes", [])
+            for call in update.get("agent_calls", []):
+                if call["status"] == "completed":
+                    call["details"] = {**call["details"], "note": "",
+                                       "generated": update["reporting"]["generated"]}
+        made = (update.get("reporting") or {}).get("generated", [])
+        replies.append(messages.make(
+            "reporting", "orchestrator", "reports_done",
+            (f"{len(made)} report(s) made." if made else "Nothing was due.")
+            + (f" Inbox not read: {replies_error}" if replies_error else ""),
+            run_id=rid, conversation=order["conversation_id"], reply_to=order["message_id"],
+            data={"generated": [r["id"] for r in made]}, important=bool(made)))
+        return {**update, "messages": replies}
+
+    async def _answer(m: dict, rid: str) -> tuple[dict | None, dict | None]:
+        """Reply to one fix_finished / incident_resolved message, and the report
+        it made (None if it made none)."""
+        d = m["data"]
+        source, incident_id = d.get("source", "incident"), d.get("incident_id")
+        status = m.get("incident_status")
+        if source == "incident" and status == "resolved":
+            try:
+                result = await reporting.service.request(
+                    "incident", incident_id=incident_id, trigger="incident_resolved")
+            except Exception as exc:
+                if isinstance(exc, DatabaseError):
+                    return None, None  # left unanswered: read again next time
+                return messages.make("reporting", m["sender"], "noted",
+                                     f"Could not make the report for incident #{incident_id}: "
+                                     f"{getattr(exc, 'message', exc)}", run_id=rid,
+                                     conversation=m["conversation_id"],
+                                     reply_to=m["message_id"], important=True), None
+            row = result["report"]
+            word = "already existed" if result["duplicate"] else row["status"]
+            reply = messages.make("reporting", m["sender"], "report_made",
+                                  f"Incident report #{row['id']} {word}: {row['title']}",
+                                  run_id=rid, conversation=m["conversation_id"],
+                                  reply_to=m["message_id"], important=True,
+                                  data={"report_id": row["id"], "duplicate": result["duplicate"]})
+            return reply, (None if result["duplicate"] else row)
+        why = ("a predicted failure gets no incident report" if source == "predicted"
+               else f"the incident is {status or 'not found'}, so no incident report yet "
+                    "(it is made when the incident is resolved)")
+        return messages.make("reporting", m["sender"], "noted", f"Noted: {why}.", run_id=rid,
+                             conversation=m["conversation_id"], reply_to=m["message_id"],
+                             important=True, data={"incident_status": status}), None
 
     async def log(state: OrchestratorState) -> dict[str, Any]:
         # Add "log" first, so the saved path includes the log step itself.
@@ -210,9 +428,9 @@ def build_graph(
     graph.add_node("analyze", analyze)
     graph.add_node("predict", predict)
     graph.add_node("route", route)
-    graph.add_node("remediate", remediation.run)
-    graph.add_node("deploy", deployment.run)
-    graph.add_node("report", reporting.run)
+    graph.add_node("remediate", remediate)
+    graph.add_node("deploy", deploy)
+    graph.add_node("report", report)
     graph.add_node("log", log)
 
     graph.add_edge(START, "monitor")

@@ -11,13 +11,18 @@ deployment request from the API into an orchestrator run (request_deployment).
 
 Since Phase 6 it also starts the Reporting service's ticker, which makes the
 reports that are due even when the router is busy sending runs elsewhere.
+
+Since Phase 11 it records what started each run (schedule, manual, follow-up
+or event), owns the EventTrigger that turns Alertmanager alerts into runs,
+saves the agents' messages, and deletes agent_messages rows older than 7 days
+(that table only). The 15-second schedule does not depend on events at all.
 """
 
 import asyncio
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -45,6 +50,8 @@ from ..ml.model_store import ModelStore
 from ..remediation.service import RemediationService, build_from_config
 from ..reporting.service import ReportingService
 from ..reporting.service import build_from_config as build_reporting
+from .. import messages
+from .events import EventTrigger
 from .graph import NODE_INFO, build_graph
 from .state import OrchestratorState
 
@@ -63,6 +70,10 @@ FIRST_RETRAIN_DELAY_SECONDS = 30
 # wait a whole interval for nothing. Prometheus scrapes every 5 seconds, so the
 # extra run still sees a fresh reading.
 FOLLOW_UP_SECONDS = 5
+
+# Phase 11: how often old agent messages are deleted, and how old they must be.
+MESSAGE_CLEANUP_SECONDS = 3600
+MESSAGE_RETENTION_DAYS = 7
 
 
 class RunInProgress(Exception):
@@ -99,6 +110,10 @@ class OrchestratorService:
         remediation: RemediationService | None = None,
         deployment: DeploymentService | None = None,
         reporting: ReportingService | None = None,
+        events_enabled: bool = False,
+        event_coalesce_seconds: float = 1.0,
+        event_min_gap_seconds: float = 5.0,
+        message_retention_days: int = MESSAGE_RETENTION_DAYS,
     ):
         self._db = db
         self.interval_seconds = interval_seconds
@@ -130,6 +145,12 @@ class OrchestratorService:
         self._retrain_task: asyncio.Task | None = None
         self._last_run: dict[str, Any] | None = None
         self._last_training: dict[str, Any] | None = None
+        # Phase 11. `events_enabled` is True only when EVENT_WEBHOOK_SECRET is set.
+        self.events_enabled = events_enabled
+        self.events = EventTrigger(self.run_once, coalesce_seconds=event_coalesce_seconds,
+                                   min_gap_seconds=event_min_gap_seconds)
+        self.message_retention_days = message_retention_days
+        self._cleanup_task: asyncio.Task | None = None
 
         self._graph = build_graph(
             monitoring,
@@ -141,17 +162,23 @@ class OrchestratorService:
             self._load_open_predicted,
             self._load_recent_risks,
             self._save_run,
+            self._load_report_inbox,
         )
 
     # ---------------------------------------------------------------- running
 
     async def run_once(self, trigger: str, intent: str | None = None,
-                       deploy_request: dict | None = None, wait: bool = False) -> dict[str, Any]:
+                       deploy_request: dict | None = None, wait: bool = False,
+                       trigger_details: dict | None = None) -> dict[str, Any]:
         """Run the whole graph once and return a summary of what happened.
+
+        `trigger` says what started it: schedule, manual, follow-up or event.
+        `trigger_details` (events only) names the alerts; the run never uses
+        any value from them.
 
         `wait=True` waits for a run in progress to finish instead of refusing
         (used by deployment requests, which must not fail just because a
-        scheduled run happened to be going at that moment).
+        scheduled run happened to be going at that moment, and by event runs).
         """
         if self._lock.locked() and not wait:
             raise RunInProgress("An orchestrator run is already in progress.")
@@ -159,12 +186,14 @@ class OrchestratorService:
             initial: OrchestratorState = {
                 "run_id": str(uuid.uuid4()),
                 "trigger": trigger,
+                "trigger_details": trigger_details,
                 "intent": intent,
                 "deploy_request": deploy_request,
                 "started_at": _now().isoformat(),
                 "path": [],
                 "agent_calls": [],
                 "notes": [],
+                "messages": [],
             }
             started = time.monotonic()
             last: dict[str, Any] = dict(initial)
@@ -222,6 +251,7 @@ class OrchestratorService:
         return {
             "run_id": state["run_id"],
             "trigger": state["trigger"],
+            "trigger_details": state.get("trigger_details"),
             "intent": state.get("intent"),
             "status": "failed" if error else "completed",
             "error": error,
@@ -263,9 +293,13 @@ class OrchestratorService:
             self._retrain_task = asyncio.create_task(
                 self._retrain_loop(), name="model-retrainer"
             )
+        if self._cleanup_task is None:
+            self._cleanup_task = asyncio.create_task(
+                self._cleanup_loop(), name="agent-message-cleanup")
 
     async def stop(self) -> None:
-        for attribute in ("_task", "_retrain_task"):
+        await self.events.stop()
+        for attribute in ("_task", "_retrain_task", "_cleanup_task"):
             task = getattr(self, attribute)
             if task:
                 task.cancel()
@@ -284,15 +318,38 @@ class OrchestratorService:
         return self.interval_seconds
 
     async def _loop(self) -> None:
+        """The schedule. It never waits for, or depends on, event runs."""
+        trigger = "schedule"
         while True:
             record = None
             try:
-                record = await self.run_once("schedule")
+                record = await self.run_once(trigger)
                 if record["status"] == "failed":
                     log.warning("Scheduled run failed: %s", record["error"]["message"])
             except RunInProgress:
-                pass  # a manual run is going; skip this tick
-            await asyncio.sleep(self._seconds_to_next_run(record))
+                pass  # a manual or event run is going; skip this tick
+            delay = self._seconds_to_next_run(record)
+            # Phase 11: the quick re-run after a new problem is a "follow-up".
+            trigger = "follow-up" if delay < self.interval_seconds else "schedule"
+            await asyncio.sleep(delay)
+
+    async def cleanup_messages(self) -> int:
+        """Delete agent_messages rows older than the retention. Nothing else."""
+        cutoff = _now() - timedelta(days=self.message_retention_days)
+        return await self._db.run(lambda s: repository.delete_old_agent_messages(s, cutoff))
+
+    async def _cleanup_loop(self) -> None:
+        while True:
+            try:
+                deleted = await self.cleanup_messages()
+                if deleted:
+                    log.info("Deleted %d agent message(s) older than %d days", deleted,
+                             self.message_retention_days)
+            except DatabaseError as exc:
+                log.warning("Skipping agent message cleanup: %s", exc.message)
+            except Exception:
+                log.exception("Agent message cleanup failed")
+            await asyncio.sleep(MESSAGE_CLEANUP_SECONDS)
 
     async def _retrain_loop(self) -> None:
         """Retrain every few hours, and once shortly after startup.
@@ -334,6 +391,7 @@ class OrchestratorService:
                 "retrain_interval_hours": self.retrain_interval_hours,
                 "training_in_progress": self._training_lock.locked(),
             },
+            "events": self.events.status(self.events_enabled),
             "last_run": last,
             "last_run_source": source if last else None,
             "state": last["state"] if last else None,
@@ -511,6 +569,21 @@ class OrchestratorService:
             lambda s: repository.recent_risks(s, risk.RUNS_TO_CONFIRM - 1)
         )
 
+    async def _load_report_inbox(self) -> list[dict]:
+        """Unanswered fix_finished / incident_resolved messages for the Reporting
+        Agent, each with the incident's current status (Phase 11)."""
+        def load(s):
+            found = (repository.unanswered_messages(s, "reporting", "fix_finished")
+                     + repository.unanswered_messages(s, "reporting", "incident_resolved"))
+            found.sort(key=lambda m: (m["created_at"], m["id"]))
+            for m in found:
+                d = m["data"]
+                m["incident_status"] = (repository.incident_status(
+                    s, d.get("source", "incident"), d["incident_id"])
+                    if d.get("incident_id") is not None else None)
+            return found
+        return await self._db.run(load)
+
     async def _load_history(self, minutes: int) -> list[dict]:
         return await self._db.run(
             lambda s: repository.list_snapshots_since_minutes(s, minutes)
@@ -522,6 +595,11 @@ class OrchestratorService:
         Either all rows are saved or none are, so the tables never disagree.
         """
         return await self._db.run(lambda session: _write_run(session, state))
+
+
+def rules_label(row: Incident) -> str:
+    """'cpu', or 'container_cpu (synagents-demo-v1)'."""
+    return f"{row.metric} ({row.target})" if row.target else row.metric
 
 
 def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
@@ -547,10 +625,13 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
         saved["snapshots"] = 1
 
     # 2. Incidents.
+    opened: list[Incident] = []
     for new in plan.get("open", []):
-        session.add(Incident(severity=new["severity"], metric=new["metric"],
-                             target=new.get("target"), value=new["value"],
-                             threshold=new["threshold"], status="open", opened_at=now))
+        row = Incident(severity=new["severity"], metric=new["metric"],
+                       target=new.get("target"), value=new["value"],
+                       threshold=new["threshold"], status="open", opened_at=now)
+        session.add(row)
+        opened.append(row)
         saved["incidents_opened"] += 1
     for change in plan.get("update", []):
         row = session.get(Incident, change["id"])
@@ -558,10 +639,12 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
             row.value, row.severity, row.threshold = (
                 change["value"], change["severity"], change["threshold"])
             saved["incidents_updated"] += 1
+    resolved: list[Incident] = []
     for change in plan.get("resolve", []):
         row = session.get(Incident, change["id"])
         if row is not None and row.status == "open":
             row.value, row.status, row.resolved_at = change["value"], "resolved", now
+            resolved.append(row)
             saved["incidents_resolved"] += 1
 
     # 3. Every risk score from this run (Phase 3), one row per metric.
@@ -616,10 +699,29 @@ def _write_run(session: Session, state: OrchestratorState) -> dict[str, int]:
                           source=note["source"], message=note["message"],
                           details=note.get("details", {})))
         saved["events"] += 1
+    # 7. Phase 11: the agents' messages (all of them, or a calm run's summary).
+    session.flush()  # gives the new incidents their ids
+    extra = [messages.make(
+        "orchestrator", "remediation", "incident_opened",
+        f"Incident #{row.id} opened: {rules_label(row)} at {row.value:.1f}% ({row.severity}).",
+        run_id=run_id, conversation=f"incident:{row.id}",
+        data={"incident_id": row.id, "metric": row.metric, "target": row.target,
+              "severity": row.severity, "value": row.value, "threshold": row.threshold})
+        for row in opened]
+    extra += [messages.make(
+        "orchestrator", "reporting", "incident_resolved",
+        f"Incident #{row.id} resolved: {rules_label(row)} is back to {row.value:.1f}%.",
+        run_id=run_id, conversation=f"incident:{row.id}",
+        data={"source": "incident", "incident_id": row.id, "value": row.value})
+        for row in resolved]
+    rows = messages.to_save({**state, "messages": state.get("messages", []) + extra}, saved)
+    saved["messages"] = repository.add_agent_messages(session, rows)
+
     session.add(Event(
         created_at=now, run_id=run_id, level="info", source="log", message=RUN_EVENT,
         details={
-            "run_id": run_id, "trigger": state["trigger"], "intent": state.get("intent"),
+            "run_id": run_id, "trigger": state["trigger"],
+            "trigger_details": state.get("trigger_details"), "intent": state.get("intent"),
             "started_at": state["started_at"], "path": state["path"],
             "route": state.get("route"), "route_reason": state.get("route_reason"),
             "monitoring_ok": monitoring["ok"], "monitoring_error": monitoring["error"],
