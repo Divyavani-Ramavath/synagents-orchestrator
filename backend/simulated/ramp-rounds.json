@@ -1,0 +1,21 @@
+{
+    "note":  "SIMULATED LOAD. Written by scripts/demo-ramp.ps1. Times are UTC. A real CPU incident that opened between started_at and ended_at of a round was caused by simulated work.",
+    "rounds":  [
+                   {
+                       "round":  0,
+                       "type":  "limit",
+                       "status":  "completed",
+                       "ramp_minutes":  10,
+                       "step_seconds":  45,
+                       "peak_percent":  78,
+                       "started_at":  "2026-12-27T04:54:01.320Z",
+                       "load_stopped_at":  "2026-12-27T05:03:01.259Z",
+                       "ended_at":  "2026-12-27T05:11:03.513Z",
+                       "latest_possible_end":  "2026-12-27T05:08:46.326Z",
+                       "incident_id":  159,
+                       "incident_opened_at":  "2026-12-27T05:02:07.685734+00:00",
+                       "incident_resolved_at":  "2026-12-27T05:03:12.608576+00:00",
+                       "highest_cpu_percent":  77.0
+                   }
+               ]
+}
