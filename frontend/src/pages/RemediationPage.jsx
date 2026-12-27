@@ -4,6 +4,8 @@ import ActionHistory from '../components/ActionHistory.jsx'
 import { byEnvironment, EnvFilter } from '../components/EnvBadge.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
 import LearningSection from '../components/LearningSection.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import PendingApprovals from '../components/PendingApprovals.jsx'
 import { usePolling } from '../hooks/usePolling.js'
 
@@ -31,15 +33,11 @@ export default function RemediationPage() {
 
   return (
     <>
-      <section className="toolbar">
-        <div>
-          <h2 className="page-title">Remediation</h2>
-          <p className="subtitle">
-            The agent proposes a fix from the playbook. Disruptive actions run only after a
-            human approves them, and succeed only if Prometheus shows the metric recovered.
-          </p>
-        </div>
-      </section>
+      <PageHeader title="Remediation" description="The agent proposes a fix from the playbook." />
+      <p className="subtitle page-intro">
+        Disruptive actions run only after a human approves them, and succeed only if Prometheus
+        shows the metric recovered.
+      </p>
 
       {settings?.dry_run && (
         <p className="note dry-run-label" role="status">
@@ -70,6 +68,7 @@ export default function RemediationPage() {
           <EnvFilter id="remediation-env" value={env} onChange={setEnv}
             rows={[...(pending.data?.pending ?? []), ...(actions.data?.actions ?? [])]} />
         )}
+        <Loading of={pending} what="the proposals" />
         {pendingShown && <PendingApprovals data={pendingShown} onDecided={decided} />}
       </section>
 
@@ -87,12 +86,14 @@ export default function RemediationPage() {
       <section aria-labelledby="learning-heading">
         <h2 id="learning-heading">Learning (what past fixes did)</h2>
         {learning.error && <ErrorNote error={learning.error} />}
+        <Loading of={learning} what="the past results" />
         {learning.data && <LearningSection data={learning.data} />}
       </section>
 
       <section aria-labelledby="history-heading">
         <h2 id="history-heading">Action history</h2>
         {actions.error && <ErrorNote error={actions.error} />}
+        <Loading of={actions} what="the action history" />
         {actions.data && <ActionHistory actions={byEnvironment(actions.data.actions, env)} />}
       </section>
     </>

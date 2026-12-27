@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { getIncidentLogs, getLogs } from '../api.js'
 import EnvBadge from '../components/EnvBadge.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import { formatDateTime } from '../format.js'
 import { usePolling } from '../hooks/usePolling.js'
 
@@ -96,17 +98,15 @@ export default function LogsPage() {
 
   return (
     <>
-      <section className="toolbar">
-        <div>
-          <h2 className="page-title">Logs</h2>
-          <p className="subtitle">
-            The apps&rsquo; own log lines, kept by Grafana Loki for 7 days. Lines from aws-sim and
-            azure-sim come from <strong>SIMULATED</strong> clouds (containers on this computer).
-            Shown as plain text, newest first; tokens, passwords and request headers are never
-            logged.
-          </p>
-        </div>
-      </section>
+      <PageHeader
+        title="Logs"
+        description={<>The apps&rsquo; own log lines, kept by Grafana Loki for 7 days.</>}
+      />
+      <p className="subtitle page-intro">
+        Lines from aws-sim and azure-sim come from <strong>SIMULATED</strong> clouds (containers
+        on this computer). Shown as plain text, newest first; tokens, passwords and request
+        headers are never logged.
+      </p>
       {f.incident && <IncidentEvidence id={f.incident} />}
       <form className="log-filters" onSubmit={(e) => e.preventDefault()}
         aria-label="Log filters">
@@ -142,6 +142,7 @@ export default function LogsPage() {
         {f.end && <button type="button" onClick={() => setF((o) => ({ ...o, end: '' }))}>Now</button>}
       </form>
       {logs.error && <ErrorNote error={logs.error} />}
+      <Loading of={logs} what="the log lines" />
       {logs.data && (logs.data.lines.length === 0
         ? <p className="empty-text">{logs.data.message}</p>
         : (

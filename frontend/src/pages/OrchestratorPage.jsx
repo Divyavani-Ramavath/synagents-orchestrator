@@ -17,6 +17,8 @@ import AgentGraph from '../components/AgentGraph.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
 import IncidentsTable from '../components/IncidentsTable.jsx'
 import { byEnvironment, EnvFilter } from '../components/EnvBadge.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import RunHistory from '../components/RunHistory.jsx'
 import { formatPercent } from '../format.js'
 import { usePolling } from '../hooks/usePolling.js'
@@ -65,10 +67,10 @@ export default function OrchestratorPage() {
 
   return (
     <>
-      <section className="toolbar">
-        <div>
-          <h2 className="page-title">Orchestrator</h2>
-          <p className="subtitle">
+      <PageHeader
+        title="Orchestrator"
+        description={
+          <>
             {scheduler
               ? scheduler.enabled
                 ? `Runs automatically every ${scheduler.interval_seconds} seconds.`
@@ -78,12 +80,13 @@ export default function OrchestratorPage() {
               (events.enabled
                 ? ` Alerts also start runs at once (${events.runs_started} so far; ${events.repeats} repeated alert(s) ignored).`
                 : ' Alerts do not start runs (EVENT_WEBHOOK_SECRET is not set); the schedule does the work.')}
-          </p>
-        </div>
+          </>
+        }
+      >
         <button className="primary" onClick={runNow} disabled={running}>
           {running ? 'Running\u2026' : 'Run orchestrator now'}
         </button>
-      </section>
+      </PageHeader>
 
       {status.error && <ErrorNote error={status.error} />}
       {result?.error && <ErrorNote error={result.error} />}
@@ -92,6 +95,7 @@ export default function OrchestratorPage() {
       <section aria-labelledby="graph-heading">
         <h2 id="graph-heading">Agent graph</h2>
         {graph.error && <ErrorNote error={graph.error} />}
+        <Loading of={graph} what="the agent graph" />
         {graph.data && <AgentGraph graph={graph.data} path={lastRun?.path}
           waiting={pending.data?.pending.length ?? 0}
           deployStatus={deployments.data?.active?.status}
@@ -100,12 +104,13 @@ export default function OrchestratorPage() {
 
       <section aria-labelledby="state-heading">
         <h2 id="state-heading">Last run</h2>
-        <LastRun run={lastRun} source={status.data?.last_run_source} loading={!status.data} />
+        <LastRun run={lastRun} source={status.data?.last_run_source} loading={!status.data} failed={Boolean(status.error)} />
       </section>
 
       <section aria-labelledby="runs-heading">
         <h2 id="runs-heading">Recent runs and what started them</h2>
         {runs.error && <ErrorNote error={runs.error} />}
+        <Loading of={runs} what="the recent runs" />
         {runs.data && <RunHistory runs={runs.data.runs} />}
       </section>
 
@@ -116,6 +121,7 @@ export default function OrchestratorPage() {
           an agent; approving still needs a person with the approver token.
         </p>
         {conversations.error && <ErrorNote error={conversations.error} />}
+        <Loading of={conversations} what="the conversations" />
         {incidents.data && conversations.data && (
           <AgentConversation incidents={incidents.data.incidents}
             conversations={conversations.data.conversations} />
@@ -125,6 +131,7 @@ export default function OrchestratorPage() {
       <section aria-labelledby="incidents-heading">
         <h2 id="incidents-heading">Incidents</h2>
         {incidents.error && <ErrorNote error={incidents.error} />}
+        <Loading of={incidents} what="the incidents" />
         {incidents.data && (
           <>
             <EnvFilter id="incident-env" rows={incidents.data.incidents} value={incidentEnv}
@@ -137,6 +144,7 @@ export default function OrchestratorPage() {
       <section aria-labelledby="activity-heading">
         <h2 id="activity-heading">Agent activity log</h2>
         {actions.error && <ErrorNote error={actions.error} />}
+        <Loading of={actions} what="the activity log" />
         {actions.data && <ActivityLog actions={actions.data.actions} />}
       </section>
     </>
@@ -153,7 +161,8 @@ function RunFailure({ run }) {
   )
 }
 
-function LastRun({ run, source, loading }) {
+function LastRun({ run, source, loading, failed }) {
+  if (failed) return <p className="empty-text">The last run cannot be shown: see the error above.</p>
   if (loading) return <p className="empty-text">Loading{'\u2026'}</p>
   if (!run) {
     return (

@@ -8,6 +8,8 @@ import {
 } from '../api.js'
 import AgentGraph from '../components/AgentGraph.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import ReportForm from '../components/ReportForm.jsx'
 import ReportList from '../components/ReportList.jsx'
 import ReportPreview from '../components/ReportPreview.jsx'
@@ -47,23 +49,21 @@ export default function ReportsPage() {
 
   return (
     <>
-      <section className="toolbar">
-        <div>
-          <h2 className="page-title">Reports</h2>
-          <p className="subtitle">
-            {settings
-              ? [
-                next
-                  ? `Daily report for ${next.day} is made after ${next.after} (${next.timezone}).`
-                  : 'Daily reports are off (REPORT_DAILY_ENABLED=false).',
-                settings.incident_auto
-                  ? 'An incident report is made when each incident is resolved.'
-                  : 'Automatic incident reports are off (REPORT_INCIDENT_AUTO=false).',
-              ].join(' ')
-              : 'Schedule unknown.'}
-          </p>
-        </div>
-      </section>
+      <PageHeader
+        title="Reports"
+        description={
+          settings
+            ? [
+              next
+                ? `Daily report for ${next.day} is made after ${next.after} (${next.timezone}).`
+                : 'Daily reports are off (REPORT_DAILY_ENABLED=false).',
+              settings.incident_auto
+                ? 'An incident report is made when each incident is resolved.'
+                : 'Automatic incident reports are off (REPORT_INCIDENT_AUTO=false).',
+            ].join(' ')
+            : 'Schedule unknown.'
+        }
+      />
 
       <section aria-labelledby="generate-heading">
         <h2 id="generate-heading">Generate a report</h2>
@@ -74,6 +74,7 @@ export default function ReportsPage() {
       <section aria-labelledby="list-heading">
         <h2 id="list-heading">Saved reports</h2>
         {reports.error && <ErrorNote error={reports.error} />}
+        <Loading of={reports} what="the reports" />
         {reports.data && (
           <ReportList reports={reports.data.reports} selected={selected} onSelect={showReport} />
         )}
@@ -91,6 +92,7 @@ export default function ReportsPage() {
       <section aria-labelledby="graph-heading">
         <h2 id="graph-heading">Agent graph</h2>
         {graph.error && <ErrorNote error={graph.error} />}
+        <Loading of={graph} what="the agent graph" />
         {graph.data && (
           <AgentGraph graph={graph.data} path={status.data?.last_run?.path}
             reportsGenerating={reports.data?.generating ?? 0} />

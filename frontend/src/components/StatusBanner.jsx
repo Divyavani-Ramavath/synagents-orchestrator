@@ -17,34 +17,48 @@ function describe({ data, error }) {
   return { level: 'good', title: 'All services are running.' }
 }
 
-const ICONS = { good: '\u2713', warning: '!', critical: '\u2715', neutral: '\u2026' }
+const ICONS = { up: '\u2713', down: '\u2715' }
 
-export default function StatusBanner({ health }) {
-  const { level, title, hint } = describe(health)
+// The four badges in the page header, with one line of summary under them.
+export function ServiceBadges({ health }) {
+  const { level, title } = describe(health)
   const services = [
     ['Backend', health.error ? 'down' : health.data?.backend.status],
     ['Prometheus', health.data?.prometheus.status],
     ['Node Exporter', health.data?.node_exporter.status],
     ['Database', health.data?.database?.status],
   ]
-
   return (
-    <section className={`banner banner-${level}`} role="status">
-      <span className="banner-icon" aria-hidden="true">
-        {ICONS[level]}
-      </span>
-      <div className="banner-text">
-        <strong>{title}</strong>
-        {hint && <p>{hint}</p>}
-      </div>
-      <ul className="services">
+    <div>
+      <ul className="services" aria-label="Live status">
         {services.map(([name, status = 'unknown']) => (
-          <li key={name}>
-            <span className={`dot dot-${status}`} aria-hidden="true" />
-            {name}: {status}
+          <li key={name} className={`service service-${status}`}>
+            <span aria-hidden="true">{ICONS[status] ?? '?'}</span> {name}: {status}
           </li>
         ))}
       </ul>
-    </section>
+      {(level === 'good' || level === 'neutral') && <p className="service-summary">{title}</p>}
+    </div>
+  )
+}
+
+// The message under the header when something is wrong: what, and what to do.
+export default function StatusBanner({ health }) {
+  const { level, title, hint } = describe(health)
+  const problem = level === 'warning' || level === 'critical'
+  return (
+    <div role="status">
+      {problem && (
+        <div className={`banner banner-${level}`}>
+          <span className="banner-icon" aria-hidden="true">
+            {level === 'critical' ? '\u2715' : '!'}
+          </span>
+          <div>
+            <strong>{title}</strong>
+            {hint && <p>{hint}</p>}
+          </div>
+        </div>
+      )}
+    </div>
   )
 }

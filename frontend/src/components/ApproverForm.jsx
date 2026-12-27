@@ -14,7 +14,7 @@ import ErrorNote from './ErrorNote.jsx'
 
 const remembered = (key) => sessionStorage.getItem(key) ?? ''
 
-export default function ApproverForm({ question, submitLabel, danger, noteLabel, onSubmit,
+export default function ApproverForm({ question, submitLabel, danger, approve, noteLabel, onSubmit,
   onCancel }) {
   const [name, setName] = useState(remembered('approver'))
   const [token, setToken] = useState(remembered('approverToken'))
@@ -55,7 +55,7 @@ export default function ApproverForm({ question, submitLabel, danger, noteLabel,
       </label>
       {error && <RefusalNote error={error} />}
       <div className="confirm-buttons">
-        <button type="submit" className={danger ? 'danger' : 'primary'} disabled={sending}>
+        <button type="submit" className={danger ? 'danger' : approve ? 'approve' : 'primary'} disabled={sending}>
           {sending ? 'Sending\u2026' : submitLabel}
         </button>
         <button type="button" onClick={onCancel} disabled={sending}>Cancel</button>

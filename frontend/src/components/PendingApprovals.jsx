@@ -81,7 +81,7 @@ function Confirm({ action, verb, onDone, onCancel }) {
       </label>
       {error && <ErrorNote error={error} />}
       <div className="confirm-buttons">
-        <button type="submit" className={approving ? 'primary' : 'danger'} disabled={sending}>
+        <button type="submit" className={approving ? 'approve' : 'danger'} disabled={sending}>
           {sending ? 'Sending\u2026' : approving ? 'Yes, approve' : 'Yes, reject'}
         </button>
         <button type="button" onClick={onCancel} disabled={sending}>Cancel</button>
@@ -122,8 +122,8 @@ function Proposal({ action, deadline, now, approvalsEnabled, onDecided }) {
         <Confirm action={action} verb={asking} onCancel={() => setAsking(null)}
           onDone={(message) => { setAsking(null); onDecided(message) }} />
       ) : (
-        <div className="confirm-buttons">
-          <button className="primary" onClick={() => setAsking('approve')} disabled={!approvalsEnabled}>
+        <div className="confirm-buttons decision-buttons">
+          <button className="approve" onClick={() => setAsking('approve')} disabled={!approvalsEnabled}>
             Approve
           </button>
           <button className="danger" onClick={() => setAsking('reject')} disabled={!approvalsEnabled}>

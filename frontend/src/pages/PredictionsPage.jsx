@@ -10,6 +10,8 @@ import {
 import ErrorNote from '../components/ErrorNote.jsx'
 import ForecastChart from '../components/ForecastChart.jsx'
 import ModelInfoCard from '../components/ModelInfoCard.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import PredictedIncidentsTable from '../components/PredictedIncidentsTable.jsx'
 import RiskGauge from '../components/RiskGauge.jsx'
 import TrackRecordCard from '../components/TrackRecordCard.jsx'
@@ -64,14 +66,15 @@ export default function PredictionsPage() {
 
   return (
     <>
-      <header className="toolbar">
-        <div>
-          <h2 className="page-title">Predictions</h2>
-          <p className="subtitle">
+      <PageHeader
+        title="Predictions"
+        description={
+          <>
             Risk of a failure that has <strong>not happened yet</strong>, from the real stored
             history of this machine.
-          </p>
-        </div>
+          </>
+        }
+      >
         <label className="table-toggle">
           <input
             type="checkbox"
@@ -80,7 +83,7 @@ export default function PredictionsPage() {
           />{' '}
           Show charts as tables
         </label>
-      </header>
+      </PageHeader>
 
       {current.error && <ErrorNote error={current.error} />}
       {trainResult?.error && <ErrorNote error={trainResult.error} />}
@@ -105,7 +108,7 @@ export default function PredictionsPage() {
           </>
         ) : (
           <p className="empty-text">
-            {current.data?.message ?? 'No prediction yet.'}
+            {current.data?.message ?? (current.loading ? 'Loading the risk scores\u2026' : 'No prediction yet.')}
           </p>
         )}
       </section>
@@ -130,6 +133,7 @@ export default function PredictionsPage() {
       <section aria-labelledby="predicted-heading">
         <h2 id="predicted-heading">Predicted failures</h2>
         {predicted.error && <ErrorNote error={predicted.error} />}
+        <Loading of={predicted} what="the predicted failures" />
         {predicted.data && (
           <PredictedIncidentsTable predicted={predicted.data.predicted_incidents} />
         )}
