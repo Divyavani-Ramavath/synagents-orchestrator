@@ -10,6 +10,8 @@ import {
 } from 'recharts'
 import { getResources } from '../api.js'
 import ErrorNote from '../components/ErrorNote.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import { formatDateTime, formatTime } from '../format.js'
 import { usePolling } from '../hooks/usePolling.js'
 
@@ -170,22 +172,21 @@ export default function ResourcesPage() {
 
   return (
     <>
-      <section className="toolbar">
-        <div>
-          <h2 className="page-title">Resources</h2>
-          <p className="note note-warning" role="note">
-            <strong>Advice only. Nothing is changed automatically.</strong> The backend only reads
-            CPU and memory; it never changes a container&apos;s limits or docker-compose.yml.
-          </p>
-          <p className="subtitle">
-            Each service&apos;s containers are read once a minute through the socket proxy. A
-            stopped container has no sample (never 0). Memory is without the file cache. The demo
-            versions are one service, but their use is never added together.
-          </p>
-        </div>
-      </section>
+      <PageHeader
+        title="Resources"
+        description={<>Each service&apos;s containers are read once a minute through the socket proxy.</>}
+      />
+      <p className="note note-warning" role="note">
+        <strong>Advice only. Nothing is changed automatically.</strong> The backend only reads
+        CPU and memory; it never changes a container&apos;s limits or docker-compose.yml.
+      </p>
+      <p className="subtitle page-intro">
+        A stopped container has no sample (never 0). Memory is without the file cache. The demo
+        versions are one service, but their use is never added together.
+      </p>
 
       {res.error && <ErrorNote error={res.error} />}
+      <Loading of={res} what="the resource figures" />
       {last?.error && (
         <p className="note note-error" role="alert">
           <strong>The last collection failed ({last.error.code}):</strong> {last.error.message}{' '}
@@ -205,7 +206,7 @@ export default function ResourcesPage() {
             {data.collector.oldest && ` (from ${formatDateTime(data.collector.oldest)})`}.
           </p>
 
-          <section aria-labelledby="save-heading" className="card">
+          <section aria-labelledby="save-heading" className="card save-card">
             <h2 id="save-heading">Could be saved</h2>
             <p>
               CPU:{' '}

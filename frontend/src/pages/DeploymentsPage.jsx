@@ -14,6 +14,8 @@ import ApproverForm from '../components/ApproverForm.jsx'
 import DeploymentHistory from '../components/DeploymentHistory.jsx'
 import DeploymentTimeline from '../components/DeploymentTimeline.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import { usePolling } from '../hooks/usePolling.js'
 
 // Fast while a deployment runs, so every health check shows up as it happens.
@@ -42,16 +44,12 @@ export default function DeploymentsPage() {
 
   return (
     <>
-      <section className="toolbar">
-        <div>
-          <h2 className="page-title">Deployments</h2>
-          <p className="subtitle">
-            Pick a version of the demo app. The agent checks it is safe to deploy, a human
-            approves, then the new version is started next to the old one, health-checked and
-            measured. If any check fails it is rolled back automatically.
-          </p>
-        </div>
-      </section>
+      <PageHeader title="Deployments" description="Pick a version of the demo app." />
+      <p className="subtitle page-intro">
+        The agent checks it is safe to deploy, a human approves, then the new version is started
+        next to the old one, health-checked and measured. If any check fails it is rolled back
+        automatically.
+      </p>
 
       {data && !data.approvals_enabled && (
         <p className="note note-error" role="alert">
@@ -61,6 +59,7 @@ export default function DeploymentsPage() {
       )}
       {data?.docker_error && <ErrorNote error={data.docker_error} />}
       {overview.error && <ErrorNote error={overview.error} />}
+      <Loading of={overview} what="the versions" />
       {message && <p className="note" role="status">{message}</p>}
 
       {data && (
@@ -108,6 +107,7 @@ export default function DeploymentsPage() {
       <section aria-labelledby="dgraph-heading">
         <h2 id="dgraph-heading">Agent graph</h2>
         {graph.error && <ErrorNote error={graph.error} />}
+        <Loading of={graph} what="the agent graph" />
         {graph.data && (
           <AgentGraph graph={graph.data} path={status.data?.last_run?.path}
             deployStatus={data?.active?.status} />
@@ -117,6 +117,7 @@ export default function DeploymentsPage() {
       <section aria-labelledby="dhistory-heading">
         <h2 id="dhistory-heading">Deployment history</h2>
         {history.error && <ErrorNote error={history.error} />}
+        <Loading of={history} what="the deployment history" />
         {history.data && <DeploymentHistory deployments={history.data.deployments} />}
       </section>
     </>
@@ -248,7 +249,7 @@ function Decision({ deployment, enabled, onDone }) {
           question={approving
             ? `Really deploy ${deployment.to_version}? It starts now and is rolled back if any check fails.`
             : `Reject deploying ${deployment.to_version}? Nothing will be deployed.`}
-          submitLabel={approving ? 'Yes, approve' : 'Yes, reject'} danger={!approving}
+          submitLabel={approving ? 'Yes, approve' : 'Yes, reject'} danger={!approving} approve={approving}
           onCancel={() => setAsking(null)}
           onSubmit={async ({ name, token, note }) => {
             const send = approving ? approveDeployment : rejectDeployment
@@ -257,8 +258,8 @@ function Decision({ deployment, enabled, onDone }) {
             onDone(reply.message)
           }} />
       ) : (
-        <div className="confirm-buttons">
-          <button className="primary" onClick={() => setAsking('approve')} disabled={!enabled}>
+        <div className="confirm-buttons decision-buttons">
+          <button className="approve" onClick={() => setAsking('approve')} disabled={!enabled}>
             Approve
           </button>
           <button className="danger" onClick={() => setAsking('reject')} disabled={!enabled}>

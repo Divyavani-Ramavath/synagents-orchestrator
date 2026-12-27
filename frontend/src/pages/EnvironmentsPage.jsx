@@ -2,6 +2,8 @@ import { useCallback } from 'react'
 import { getEnvironments } from '../api.js'
 import EnvBadge from '../components/EnvBadge.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import { formatPercent, formatUptime } from '../format.js'
 import { usePolling } from '../hooks/usePolling.js'
 
@@ -79,18 +81,21 @@ export default function EnvironmentsPage() {
   const data = envs.data
   return (
     <>
-      <section className="toolbar">
-        <div>
-          <h2 className="page-title">Environments</h2>
-          <p className="subtitle">
-            One REAL environment (this computer) and two <strong>SIMULATED</strong> clouds. No
-            cloud account is used: each SIMULATED cloud is a small container on this computer,
-            made from the demo-app image with the same limits. Its CPU is really measured; only
-            the cloud is simulated.
-          </p>
-        </div>
-      </section>
+      <PageHeader
+        title="Environments"
+        description={
+          <>
+            One REAL environment (this computer) and two <strong>SIMULATED</strong> clouds.
+          </>
+        }
+      />
+      <p className="subtitle page-intro">
+        No cloud account is used: each SIMULATED cloud is a small container on this computer, made
+        from the demo-app image with the same limits. Its CPU is really measured; only the cloud
+        is simulated.
+      </p>
       {envs.error && <ErrorNote error={envs.error} />}
+      <Loading of={envs} what="the environments" />
       {data?.file_error && (
         <p className="note note-error" role="alert">
           environments.yml could not be read ({data.file_error}). The built-in environments are used.

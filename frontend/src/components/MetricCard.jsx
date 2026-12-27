@@ -3,7 +3,7 @@ export default function MetricCard({ label, value, detail, percent, limit }) {
   const overLimit = percent != null && percent > limit
 
   return (
-    <article className="card">
+    <article className="card metric-card">
       <h3>{label}</h3>
       <p className="card-value">{value}</p>
       {limit != null && (

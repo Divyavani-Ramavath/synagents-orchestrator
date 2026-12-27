@@ -2,6 +2,8 @@ import { useCallback, useState } from 'react'
 import { editService, getService, getSla } from '../api.js'
 import ApproverForm from '../components/ApproverForm.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
+import Loading from '../components/Loading.jsx'
+import PageHeader from '../components/PageHeader.jsx'
 import { formatDateTime } from '../format.js'
 import { usePolling } from '../hooks/usePolling.js'
 
@@ -66,19 +68,18 @@ export default function ServicesPage() {
 
   return (
     <>
-      <section className="toolbar">
-        <div>
-          <h2 className="page-title">Services &amp; SLA</h2>
-          <p className="subtitle">
-            The CMDB: every service of this project, who owns it, what it depends on and what it
-            promises. Uptime is measured only for services Prometheus scrapes. Time when this
-            computer or Prometheus was off is <em>no data</em>: it is neither up nor down, and the
-            share of the period that was measured is always shown.
-          </p>
-        </div>
-      </section>
+      <PageHeader
+        title="Services &amp; SLA"
+        description="The CMDB: every service of this project, who owns it, what it depends on and what it promises."
+      />
+      <p className="subtitle page-intro">
+        Uptime is measured only for services Prometheus scrapes. Time when this computer or
+        Prometheus was off is <em>no data</em>: it is neither up nor down, and the share of the
+        period that was measured is always shown.
+      </p>
 
       {sla.error && <ErrorNote error={sla.error} />}
+      <Loading of={sla} what="the service levels" />
       {data?.prometheus_error && (
         <p className="note note-warning" role="status">
           <strong>Uptime unavailable right now:</strong> {data.prometheus_error} Fix times and
@@ -159,6 +160,7 @@ export default function ServicesPage() {
       <section aria-labelledby="service-heading">
         <h2 id="service-heading">Service: {selected}</h2>
         {detail.error && <ErrorNote error={detail.error} />}
+        <Loading of={detail} what="the service" />
         {detail.data && data && (
           <ServiceDetail key={`${selected}-${version}`} service={detail.data.service}
             row={data.services.find((s) => s.name === selected)}

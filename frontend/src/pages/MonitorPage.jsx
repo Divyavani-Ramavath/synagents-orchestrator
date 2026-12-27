@@ -3,7 +3,8 @@ import { getCurrent, getHealth, getHistory } from '../api.js'
 import HistoryChart from '../components/HistoryChart.jsx'
 import MetricCard from '../components/MetricCard.jsx'
 import ErrorNote from '../components/ErrorNote.jsx'
-import StatusBanner from '../components/StatusBanner.jsx'
+import PageHeader from '../components/PageHeader.jsx'
+import StatusBanner, { ServiceBadges } from '../components/StatusBanner.jsx'
 import { formatBytes, formatPercent, formatRate, formatUptime } from '../format.js'
 import { usePolling } from '../hooks/usePolling.js'
 import { THRESHOLDS } from '../thresholds.js'
@@ -38,16 +39,20 @@ export default function MonitorPage() {
 
   return (
     <>
-      <header>
-        <h2 className="page-title">System monitor</h2>
-        <p className="subtitle">
-          {now.host
-            ? `Host: ${now.host.name} (${now.host.system} ${now.host.kernel})`
-            : 'Host: not available'}
-          {now.collected_at &&
-            ` \u00b7 Updated ${new Date(now.collected_at).toLocaleTimeString()}`}
-        </p>
-      </header>
+      <PageHeader
+        title="System monitor"
+        description={
+          <>
+            {now.host
+              ? `Host: ${now.host.name} (${now.host.system} ${now.host.kernel})`
+              : 'Host: not available'}
+            {now.collected_at &&
+              ` \u00b7 Updated ${new Date(now.collected_at).toLocaleTimeString()}`}
+          </>
+        }
+      >
+        <ServiceBadges health={health} />
+      </PageHeader>
 
       <StatusBanner health={health} />
 
@@ -59,7 +64,7 @@ export default function MonitorPage() {
             No reading yet for: {now.missing.join(', ')}. This is normal for the first 30 seconds.
           </p>
         )}
-        <div className="grid cards">
+        <div className="grid live-cards">
           <MetricCard
             label="CPU"
             value={formatPercent(now.cpu_percent)}
@@ -95,28 +100,30 @@ export default function MonitorPage() {
       </section>
 
       <section aria-labelledby="history-heading">
-        <h2 id="history-heading">History</h2>
-        <div className="controls">
-          <label>
-            Time range{' '}
-            <select value={range} onChange={(e) => setRange(e.target.value)}>
-              {RANGES.map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={asTable}
-              onChange={(e) => setAsTable(e.target.checked)}
-            />{' '}
-            Show as tables
-          </label>
+        <div className="section-head">
+          <h2 id="history-heading">History</h2>
+          <div className="controls">
+            <label>
+              Time range{' '}
+              <select value={range} onChange={(e) => setRange(e.target.value)}>
+                {RANGES.map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={asTable}
+                onChange={(e) => setAsTable(e.target.checked)}
+              />{' '}
+              Show as tables
+            </label>
+          </div>
         </div>
-        {history.error && <ErrorNote error={history.error} />}
+      {history.error && <ErrorNote error={history.error} />}
         {/* While a new range loads, the old charts stay visible but dimmed. */}
         <div className={history.loading ? 'grid charts loading' : 'grid charts'}>
           <HistoryChart
